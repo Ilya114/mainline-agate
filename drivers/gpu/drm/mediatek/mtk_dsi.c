@@ -662,7 +662,7 @@ static s32 mtk_dsi_wait_for_irq_done(struct mtk_dsi *dsi, u32 irq_flag,
 	 * timeout per command - 53 commands of panel init took minutes and the
 	 * whole modeset looked hung.  Polling DSI_INTSTA finds the event within
 	 * tens of microseconds.  Upstream's non-interruptible wait_event_timeout()
-	 */wake_up() changes are kept in the IRQ handler; this board polls instead
+	 * and wake_up() changes are kept in the IRQ handler; this board polls instead
 	 * of relying on the waitqueue.
 	 */
 	unsigned long deadline = jiffies + msecs_to_jiffies(timeout);
