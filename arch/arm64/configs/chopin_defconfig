@@ -173,9 +173,9 @@ CONFIG_HSR=m
 CONFIG_QRTR_SMD=m
 CONFIG_QRTR_TUN=m
 CONFIG_CAN=m
-CONFIG_BT=m
+CONFIG_BT=y
 CONFIG_BT_HIDP=m
-# CONFIG_BT_LE is not set
+CONFIG_BT_LE=y
 CONFIG_BT_LEDS=y
 # CONFIG_BT_DEBUGFS is not set
 CONFIG_BT_HCIBTUSB=m
@@ -1955,11 +1955,13 @@ CONFIG_TOUCHSCREEN_NT36xxx_HOSTDL_SPI=y
 
 # MT6893/chopin Wi-Fi: the downstream connectivity stack (conninfra +
 # CONNAC2X2 SOC3_0 fullmac).  Built in, together with cfg80211, because the
-# initramfs carries no modules.  Bluetooth is deliberately left out: the
-# Wi-Fi and BT halves of the combo are independent and BT has no port yet.
+# initramfs carries no modules.  Bluetooth is built in too: the vendor BT
+# HCI driver needs CONFIG_BT=y (not =m) and MTK_BTIF.
 CONFIG_MTK_COMBO=y
 CONFIG_MTK_COMBO_CHIP_CONSYS_6893=y
 CONFIG_MTK_COMBO_WIFI=y
+CONFIG_MTK_BTIF=y
+CONFIG_MTK_COMBO_BT=y
 CONFIG_MTK_CONNSYS_DEDICATED_LOG_PATH=y
 CONFIG_CFG80211=y
 CONFIG_MAC80211=y
