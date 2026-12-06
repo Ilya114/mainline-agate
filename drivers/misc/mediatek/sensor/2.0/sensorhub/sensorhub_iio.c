@@ -28,8 +28,7 @@
 #include <linux/device.h>
 #include <linux/iio/iio.h>
 #include <linux/iio/buffer.h>
-#include <linux/iio/triggered_buffer.h>
-#include <linux/iio/trigger_consumer.h>
+#include <linux/iio/kfifo_buf.h>
 #include <linux/iio/machine.h>
 #include <linux/iio/sysfs.h>
 
@@ -330,32 +329,8 @@ static const struct iio_info sensorhub_iio_info = {
 };
 
 /* ------------------------------------------------------------------ */
-/* Triggered buffer                                                    */
+/* Software buffer                                                     */
 /* ------------------------------------------------------------------ */
-
-static irqreturn_t sensorhub_iio_poll(int irq, void *p)
-{
-	struct iio_dev *indio_dev = p;
-	struct sensorhub_iio_state *st = iio_priv(indio_dev);
-	struct sensorhub_iio_sample sample = { 0 };
-	int i;
-
-	if (!iio_buffer_enabled(indio_dev))
-		return IRQ_HANDLED;
-
-	mutex_lock(&st->lock);
-	if (!st->has_data) {
-		mutex_unlock(&st->lock);
-		return IRQ_HANDLED;
-	}
-	for (i = 0; i < st->num_chans; i++)
-		sample.chan[i] = st->value[i];
-	mutex_unlock(&st->lock);
-
-	iio_push_to_buffers_with_timestamp(indio_dev, &sample,
-		iio_get_time_ns(indio_dev));
-	return IRQ_HANDLED;
-}
 
 /*
  * Start/stop SCP sampling together with the IIO buffer. These callbacks run
@@ -438,15 +413,20 @@ static int sensorhub_iio_register_one(struct device *parent,
 
 	indio_dev->name = name;
 	indio_dev->info = &sensorhub_iio_info;
-	indio_dev->modes = INDIO_DIRECT_MODE;
+	indio_dev->modes = INDIO_DIRECT_MODE | INDIO_BUFFER_SOFTWARE;
 	indio_dev->channels = channels;
 	indio_dev->num_channels = num_chans;
 
-	ret = devm_iio_triggered_buffer_setup(parent, indio_dev,
-		iio_pollfunc_store_time, sensorhub_iio_poll,
+	/*
+	 * The SCP workqueue pushes samples directly, so a software kfifo is
+	 * the right buffer.  The old triggered-buffer setup required a
+	 * trigger that this driver never registered, which made
+	 * buffer/enable (and iio-sensor-proxy) fail with -EINVAL.
+	 */
+	ret = devm_iio_kfifo_buffer_setup(parent, indio_dev,
 		&sensorhub_iio_buffer_ops);
 	if (ret < 0) {
-		pr_err("%s: triggered buffer setup failed %d\n", name, ret);
+		pr_err("%s: kfifo buffer setup failed %d\n", name, ret);
 		return ret;
 	}
 
