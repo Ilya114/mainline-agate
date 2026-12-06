@@ -463,6 +463,18 @@ int panfrost_device_init(struct panfrost_device *pfdev)
 	chopin_gpu_rails_on(pfdev->base.dev);
 	chopin_mtcmos_on(pfdev);
 
+	/*
+	 * The early runtime resume below calls panfrost_device_reset(), which
+	 * runs panfrost_mmu_reset().  Initialise the MMU/scheduler state first;
+	 * 7.3.3 had this block here, while the 7.3.7 port moved the list/lock
+	 * init into panfrost_mmu_init()/panfrost_jm_init(), i.e. after the
+	 * first reset, and the GPU then oopsed on a NULL as_lru_list.
+	 */
+	mutex_init(&pfdev->sched_lock);
+	INIT_LIST_HEAD(&pfdev->as_lru_list);
+	spin_lock_init(&pfdev->as_lock);
+	spin_lock_init(&pfdev->cycle_counter.lock);
+
 #ifdef CONFIG_DEBUG_FS
 	mutex_init(&pfdev->debugfs.gems_lock);
 	INIT_LIST_HEAD(&pfdev->debugfs.gems_list);
