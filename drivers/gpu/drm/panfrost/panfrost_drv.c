@@ -999,7 +999,9 @@ static int panfrost_probe(struct platform_device *pdev)
 	pm_runtime_get_noresume(pfdev->base.dev);
 	pm_runtime_set_active(pfdev->base.dev);
 	pm_runtime_mark_last_busy(pfdev->base.dev);
-	pm_runtime_enable(pfdev->base.dev);
+	/* Runtime PM was already enabled by panfrost_device_init() before
+	 * its early resume; enabling it twice triggers
+	 * "Unbalanced pm_runtime_enable!". */
 	pm_runtime_set_autosuspend_delay(pfdev->base.dev, 50); /* ~3 frames */
 	pm_runtime_use_autosuspend(pfdev->base.dev);
 
