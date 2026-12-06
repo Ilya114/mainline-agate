@@ -1977,5 +1977,18 @@ CONFIG_MAC80211=y
 CONFIG_RFKILL=y
 CONFIG_SND_SOC_MT6893_MT6359=m
 
+# chopin: SCP-backed sensor hub (accelerometer/ALS) for auto-rotation and
+# ambient-light brightness.  The SCP firmware is preloaded by the bootloader;
+# scp-chopin starts it from userspace and sensorhub publishes the samples as
+# standard IIO devices.
+CONFIG_MTK_MBOX=y
+CONFIG_RPMSG_MTK_MBOX=y
+CONFIG_MTK_IPI=y
+CONFIG_MTK_TINYSYS_SCP_SUPPORT=y
+CONFIG_MTK_TINYSYS_SCP_LOGGER_SUPPORT=y
+CONFIG_MTK_TINYSYS_SCP_DEBUG_SUPPORT=y
+CONFIG_MTK_SCP_CHOPIN=y
+CONFIG_MTK_SENSORHUB=y
+
 # MT6893 MFG MTCMOS clocks, required by the panfrost power sequence.
 CONFIG_COMMON_CLK_MT6893_PG=y
