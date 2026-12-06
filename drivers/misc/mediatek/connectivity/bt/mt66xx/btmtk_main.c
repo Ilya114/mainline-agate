@@ -4313,6 +4313,12 @@ int __init main_driver_init(void)
 
 	btmtk_schedule_bdaddr_load();
 
+	/* hci_register_dev() queues its power-on immediately, which races
+	 * the initramfs installing BT_Addr.  Retry once the deferred loader
+	 * has had time to apply the nvdata address.
+	 */
+	bt_schedule_auto_poweron();
+
 	ret = btmtk_schedule_fwlog_init();
 	if (ret < 0) {
 		BTMTK_ERR("*** STPBTFWLOG schedule failed(%d)! ***", ret);
