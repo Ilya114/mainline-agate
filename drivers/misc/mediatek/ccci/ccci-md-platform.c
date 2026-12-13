@@ -255,7 +255,7 @@ static int md_port_dispatch(void *context, const struct ccci_ccif_event *event)
 	struct ccci_md_platform *md = context;
 
 	if (IS_ENABLED(CONFIG_MTK_CCCI_CCISM_SYNC) && event->type == CCCI_CCIF_EVENT_RING &&
-	    event->header.channel == 3)
+	    (event->header.channel == 2 || event->header.channel == 3))
 		return ccci_scp_ccism_receive(md->scp_ccism, event);
 	return ccci_legacy_receive(md->legacy, event);
 }
