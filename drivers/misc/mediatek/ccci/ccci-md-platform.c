@@ -24,6 +24,7 @@
 
 #include "ccci-ccif.h"
 #include "ccci-legacy.h"
+#include "ccci-md-at.h"
 #include "ccci-md-platform.h"
 #include "ccci-md-power.h"
 #include "ccci-smem.h"
@@ -50,6 +51,7 @@ struct ccci_md_platform {
 	struct ccci_legacy *legacy;
 	struct ccci_nvram_cache *cache;
 	struct ccci_scp_ccism *scp_ccism;
+	struct ccci_md_at *at;
 	struct delayed_work ccism_work;
 	unsigned int ccism_ticks;
 	bool ccism_smc13;
@@ -256,9 +258,16 @@ static int md_port_dispatch(void *context, const struct ccci_ccif_event *event)
 {
 	struct ccci_md_platform *md = context;
 
-	if (IS_ENABLED(CONFIG_MTK_CCCI_CCISM_SYNC) && event->type == CCCI_CCIF_EVENT_RING &&
+	if (event->type != CCCI_CCIF_EVENT_RING)
+		return ccci_legacy_receive(md->legacy, event);
+	/* The handshake forwards the accepted HS2 event to this dispatcher. */
+	if (ccci_ccif_hs2_seen(md->ccif))
+		ccci_md_at_hs2(md->at);
+	if (IS_ENABLED(CONFIG_MTK_CCCI_CCISM_SYNC) &&
 	    (event->header.channel == 2 || event->header.channel == 3))
 		return ccci_scp_ccism_receive(md->scp_ccism, event);
+	if (IS_ENABLED(CONFIG_MTK_CCCI_AT) && event->header.channel == 10)
+		return ccci_md_at_receive(md->at, event);
 	return ccci_legacy_receive(md->legacy, event);
 }
 
@@ -355,6 +364,7 @@ static int md_boot_release(struct ccci_md_platform *md)
 		schedule_delayed_work(&md->ccism_work, msecs_to_jiffies(100));
 	return 0;
 fail:
+	ccci_md_at_abort(md->at, ret);
 	ccci_ccif_quiesce_rx(md->ccif);
 	ccci_ccif_stop(md->ccif);
 	md->ccif_prepared = false;
@@ -508,8 +518,19 @@ static ssize_t ccif_store(struct device *dev, struct device_attribute *attr,
 }
 static DEVICE_ATTR_RW(ccif);
 
+static ssize_t at_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct ccci_md_platform *md = dev_get_drvdata(dev);
+
+	if (!md->at)
+		return -EOPNOTSUPP;
+	return ccci_md_at_status(md->at, buf, PAGE_SIZE);
+}
+static DEVICE_ATTR_RO(at);
+
 static struct attribute *md_attrs[] = {
-	&dev_attr_md_power.attr, &dev_attr_ccif.attr, &dev_attr_md_boot.attr, NULL
+	&dev_attr_md_power.attr, &dev_attr_ccif.attr, &dev_attr_md_boot.attr,
+	&dev_attr_at.attr, NULL
 };
 static const struct attribute_group md_group = { .attrs = md_attrs };
 
@@ -629,6 +650,12 @@ int ccci_md_platform_create(struct platform_device *pdev, const struct ccci_smem
 		if (IS_ERR(md->legacy))
 			return dev_err_probe(dev, PTR_ERR(md->legacy),
 					     "legacy CCCI endpoints unavailable\n");
+	}
+	if (IS_ENABLED(CONFIG_MTK_CCCI_AT)) {
+		md->at = ccci_md_at_create(dev, md->ccif);
+		if (IS_ERR(md->at))
+			return dev_err_probe(dev, PTR_ERR(md->at),
+					     "AT/MUX byte pipe unavailable\n");
 	}
 	if (IS_ENABLED(CONFIG_MTK_CCCI_NVRAM_CACHE)) {
 		md->cache = ccci_nvram_cache_create(dev, &md->smem);
