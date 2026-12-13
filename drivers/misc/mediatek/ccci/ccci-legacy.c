@@ -31,7 +31,8 @@
 #define CCCI_LEGACY_FS_RX_CHANNEL	14
 #define CCCI_LEGACY_RPC_TX_CHANNEL	33
 #define CCCI_LEGACY_RPC_RX_CHANNEL	32
-#define CCCI_LEGACY_FS_MAX		(16 + 0xd80)
+/* fsd fragments replies as 16B header + 4B op + 0xd80 payload. */
+#define CCCI_LEGACY_FS_MAX		(20 + 0xd80)
 #define CCCI_LEGACY_RPC_MAX		2048
 #define CCCI_LEGACY_MAX_PACKETS		128
 #define CCCI_LEGACY_MAX_BYTES		(1U << 20)
