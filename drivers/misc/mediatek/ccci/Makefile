@@ -1,3 +1,4 @@
+ccflags-y += -I$(srctree)/drivers/misc/mediatek/scp/include
 # SPDX-License-Identifier: GPL-2.0-only
 obj-$(CONFIG_MTK_CCCI_LK_INSPECT) += mt6893-ccci-lk.o
 mt6893-ccci-lk-y := ccci-lk.o ccci-lk-inspect.o
@@ -10,3 +11,4 @@ mt6893-ccci-lk-$(CONFIG_MTK_CCCI_HANDSHAKE) += ccci-runtime.o ccci-runtime-profi
 mt6893-ccci-lk-$(CONFIG_MTK_CCCI_LEGACY) += ccci-legacy.o
 mt6893-ccci-lk-$(CONFIG_MTK_CCCI_NVRAM_CACHE) += ccci-nvram-cache.o
 mt6893-ccci-lk-$(CONFIG_MTK_CCCI_MD_BOOT) += ccci-smem-clear.o ccci-rtc32k.o
+mt6893-ccci-lk-$(CONFIG_MTK_CCCI_CCISM_SYNC) += ccci-scp-ccism.o

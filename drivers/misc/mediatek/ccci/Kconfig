@@ -73,3 +73,12 @@ config MTK_CCCI_MD_BOOT
 	  cache and shared-memory clears, publish the runtime offers, start
 	  the CCIF handshake and issue the single MD CPU boot SMC.  Requires
 	  the FS daemon to be connected before release.
+
+config MTK_CCCI_CCISM_SYNC
+	bool "Run the chopin SCP CCISM boot sync over APCCCI IPI"
+	depends on MTK_CCCI_MD_BOOT && MTK_TINYSYS_SCP_SUPPORT
+	help
+	  Register the APCCCI IPI receive pin and run the same-board CCISM
+	  boot sync: SHM_INIT to MD, clear CCISM_SCP plus SCP IPI SHM_INIT on
+	  ACK, then SHM_INIT_DONE when the SCP reports RBREADY.  The SCP is
+	  never reset or restarted by this option.

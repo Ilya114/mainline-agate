@@ -35,6 +35,7 @@ int ccci_ccif_control_error(struct ccci_ccif_controller *control);
 int ccci_ccif_control_rearm(struct ccci_ccif_controller *control, bool commit);
 ssize_t ccci_ccif_control_status(struct ccci_ccif_controller *control, char *buf);
 bool ccci_ccif_control_hs2_seen(struct ccci_ccif_controller *control);
+bool ccci_ccif_control_hs1_seen(struct ccci_ccif_controller *control);
 #else
 static inline struct ccci_ccif_controller *
 ccci_ccif_control_create(struct device *dev, void __iomem *ap,
@@ -68,6 +69,11 @@ static inline ssize_t ccci_ccif_control_status(struct ccci_ccif_controller *cont
 }
 
 static inline bool ccci_ccif_control_hs2_seen(struct ccci_ccif_controller *control)
+{
+	return false;
+}
+
+static inline bool ccci_ccif_control_hs1_seen(struct ccci_ccif_controller *control)
 {
 	return false;
 }

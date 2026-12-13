@@ -26,6 +26,7 @@ int ccci_ccif_handshake_start(struct ccci_ccif *ccif, const struct ccci_runtime_
 			      ccci_ccif_consume_fn port, void *context);
 ssize_t ccci_ccif_handshake_status(struct ccci_ccif *ccif, char *buf);
 bool ccci_ccif_hs2_seen(struct ccci_ccif *ccif);
+bool ccci_ccif_hs1_seen(struct ccci_ccif *ccif);
 /* Pre-start only; callback may enqueue work but must not acquire mutexes. */
 int ccci_ccif_set_fault(struct ccci_ccif *ccif,
 			void (*fault)(void *context, int error), void *context);
@@ -106,6 +107,11 @@ static inline ssize_t ccci_ccif_handshake_status(struct ccci_ccif *ccif, char *b
 }
 
 static inline bool ccci_ccif_hs2_seen(struct ccci_ccif *ccif)
+{
+	return false;
+}
+
+static inline bool ccci_ccif_hs1_seen(struct ccci_ccif *ccif)
 {
 	return false;
 }
