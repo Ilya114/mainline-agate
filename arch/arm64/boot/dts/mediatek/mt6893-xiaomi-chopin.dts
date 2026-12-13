@@ -17,6 +17,34 @@
 	#address-cells = <0x02>;
 	#size-cells = <0x02>;
 
+	/*
+	 * AP-side modem platform.  Disabled until the CCCI bring-up image
+	 * explicitly enables it: the normal boot must not touch MD1, CCIF or
+	 * the LK handoff buffer.
+	 */
+	modem-platform@10209000 {
+		compatible = "mediatek,mt6893-modem-platform";
+		reg = <0x0 0x10209000 0x0 0x1000>,
+		      <0x0 0x1020a000 0x0 0x1000>,
+		      <0x0 0x1023c000 0x0 0x1000>,
+		      <0x0 0x1023d000 0x0 0x1000>;
+		reg-names = "ccif-ap", "ccif-md", "ccif2-ap", "ccif2-md";
+		interrupts = <0x0 194 0x4>, <0x0 195 0x4>;
+		interrupt-names = "data", "exception";
+		memory-region = <&ccci_tag>, <&md_nc_smem>, <&md_c_smem>;
+		memory-region-names = "tags", "noncached", "cached";
+		clocks = <&infracfg_ao 0x21>, <&infracfg_ao 0x23>,
+			 <&infracfg_ao 0x1c>, <&infracfg_ao 0x1d>,
+			 <&infracfg_ao 0x4c>, <&infracfg_ao 0x4d>;
+		clock-names = "ccif-ap", "ccif-md", "ccif1-ap", "ccif1-md",
+			      "ccif2-ap", "ccif2-md";
+		md-vmodem-supply = <&mt_pmic_vmodem_buck_reg>;
+		md-vsram-supply = <&mt_pmic_vsram_md_ldo_reg>;
+		power-domains = <&spm 24>;
+		mediatek,infracfg = <&infracfg_ao>;
+		status = "disabled";
+	};
+
 	bootprof {
 		lk_logo_t = <0x3ee>;
 		lk_t = <0xe29>;
@@ -517,13 +545,13 @@
 			compatible = "mediatek,mediatek,reserve-memory-adsp";
 		};
 
-		mblock-29-ap_md_c_smem {
+		md_c_smem: mblock-29-ap_md_c_smem {
 			reg = <0x0 0x6e000000 0x0 0x5560000>;
 			no-map;
 			compatible = "mediatek,ap_md_c_smem";
 		};
 
-		mblock-28-ap_md_nc_smem {
+		md_nc_smem: mblock-28-ap_md_nc_smem {
 			reg = <0x0 0x74000000 0x0 0x1800000>;
 			no-map;
 			compatible = "mediatek,ap_md_nc_smem";
@@ -569,7 +597,7 @@
 			compatible = "mediatek,md_mem_usage";
 		};
 
-		mblock-23-ccci_tag_mem {
+		ccci_tag: mblock-23-ccci_tag_mem {
 			reg = <0x0 0xbff70000 0x0 0x10000>;
 			no-map;
 			compatible = "mediatek,ccci_tag_mem";
