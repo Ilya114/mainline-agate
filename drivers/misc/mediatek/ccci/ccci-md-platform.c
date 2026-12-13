@@ -17,6 +17,7 @@
 #include <linux/soc/mediatek/mt6893-md.h>
 
 #include "ccci-ccif.h"
+#include "ccci-legacy.h"
 #include "ccci-md-platform.h"
 #include "ccci-md-power.h"
 #include "ccci-smem.h"
@@ -39,6 +40,7 @@ struct ccci_md_platform {
 	struct device *lookup;
 	struct device *domain;
 	struct ccci_ccif *ccif;
+	struct ccci_legacy *legacy;
 	bool ccif_prepared;
 };
 
@@ -434,6 +436,12 @@ int ccci_md_platform_create(struct platform_device *pdev, const struct ccci_smem
 		if (IS_ERR(md->ccif))
 			return dev_err_probe(dev, PTR_ERR(md->ccif),
 					     "CCIF reservation failed\n");
+	}
+	if (IS_ENABLED(CONFIG_MTK_CCCI_LEGACY)) {
+		md->legacy = ccci_legacy_create(dev, md->ccif);
+		if (IS_ERR(md->legacy))
+			return dev_err_probe(dev, PTR_ERR(md->legacy),
+					     "legacy CCCI endpoints unavailable\n");
 	}
 	ret = md_attach_domain(dev, md);
 	if (ret)

@@ -356,3 +356,8 @@ struct ccci_ccif_controller *ccci_ccif_control_create(struct device *dev, void _
 	INIT_DELAYED_WORK(&control->timer, control_timeout);
 	return control;
 }
+
+bool ccci_ccif_control_hs2_seen(struct ccci_ccif_controller *control)
+{
+	return control && READ_ONCE(control->hs.hs2_seen);
+}

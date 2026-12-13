@@ -7,3 +7,4 @@ mt6893-ccci-lk-$(CONFIG_MTK_CCCI_CCIF) += ccci-ccif.o ccci-ccif-ring.o \
 	ccci-ccif-hw.o ccci-ccif-protocol.o ccci-ccif-rx.o
 mt6893-ccci-lk-$(CONFIG_MTK_CCCI_HANDSHAKE) += ccci-runtime.o ccci-runtime-profile.o \
 	ccci-ccif-tx.o ccci-handshake.o ccci-ccif-control.o
+mt6893-ccci-lk-$(CONFIG_MTK_CCCI_LEGACY) += ccci-legacy.o
