@@ -25,6 +25,7 @@
 #include "ccci-ccif.h"
 #include "ccci-legacy.h"
 #include "ccci-md-at.h"
+#include "ccci-dpmaif.h"
 #include "ccci-md-platform.h"
 #include "ccci-md-power.h"
 #include "ccci-smem.h"
@@ -52,6 +53,7 @@ struct ccci_md_platform {
 	struct ccci_nvram_cache *cache;
 	struct ccci_scp_ccism *scp_ccism;
 	struct ccci_md_at *at;
+	struct ccci_dpmaif *dpmaif;
 	struct delayed_work ccism_work;
 	unsigned int ccism_ticks;
 	bool ccism_smc13;
@@ -329,9 +331,23 @@ static int md_boot_prepare(struct ccci_md_platform *md)
 	return 0;
 }
 
+static int md_release_smc(void *data)
+{
+	struct ccci_md_platform *md = data;
+	struct arm_smccc_res res;
+
+	arm_smccc_smc(MTK_SIP_KERNEL_CCCI_CONTROL, 6, 0,
+		      0, 0, 0, 0, 0, &res);
+	md->boot_ret = res.a0;
+	md->boot_status0 = res.a1;
+	md->boot_status1 = res.a2;
+	if (res.a0 == (unsigned long)SMCCC_RET_NOT_SUPPORTED)
+		return -EOPNOTSUPP;
+	return res.a0 ? -EIO : 0;
+}
+
 static int md_boot_release(struct ccci_md_platform *md)
 {
-	struct arm_smccc_res res;
 	int ret;
 
 	if (md->boot_state != MD_BOOT_PREPARED)
@@ -346,19 +362,13 @@ static int md_boot_release(struct ccci_md_platform *md)
 	/* CCISM starts only after HS2, in md_ccism_work(). */
 	md->ccism_ticks = 0;
 	md->ccism_smc13 = false;
-	arm_smccc_smc(MTK_SIP_KERNEL_CCCI_CONTROL, 6, 0,
-		      0, 0, 0, 0, 0, &res);
-	md->boot_ret = res.a0;
-	md->boot_status0 = res.a1;
-	md->boot_status1 = res.a2;
-	if (res.a0 == (unsigned long)SMCCC_RET_NOT_SUPPORTED) {
-		ret = -EOPNOTSUPP;
-		goto fail;
+	if (IS_ENABLED(CONFIG_MTK_CCCI_DPMAIF) && md->dpmaif) {
+		ret = ccci_dpmaif_release_with_dl(md->dpmaif, md_release_smc, md);
+	} else {
+		ret = md_release_smc(md);
 	}
-	if (res.a0) {
-		ret = -EIO;
+	if (ret)
 		goto fail;
-	}
 	md->boot_state = MD_BOOT_RELEASED;
 	if (IS_ENABLED(CONFIG_MTK_CCCI_CCISM_SYNC))
 		schedule_delayed_work(&md->ccism_work, msecs_to_jiffies(100));
@@ -395,8 +405,11 @@ static ssize_t md_power_store(struct device *dev, struct device_attribute *attr,
 	int ret;
 
 	mutex_lock(&md->lock);
-	if (sysfs_streq(buf, "on"))
+	if (sysfs_streq(buf, "on")) {
 		ret = ccci_md_power_on(&md->power);
+		if (!ret)
+			ccci_dpmaif_allow_start(md->dpmaif);
+	}
 	else if (sysfs_streq(buf, "takeover"))
 		ret = ccci_md_power_takeover(&md->power);
 	else if (sysfs_streq(buf, "off")) {
@@ -644,6 +657,17 @@ int ccci_md_platform_create(struct platform_device *pdev, const struct ccci_smem
 		if (IS_ERR(md->ccif))
 			return dev_err_probe(dev, PTR_ERR(md->ccif),
 					     "CCIF reservation failed\n");
+	}
+	if (IS_ENABLED(CONFIG_MTK_CCCI_DPMAIF)) {
+		md->dpmaif = ccci_dpmaif_find(dev);
+		if (IS_ERR(md->dpmaif))
+			return dev_err_probe(dev, PTR_ERR(md->dpmaif),
+					     "DPMAIF unavailable\n");
+		if (md->dpmaif) {
+			ret = ccci_dpmaif_quiesce(md->dpmaif);
+			if (ret)
+				return dev_err_probe(dev, ret, "DPMAIF not quiescent\n");
+		}
 	}
 	if (IS_ENABLED(CONFIG_MTK_CCCI_LEGACY)) {
 		md->legacy = ccci_legacy_create(dev, md->ccif);

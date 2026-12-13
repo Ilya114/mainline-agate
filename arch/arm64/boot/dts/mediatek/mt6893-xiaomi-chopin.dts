@@ -42,6 +42,7 @@
 		md-vsram-supply = <&mt_pmic_vsram_md_ldo_reg>;
 		mediatek,infracfg = <&infracfg_ao>;
 		mediatek,spm = <&spm_syscon>;
+		mediatek,dpmaif = <&dpmaif>;
 		/* Stock FDT has no md_ccci_rtc/external-32k cell: RTC_32K_LESS. */
 		mediatek,no-external-32k;
 		status = "disabled";
