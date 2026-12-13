@@ -451,11 +451,12 @@ int ccci_ccif_rearm(struct ccci_ccif *ccif, bool commit)
 ssize_t ccci_ccif_status(struct ccci_ccif *ccif, char *buf)
 {
 	return sysfs_emit(buf,
-			  "step=%s error=%d attempted=%u prepared=%u rx_error=%d irq_armed=%u tx_error=%d tx_sequence=%u normal_bytes=%u exception_bytes=%u debug_md=%#x debug_size=%u cpu_release_issued=0\n",
+			  "step=%s error=%d attempted=%u prepared=%u rx_error=%d irq_armed=%u tx_error=%d tx_sequence=%u hs1=%u hs2=%u normal_bytes=%u exception_bytes=%u debug_md=%#x debug_size=%u cpu_release_issued=0\n",
 			  ccif->step, ccif->error, ccif->attempted, ccif->prepared,
 			  ccci_ccif_rx_error(ccif->rx),
 			  ccci_ccif_rx_armed(ccif->rx), READ_ONCE(ccif->tx_error),
 			  READ_ONCE(ccif->tx_sequence),
+			  ccci_ccif_hs1_seen(ccif), ccci_ccif_hs2_seen(ccif),
 			  ccif->layout.used[0], ccif->layout.used[1],
 			  ccif->layout.debug_md, ccif->layout.debug_size);
 }
@@ -632,6 +633,11 @@ ssize_t ccci_ccif_handshake_status(struct ccci_ccif *ccif, char *buf)
 bool ccci_ccif_hs2_seen(struct ccci_ccif *ccif)
 {
 	return ccci_ccif_control_hs2_seen(ccif->control);
+}
+
+bool ccci_ccif_hs1_seen(struct ccci_ccif *ccif)
+{
+	return ccci_ccif_control_hs1_seen(ccif->control);
 }
 
 struct ccci_ccif *ccci_ccif_create(struct platform_device *pdev,

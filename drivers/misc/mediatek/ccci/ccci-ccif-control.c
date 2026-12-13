@@ -361,3 +361,8 @@ bool ccci_ccif_control_hs2_seen(struct ccci_ccif_controller *control)
 {
 	return control && READ_ONCE(control->hs.hs2_seen);
 }
+
+bool ccci_ccif_control_hs1_seen(struct ccci_ccif_controller *control)
+{
+	return control && READ_ONCE(control->hs.hs1_seen);
+}

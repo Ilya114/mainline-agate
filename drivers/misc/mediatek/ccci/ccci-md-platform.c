@@ -19,6 +19,7 @@
 #include "ccci-nvram-cache.h"
 #include "ccci-rtc32k.h"
 #include "ccci-runtime.h"
+#include "ccci-scp-ccism.h"
 #include "ccci-smem-clear.h"
 
 #include "ccci-ccif.h"
@@ -48,6 +49,8 @@ struct ccci_md_platform {
 	struct ccci_ccif *ccif;
 	struct ccci_legacy *legacy;
 	struct ccci_nvram_cache *cache;
+	struct ccci_scp_ccism *scp_ccism;
+	struct delayed_work ccism_work;
 	struct ccci_runtime_offer offers[CCCI_RUNTIME_FEATURES];
 	enum { MD_BOOT_IDLE, MD_BOOT_PREPARED, MD_BOOT_RELEASED, MD_BOOT_FAILED } boot_state;
 	enum ccci_runtime_crystal crystal;
@@ -247,6 +250,26 @@ static const struct ccci_md_power_ops md_power_ops = {
 	.handoff_acquire = md_handoff_acquire,
 };
 
+static int md_port_dispatch(void *context, const struct ccci_ccif_event *event)
+{
+	struct ccci_md_platform *md = context;
+
+	if (IS_ENABLED(CONFIG_MTK_CCCI_CCISM_SYNC) && event->type == CCCI_CCIF_EVENT_RING &&
+	    event->header.channel == 3)
+		return ccci_scp_ccism_receive(md->scp_ccism, event);
+	return ccci_legacy_receive(md->legacy, event);
+}
+
+static void md_ccism_work(struct work_struct *work)
+{
+	struct ccci_md_platform *md = container_of(to_delayed_work(work),
+						   struct ccci_md_platform, ccism_work);
+
+	if (ccci_scp_ccism_poll(md->scp_ccism))
+		return;
+	schedule_delayed_work(&md->ccism_work, msecs_to_jiffies(100));
+}
+
 static int md_boot_prepare(struct ccci_md_platform *md)
 {
 	struct ccci_runtime_boot info = {
@@ -291,8 +314,7 @@ static int md_boot_release(struct ccci_md_platform *md)
 		return -EINVAL;
 	if (!ccci_legacy_fs_connected(md->legacy))
 		return -EHOSTDOWN;
-	ret = ccci_ccif_handshake_start(md->ccif, md->offers,
-					ccci_legacy_receive, md->legacy);
+	ret = ccci_ccif_handshake_start(md->ccif, md->offers, md_port_dispatch, md);
 	if (ret) {
 		md->boot_state = MD_BOOT_FAILED;
 		return ret;
@@ -311,6 +333,7 @@ static int md_boot_release(struct ccci_md_platform *md)
 		goto fail;
 	}
 	md->boot_state = MD_BOOT_RELEASED;
+	schedule_delayed_work(&md->ccism_work, msecs_to_jiffies(100));
 	return 0;
 fail:
 	ccci_ccif_quiesce_rx(md->ccif);
@@ -348,6 +371,7 @@ static ssize_t md_power_store(struct device *dev, struct device_attribute *attr,
 	else if (sysfs_streq(buf, "takeover"))
 		ret = ccci_md_power_takeover(&md->power);
 	else if (sysfs_streq(buf, "off")) {
+		cancel_delayed_work_sync(&md->ccism_work);
 		if (md->boot_state == MD_BOOT_RELEASED) {
 			ret = -EBUSY;
 			goto out;
@@ -600,6 +624,13 @@ int ccci_md_platform_create(struct platform_device *pdev, const struct ccci_smem
 		if (ret)
 			return dev_err_probe(dev, ret, "32 kHz crystal fact unavailable\n");
 	}
+	if (IS_ENABLED(CONFIG_MTK_CCCI_CCISM_SYNC)) {
+		md->scp_ccism = ccci_scp_ccism_create(dev, md->ccif, &md->smem);
+		if (IS_ERR(md->scp_ccism))
+			return dev_err_probe(dev, PTR_ERR(md->scp_ccism),
+					     "CCISM SCP sync unavailable\n");
+		INIT_DELAYED_WORK(&md->ccism_work, md_ccism_work);
+	}
 	ret = md_attach_domain(dev, md);
 	if (ret)
 		return dev_err_probe(dev, ret, "MD1 domain attachment failed\n");
@@ -623,6 +654,7 @@ void ccci_md_platform_shutdown(struct platform_device *pdev)
 
 	if (!md)
 		return;
+	cancel_delayed_work_sync(&md->ccism_work);
 	mutex_lock(&md->lock);
 	if (md->boot_state == MD_BOOT_RELEASED) {
 		dev_info(&pdev->dev, "MD CPU was released; leaving it running across shutdown\n");
