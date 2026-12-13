@@ -321,6 +321,13 @@ static int md_boot_release(struct ccci_md_platform *md)
 	}
 	/* Vendor queues CCISM_SHM_INIT before the MD CPU is released. */
 	if (IS_ENABLED(CONFIG_MTK_CCCI_CCISM_SYNC)) {
+		struct arm_smccc_res cci_res;
+
+		/* SCP_CLK_SET_DONE: the bridge sends this before the first INIT. */
+		arm_smccc_smc(MTK_SIP_KERNEL_CCCI_CONTROL, 13, 0,
+			      0, 0, 0, 0, 0, &cci_res);
+		dev_info(md->dev, "CCISM SMC13 ret=%lu status0=0x%lx\n",
+			 cci_res.a0, cci_res.a1);
 		ccci_scp_ccism_scp_init(md->scp_ccism);
 		ccci_scp_ccism_kick(md->scp_ccism);
 	}
