@@ -13,3 +13,4 @@ mt6893-ccci-lk-$(CONFIG_MTK_CCCI_NVRAM_CACHE) += ccci-nvram-cache.o
 mt6893-ccci-lk-$(CONFIG_MTK_CCCI_MD_BOOT) += ccci-smem-clear.o ccci-rtc32k.o
 mt6893-ccci-lk-$(CONFIG_MTK_CCCI_CCISM_SYNC) += ccci-scp-ccism.o
 mt6893-ccci-lk-$(CONFIG_MTK_CCCI_AT) += ccci-md-at.o
+mt6893-ccci-lk-$(CONFIG_MTK_CCCI_DPMAIF) += ccci-dpmaif.o ccci-dpmaif-format.o

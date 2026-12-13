@@ -3606,3 +3606,17 @@
 		};
 };
 
+/* DPMAIF data-path diagnostic/raw-IP node; bring-up images enable it. */
+&dpmaif {
+	compatible = "mediatek,mt6893-dpmaif";
+	reg = <0x0 0x10014000 0x0 0x1000>,
+	      <0x0 0x1022d000 0x0 0x1000>,
+	      <0x0 0x1022c000 0x0 0x1000>,
+	      <0x0 0x1022e000 0x0 0x1000>,
+	      <0x0 0x10002000 0x0 0x1000>;
+	reg-names = "ao-ul", "pd-ul", "pd-md-misc", "sram", "infra-ao-mem";
+	mediatek,infracfg = <&infracfg_ao>;
+	clocks = <&infracfg_ao 70>, <&infracfg_ao 39>;
+	clock-names = "dpmaif-main", "dpmaif";
+	status = "disabled";
+};

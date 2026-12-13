@@ -91,3 +91,12 @@ config MTK_CCCI_AT
 	  CCCI UART2 AT/MUX channel (RX channel 10, TX channel 12, queue 5).
 	  The kernel owns only the CCCI header; userspace owns the 0710
 	  stream.  No AT command is parsed or answered here.
+
+config MTK_CCCI_DPMAIF
+	bool "chopin DPMAIF data-path observation and raw IP interface"
+	depends on NET && OF && HAS_IOMEM
+	help
+	  Map the chopin DPMAIF registers, expose the operator-driven uplink
+	  and downlink windows, and register a raw IP interface named
+	  ccmnidp0.  Probe writes no register; the operator must arm the
+	  rings explicitly.  This is the base for the CCMNI data path.
