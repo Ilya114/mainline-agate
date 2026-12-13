@@ -40,9 +40,14 @@
 			      "ccif2-ap", "ccif2-md";
 		md-vmodem-supply = <&mt_pmic_vmodem_buck_reg>;
 		md-vsram-supply = <&mt_pmic_vsram_md_ldo_reg>;
-		power-domains = <&spm 24>;
 		mediatek,infracfg = <&infracfg_ao>;
+		mediatek,spm = <&spm_syscon>;
 		status = "disabled";
+
+		/* Attached after the rails and clocks are validated; no auto power-on. */
+		power {
+			power-domains = <&spm 24>;
+		};
 	};
 
 	bootprof {

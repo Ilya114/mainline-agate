@@ -9,6 +9,7 @@
 #include <linux/slab.h>
 
 #include "ccci-lk.h"
+#include "ccci-md-platform.h"
 #include "ccci-smem.h"
 
 static int ccci_lk_get_region(struct device_node *node, const char *name,
@@ -163,6 +164,11 @@ static int ccci_lk_inspect_probe(struct platform_device *pdev)
 			dev_info(dev, "LK tag[%u]=%s size=%u\n", i, tag,
 				 workspace[i].size);
 	}
+	if (IS_ENABLED(CONFIG_MTK_CCCI_MD_PLATFORM) && smem &&
+	    of_device_is_compatible(dev->of_node, "mediatek,mt6893-modem-platform")) {
+		stage = "platform-owner";
+		ret = ccci_md_platform_create(pdev, smem);
+	}
 out:
 	/* Do not retain or expose unknown/private payloads, even on parse failure. */
 	kfree_sensitive(snapshot);
@@ -180,8 +186,16 @@ static const struct of_device_id ccci_lk_inspect_match[] = {
 };
 MODULE_DEVICE_TABLE(of, ccci_lk_inspect_match);
 
+static void ccci_lk_inspect_shutdown(struct platform_device *pdev)
+{
+	if (IS_ENABLED(CONFIG_MTK_CCCI_MD_PLATFORM) &&
+	    of_device_is_compatible(pdev->dev.of_node, "mediatek,mt6893-modem-platform"))
+		ccci_md_platform_shutdown(pdev);
+}
+
 static struct platform_driver ccci_lk_inspect_driver = {
 	.probe = ccci_lk_inspect_probe,
+	.shutdown = ccci_lk_inspect_shutdown,
 	.driver = {
 		.name = "mt6893-ccci-lk",
 		.of_match_table = ccci_lk_inspect_match,

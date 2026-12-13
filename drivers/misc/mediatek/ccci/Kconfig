@@ -18,3 +18,15 @@ config MTK_CCCI_SMEM
 	  and bank spans instead of summing region sizes across gaps, and
 	  reject aliases, truncation and unsupported IDs.  No shared memory
 	  is mapped or cleared.
+
+config MTK_CCCI_MD_PLATFORM
+	bool "Own the chopin cold MD platform power without releasing the MD CPU"
+	depends on MTK_CCCI_LK_INSPECT=y && MTK_CCCI_SMEM
+	depends on PM_GENERIC_DOMAINS && REGULATOR && MFD_SYSCON
+	depends on MTK_SCPSYS_PM_DOMAINS
+	help
+	  Retain the validated LK shared-memory geometry and own the chopin
+	  vmodem/vsram_md supplies, the six ordinary CCIF clocks and the
+	  explicitly attached MD1 power domain.  Expose an explicit
+	  takeover (LK MODEM_CHECK_DONE) and one cold ON/OFF cycle; never
+	  issue the MD CPU boot SMC or access CCIF/shared memory.
