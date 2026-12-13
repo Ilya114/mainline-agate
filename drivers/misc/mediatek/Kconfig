@@ -12,6 +12,7 @@ endmenu
 # fullmac Wi-Fi), imported from the MT6895-Mainline tree and adapted to 6893.
 source "drivers/misc/mediatek/connectivity/Kconfig"
 source "drivers/misc/mediatek/btif/Kconfig"
+source "drivers/misc/mediatek/ccci/Kconfig"
 
 
 config MTK_SCP_CHOPIN

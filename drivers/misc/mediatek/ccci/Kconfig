@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config MTK_CCCI_LK_INSPECT
+	tristate "Inspect the MT6893 LK modem handoff without starting the modem"
+	depends on OF && HAS_IOMEM
+	help
+	  Validate a bounded snapshot of the LK modem tags and the AP
+	  shared-memory layout.  This does not power, reset or communicate
+	  with the modem or SCP, and does not map MD firmware or shared
+	  memory.  The board node stays disabled until a bring-up image
+	  enables it explicitly; no raw tag payloads are exposed.
+
+config MTK_CCCI_SMEM
+	bool "Validate the MT6893 6297 shared-memory subregions from LK"
+	depends on MTK_CCCI_LK_INSPECT
+	help
+	  Validate the noncached layout and cached aggregates, including
+	  runtime data, CCISM and the NVRAM cache.  Preserve the LK offsets
+	  and bank spans instead of summing region sizes across gaps, and
+	  reject aliases, truncation and unsupported IDs.  No shared memory
+	  is mapped or cleared.
