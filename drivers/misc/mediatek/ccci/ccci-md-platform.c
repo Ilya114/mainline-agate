@@ -78,14 +78,17 @@ static int md_off_check(void *context)
 	return md_domain_check(context, false);
 }
 
+/*
+ * chopin does not own the buck enables: LK/ATF (or the modem's SRCLKEN
+ * handshake) control them, so vmodem can read back as "disabled" while MD1
+ * is already on.  Record the configured voltages as the baseline and only
+ * require them to stay unchanged; enable state is diagnostic.
+ */
 static int md_read_rails(struct ccci_md_platform *md, int voltage[2])
 {
 	int ret;
 
 	for (unsigned int i = 0; i < ARRAY_SIZE(md->rails); i++) {
-		ret = regulator_is_enabled(md->rails[i]);
-		if (ret <= 0)
-			return ret ?: -ENODATA;
 		ret = regulator_get_voltage(md->rails[i]);
 		if (ret <= 0)
 			return ret ?: -ENODATA;
@@ -366,6 +369,10 @@ int ccci_md_platform_create(struct platform_device *pdev, const struct ccci_smem
 		ret = md_rails_check(md);
 	if (ret)
 		return dev_err_probe(dev, ret, "cold rail baseline unavailable/unstable\n");
+	for (unsigned int i = 0; i < ARRAY_SIZE(md->rails); i++)
+		dev_info(dev, "MD rail %s: %d uV, enabled=%d (not owned by AP)\n",
+			 supplies[i], md->voltage[i],
+			 regulator_is_enabled(md->rails[i]));
 	ret = md_attach_domain(dev, md);
 	if (ret)
 		return dev_err_probe(dev, ret, "MD1 domain attachment failed\n");
