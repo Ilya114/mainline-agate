@@ -13,7 +13,9 @@
  */
 #include <linux/device.h>
 #include <linux/io.h>
+#include <linux/jiffies.h>
 #include <linux/kernel.h>
+#include <linux/notifier.h>
 #include <linux/slab.h>
 #include <linux/soc/mediatek/mtk_tinysys_ipi.h>
 #include <linux/unaligned.h>
@@ -49,6 +51,10 @@ struct ccci_scp_ccism {
 	u32 shm_phys;
 	u32 shm_size;
 	struct ccci_ipi_msg rx_msg;
+	struct notifier_block scp_nb;
+	unsigned int init_tries;
+	unsigned long last_init;
+	bool scp_ready;
 	atomic_t scp_state;
 	bool ipi_registered;
 	bool scp_init_sent;
@@ -58,6 +64,23 @@ struct ccci_scp_ccism {
 	bool done_sent;
 	bool failed;
 };
+
+static int ccci_scp_notify(struct notifier_block *nb, unsigned long event, void *data)
+{
+	struct ccci_scp_ccism *ccism = container_of(nb, struct ccci_scp_ccism, scp_nb);
+
+	if (event != SCP_EVENT_READY && event != SCP_EVENT_STOP)
+		return NOTIFY_OK;
+	dev_info(ccism->dev, "SCP notifier event=%lu ready=%u\n", event,
+		 is_scp_ready(SCP_A_ID));
+	if (event == SCP_EVENT_READY) {
+		ccism->scp_ready = true;
+		ccism->last_init = 0;
+	} else {
+		ccism->scp_ready = false;
+	}
+	return NOTIFY_OK;
+}
 
 static int ccci_scp_ipi_send(struct ccci_scp_ccism *ccism, u16 op_id, u32 data)
 {
@@ -150,20 +173,20 @@ int ccci_scp_ccism_scp_init(struct ccci_scp_ccism *ccism)
 
 	if (!ccism)
 		return -EINVAL;
-	if (ccism->scp_init_sent)
+	if (ccism->scp_init_sent || ccism->rbready)
 		return 0;
 	if (!ccism->shm)
 		return -ENODEV;
+	ccism->init_tries++;
 	memset_io(ccism->shm, 0, ccism->shm_size);
 	ret = ccci_scp_ipi_send(ccism, CCCI_OP_SHM_INIT, ccism->shm_phys);
+	dev_info(ccism->dev, "SCP SHM_INIT try=%u ap=0x%x ready=%u ret=%d\n",
+		 ccism->init_tries, ccism->shm_phys, is_scp_ready(SCP_A_ID), ret);
 	if (ret) {
-		dev_err(ccism->dev, "SCP SHM_INIT failed: %d\n", ret);
 		ccism->failed = true;
 		return ret;
 	}
 	ccism->scp_init_sent = true;
-	dev_info(ccism->dev, "SCP SHM_INIT ap=0x%x size=0x%x\n",
-		 ccism->shm_phys, ccism->shm_size);
 	return 0;
 }
 
@@ -193,6 +216,13 @@ bool ccci_scp_ccism_poll(struct ccci_scp_ccism *ccism)
 		return true;
 	if (ccism->failed)
 		return true;
+	/* Keep asking the SCP until it reports RBREADY, at most twice a second. */
+	if (!ccism->rbready && ccism->init_tries < 40 &&
+	    (!ccism->last_init || time_after(jiffies, ccism->last_init + HZ / 2))) {
+		ccism->last_init = jiffies;
+		ccism->scp_init_sent = false;
+		ccci_scp_ccism_scp_init(ccism);
+	}
 	ret = ccci_scp_ccism_kick(ccism);
 	if (ret == -EBUSY)
 		return false;
@@ -203,7 +233,7 @@ bool ccci_scp_ccism_poll(struct ccci_scp_ccism *ccism)
 		ccism->done_sent = true;
 		dev_info(ccism->dev, "CCISM SHM_INIT_DONE sent to MD\n");
 	}
-	return ccism->done_sent;
+	return ccism->done_sent || (ccism->rbready && ccism->init_tries >= 40);
 }
 
 struct ccci_scp_ccism *ccci_scp_ccism_create(struct device *dev,
@@ -238,7 +268,10 @@ struct ccci_scp_ccism *ccci_scp_ccism_create(struct device *dev,
 		return ERR_PTR(-EIO);
 	}
 	ccism->ipi_registered = true;
-	dev_info(dev, "CCISM sync ready: ap=0x%x size=0x%x\n",
-		 ccism->shm_phys, ccism->shm_size);
+	ccism->scp_nb.notifier_call = ccci_scp_notify;
+	scp_A_register_notify(&ccism->scp_nb);
+	ccism->scp_ready = is_scp_ready(SCP_A_ID);
+	dev_info(dev, "CCISM sync ready: ap=0x%x size=0x%x scp_ready=%u\n",
+		 ccism->shm_phys, ccism->shm_size, ccism->scp_ready);
 	return ccism;
 }
