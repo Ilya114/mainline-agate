@@ -2391,7 +2391,7 @@
 		mediatek,cldma_capability = <0x0e>;
 		reg = <0x0 0x10209000 0x0 0x1000 0x0 0x1020a000 0x0 0x1000>;
 		interrupts = <0x00 0x4e 0x01 0x00 0xc2 0x04 0x00 0xc3 0x04>;
-		clocks = <&scpsys 0x0 &infracfg_ao 0x69 &infracfg_ao 0x38 &infracfg_ao 0x2c &infracfg_ao 0x2f &infracfg_ao 0x27 &infracfg_ao 0x28 &infracfg_ao 0x5f &infracfg_ao 0x60 &infracfg_ao 0x6b &infracfg_ao 0x5e>;
+		clocks = <&scpsys 0x0 &infracfg_ao 0x46 &infracfg_ao 0x27 &infracfg_ao 0x21 &infracfg_ao 0x23 &infracfg_ao 0x1c &infracfg_ao 0x1d &infracfg_ao 0x4c &infracfg_ao 0x4d &infracfg_ao 0x4f &infracfg_ao 0x4b>;
 		clock-names = "scp-sys-md1-main", "infra-dpmaif-clk", "infra-dpmaif-blk-clk", "infra-ccif-ap", "infra-ccif-md", "infra-ccif1-ap", "infra-ccif1-md", "infra-ccif2-ap", "infra-ccif2-md", "infra-ccif4-md", "infra-ccif5-md";
 		phandle = <0x2e>;
 	};
