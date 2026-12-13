@@ -30,3 +30,20 @@ config MTK_CCCI_MD_PLATFORM
 	  explicitly attached MD1 power domain.  Expose an explicit
 	  takeover (LK MODEM_CHECK_DONE) and one cold ON/OFF cycle; never
 	  issue the MD CPU boot SMC or access CCIF/shared memory.
+
+config MTK_CCCI_CCIF
+	bool "Prepare the chopin CCIF hardware and 6297 rings"
+	depends on MTK_CCCI_MD_PLATFORM
+	help
+	  Reserve the AP/MD CCIF windows, the data/exception IRQs and the
+	  ordinary/exception CCISM banks, then format and verify the rings
+	  only while MD1 is powered and the CPU is not released.  IRQs stay
+	  masked until a receive consumer is installed.
+
+config MTK_CCCI_HANDSHAKE
+	bool "Build the chopin CCIF runtime response and control consumer"
+	depends on MTK_CCCI_CCIF
+	help
+	  Add the bounded runtime offer/reply builder and the timed HS1/HS2
+	  control consumer.  No start caller is installed by this option; a
+	  later owner must provide the SCP/service gates and the CPU release.

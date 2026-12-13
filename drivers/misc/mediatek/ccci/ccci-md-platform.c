@@ -16,6 +16,7 @@
 #include <linux/soc/mediatek/mtk_sip_svc.h>
 #include <linux/soc/mediatek/mt6893-md.h>
 
+#include "ccci-ccif.h"
 #include "ccci-md-platform.h"
 #include "ccci-md-power.h"
 #include "ccci-smem.h"
@@ -37,6 +38,8 @@ struct ccci_md_platform {
 	struct clk_bulk_data clocks[6];
 	struct device *lookup;
 	struct device *domain;
+	struct ccci_ccif *ccif;
+	bool ccif_prepared;
 };
 
 /* Independent hardware check also catches a genpd power-off veto/failure. */
@@ -255,18 +258,71 @@ static ssize_t md_power_store(struct device *dev, struct device_attribute *attr,
 		ret = ccci_md_power_on(&md->power);
 	else if (sysfs_streq(buf, "takeover"))
 		ret = ccci_md_power_takeover(&md->power);
-	else if (sysfs_streq(buf, "off"))
+	else if (sysfs_streq(buf, "off")) {
+		if (md->ccif_prepared) {
+			ret = ccci_ccif_stop(md->ccif);
+			if (ret)
+				goto out;
+			md->ccif_prepared = false;
+		}
 		ret = ccci_md_power_off(&md->power);
+	}
 	else
 		ret = -EINVAL;
 	if (ret)
 		dev_err(dev, "MD platform request failed at %s: %d\n", md->power.step, ret);
+out:
 	mutex_unlock(&md->lock);
 	return ret ?: count;
 }
 static DEVICE_ATTR_RW(md_power);
 
-static struct attribute *md_attrs[] = { &dev_attr_md_power.attr, NULL };
+static ssize_t ccif_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct ccci_md_platform *md = dev_get_drvdata(dev);
+	ssize_t ret;
+
+	if (!md->ccif)
+		return -EOPNOTSUPP;
+	mutex_lock(&md->lock);
+	ret = ccci_ccif_status(md->ccif, buf);
+	mutex_unlock(&md->lock);
+	return ret;
+}
+
+static ssize_t ccif_store(struct device *dev, struct device_attribute *attr,
+			  const char *buf, size_t count)
+{
+	struct ccci_md_platform *md = dev_get_drvdata(dev);
+	int ret;
+
+	if (!md->ccif)
+		return -EOPNOTSUPP;
+	mutex_lock(&md->lock);
+	if (sysfs_streq(buf, "prepare")) {
+		if (md->power.state != CCCI_MD_POWERED || !md->power.clocks ||
+		    !md->power.domain) {
+			ret = -EHOSTDOWN;
+		} else {
+			ret = md_domain_check(md, true);
+			if (!ret)
+				ret = ccci_ccif_prepare(md->ccif);
+			if (!ret)
+				md->ccif_prepared = true;
+		}
+	} else if (sysfs_streq(buf, "stop")) {
+		ret = md->ccif_prepared ? ccci_ccif_stop(md->ccif) : 0;
+		if (!ret)
+			md->ccif_prepared = false;
+	} else {
+		ret = -EINVAL;
+	}
+	mutex_unlock(&md->lock);
+	return ret ?: count;
+}
+static DEVICE_ATTR_RW(ccif);
+
+static struct attribute *md_attrs[] = { &dev_attr_md_power.attr, &dev_attr_ccif.attr, NULL };
 static const struct attribute_group md_group = { .attrs = md_attrs };
 
 static void md_lookup_release(struct device *dev)
@@ -373,6 +429,12 @@ int ccci_md_platform_create(struct platform_device *pdev, const struct ccci_smem
 		dev_info(dev, "MD rail %s: %d uV, enabled=%d (not owned by AP)\n",
 			 supplies[i], md->voltage[i],
 			 regulator_is_enabled(md->rails[i]));
+	if (IS_ENABLED(CONFIG_MTK_CCCI_CCIF)) {
+		md->ccif = ccci_ccif_create(pdev, &md->smem, md->infra);
+		if (IS_ERR(md->ccif))
+			return dev_err_probe(dev, PTR_ERR(md->ccif),
+					     "CCIF reservation failed\n");
+	}
 	ret = md_attach_domain(dev, md);
 	if (ret)
 		return dev_err_probe(dev, ret, "MD1 domain attachment failed\n");
@@ -397,7 +459,14 @@ void ccci_md_platform_shutdown(struct platform_device *pdev)
 	if (!md)
 		return;
 	mutex_lock(&md->lock);
+	if (md->ccif_prepared) {
+		ret = ccci_ccif_stop(md->ccif);
+		if (ret)
+			goto out;
+		md->ccif_prepared = false;
+	}
 	ret = md->power.state == CCCI_MD_INHERITED ? 0 : ccci_md_power_off(&md->power);
+out:
 	if (ret)
 		dev_warn(&pdev->dev, "MD shutdown held at %s: %d\n", md->power.step, ret);
 	mutex_unlock(&md->lock);
