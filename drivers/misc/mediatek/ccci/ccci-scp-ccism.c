@@ -52,6 +52,7 @@ struct ccci_scp_ccism {
 	atomic_t scp_state;
 	bool ipi_registered;
 	bool scp_init_sent;
+	bool ack_seen;
 	bool rbready;
 	bool init_sent;
 	bool done_sent;
@@ -110,23 +111,36 @@ int ccci_scp_ccism_receive(void *context, const struct ccci_ccif_event *event)
 	u32 message;
 
 	if (!ccism || !event || event->type != CCCI_CCIF_EVENT_RING ||
-	    event->header.channel != 3 || event->size < 16)
+	    (event->header.channel != 2 && event->header.channel != 3) ||
+	    event->size < 16)
 		return 0;
 	data = event->data;
 	message = get_unaligned_le32(data + 4);
-	dev_info(ccism->dev, "system ch3 message=0x%x size=%u\n", message, event->size);
+	dev_info(ccism->dev, "system ch%u message=0x%x size=%u\n",
+		 event->header.channel, message, event->size);
+	if (message == CCCI_SYS_CCISM_SHM_INIT_DONE) {
+		dev_info(ccism->dev, "MD CCISM SHM_INIT_DONE\n");
+		return 0;
+	}
 	if (message != CCCI_SYS_CCISM_SHM_INIT_ACK)
 		return 0;
+	ccism->ack_seen = true;
 	if (!ccism->shm) {
 		dev_err(ccism->dev, "CCISM_SCP window unavailable\n");
 		ccism->failed = true;
 		return 0;
 	}
 	memset_io(ccism->shm, 0, ccism->shm_size);
-	dev_info(ccism->dev, "CCISM_SHM_INIT_ACK: cleared 0x%x bytes, SCP SHM_INIT ap=0x%x\n",
-		 ccism->shm_size, ccism->shm_phys);
-	if (ccci_scp_ipi_send(ccism, CCCI_OP_SHM_INIT, ccism->shm_phys))
+	dev_info(ccism->dev, "CCISM_SHM_INIT_ACK: cleared 0x%x bytes\n",
+		 ccism->shm_size);
+	if (!ccism->scp_init_sent && ccci_scp_ccism_scp_init(ccism))
 		ccism->failed = true;
+	/* ACK means the MD consumed INIT, so the system queue is free again. */
+	if (!ccism->failed && ccism->rbready && !ccism->done_sent &&
+	    !ccci_ccif_system_send(ccism->ccif, CCCI_SYS_CCISM_SHM_INIT_DONE, 0)) {
+		ccism->done_sent = true;
+		dev_info(ccism->dev, "CCISM SHM_INIT_DONE sent to MD\n");
+	}
 	return 0;
 }
 
@@ -184,7 +198,7 @@ bool ccci_scp_ccism_poll(struct ccci_scp_ccism *ccism)
 		return false;
 	if (ret)
 		return true;
-	if (ccism->rbready && !ccism->done_sent && ccci_ccif_hs1_seen(ccism->ccif) &&
+	if (ccism->ack_seen && ccism->rbready && !ccism->done_sent &&
 	    !ccci_ccif_system_send(ccism->ccif, CCCI_SYS_CCISM_SHM_INIT_DONE, 0)) {
 		ccism->done_sent = true;
 		dev_info(ccism->dev, "CCISM SHM_INIT_DONE sent to MD\n");
