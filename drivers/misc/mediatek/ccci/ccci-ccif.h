@@ -25,6 +25,7 @@ int ccci_ccif_receive_start(struct ccci_ccif *ccif, ccci_ccif_consume_fn consume
 int ccci_ccif_handshake_start(struct ccci_ccif *ccif, const struct ccci_runtime_offer *offers,
 			      ccci_ccif_consume_fn port, void *context);
 ssize_t ccci_ccif_handshake_status(struct ccci_ccif *ccif, char *buf);
+bool ccci_ccif_hs2_seen(struct ccci_ccif *ccif);
 /* Pre-start only; callback may enqueue work but must not acquire mutexes. */
 int ccci_ccif_set_fault(struct ccci_ccif *ccif,
 			void (*fault)(void *context, int error), void *context);
@@ -102,6 +103,11 @@ static inline int ccci_ccif_handshake_start(struct ccci_ccif *ccif,
 static inline ssize_t ccci_ccif_handshake_status(struct ccci_ccif *ccif, char *buf)
 {
 	return -EOPNOTSUPP;
+}
+
+static inline bool ccci_ccif_hs2_seen(struct ccci_ccif *ccif)
+{
+	return false;
 }
 
 static inline int ccci_ccif_system_send(struct ccci_ccif *ccif, u32 message, u32 reserved)

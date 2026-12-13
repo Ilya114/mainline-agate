@@ -47,3 +47,12 @@ config MTK_CCCI_HANDSHAKE
 	  Add the bounded runtime offer/reply builder and the timed HS1/HS2
 	  control consumer.  No start caller is installed by this option; a
 	  later owner must provide the SCP/service gates and the CPU release.
+
+config MTK_CCCI_LEGACY
+	bool "Legacy /dev/ccci_fs and /dev/ccci_rpc endpoints"
+	depends on MTK_CCCI_CCIF && MTK_CCCI_HANDSHAKE
+	help
+	  Expose the vendor CCCI packet ABI to userspace: /dev/ccci_fs for
+	  channel 15 FAT-style FS TLVs and /dev/ccci_rpc for channel 33
+	  queries.  This is what mtk-ccci-fsd (Phonewave) expects.  The
+	  transport keeps sequence/assert ownership in the kernel.

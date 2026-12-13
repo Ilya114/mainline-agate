@@ -629,6 +629,11 @@ ssize_t ccci_ccif_handshake_status(struct ccci_ccif *ccif, char *buf)
 	return ccci_ccif_control_status(ccif->control, buf);
 }
 
+bool ccci_ccif_hs2_seen(struct ccci_ccif *ccif)
+{
+	return ccci_ccif_control_hs2_seen(ccif->control);
+}
+
 struct ccci_ccif *ccci_ccif_create(struct platform_device *pdev,
 				   const struct ccci_smem_layout *smem, struct regmap *infra)
 {
