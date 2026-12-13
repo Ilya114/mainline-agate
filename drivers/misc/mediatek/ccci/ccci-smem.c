@@ -6,20 +6,32 @@
 
 struct ccci_smem_default {
 	u32 id;
+	u32 offset;
 	u32 size;
 	bool preserve;
 };
 
-/* A's mt6885 table with CCCI_USE_DFD_OFFSET_0, security SMEM disabled. */
+/* Same-board 6297 noncached layout; offsets are explicit, not linear sums. */
 static const struct ccci_smem_default ccci_smem_defaults[] = {
-	{ 10, 0, false }, { 27, 0, false }, { 31, 0, false },
-	{ 29, 0, true }, { 12, 2 * 1024, false }, { 13, 14 * 1024, false },
-	{ 18, 42 * 1024, false }, { 14, 4 * 1024, false },
-	{ 15, 1024, false }, { 33, 512, false }, { 0, 512, false },
-	{ 16, 32 * 1024, false }, { 4, 4 * 1024, true },
-	{ 7, 8 * 1024, false }, { 8, 4 * 1024, false },
-	{ 9, 52 * 1024, true }, { 19, 721 * 1024, true },
-	{ 20, 121 * 1024, true },
+	{ 12, 0, 2 * 1024, false },
+	{ 13, 2 * 1024, 14 * 1024, false },
+	{ 18, 16 * 1024, 42 * 1024, false },
+	{ 14, 58 * 1024, 4 * 1024, false },
+	{ 15, 62 * 1024, 1024, false },
+	{ 33, 63 * 1024, 512, false },
+	{ 0, 63 * 1024 + 512, 512, false },
+	{ 16, 64 * 1024, 32 * 1024, false },
+	{ 4, 96 * 1024, 4 * 1024, true },
+	{ 7, 100 * 1024, 8 * 1024, false },
+	{ 8, 108 * 1024, 4 * 1024, false },
+	{ 9, 112 * 1024, 52 * 1024, true },
+	{ 19, 164 * 1024, 721 * 1024, true },
+	{ 20, 885 * 1024, 121 * 1024, true },
+	/* LK-provided extended regions; offsets/sizes come from nc_smem_info_ext. */
+	{ 27, 0, 0, false },
+	{ 31, 0, 0, false },
+	{ 10, 0, 0, false },
+	{ 29, 0, 0, false },
 };
 
 /* Only use this after the complete LK linked list has been validated. */
@@ -99,7 +111,7 @@ static int ccci_smem_gaps(struct ccci_smem_layout *layout)
 static int ccci_smem_nc(struct ccci_smem_layout *layout, const u8 *ext, u32 count)
 {
 	const struct ccci_smem_default *entry;
-	u32 i, j, offset = 0, size, ap, md, id;
+	u32 i, j, offset, size, ap, md, id;
 	bool found;
 	int ret;
 
@@ -116,6 +128,7 @@ static int ccci_smem_nc(struct ccci_smem_layout *layout, const u8 *ext, u32 coun
 	}
 	for (i = 0; i < ARRAY_SIZE(ccci_smem_defaults); i++) {
 		entry = &ccci_smem_defaults[i];
+		offset = entry->offset;
 		size = entry->size;
 		found = false;
 		for (j = 0; j < count; j++) {
@@ -126,20 +139,18 @@ static int ccci_smem_nc(struct ccci_smem_layout *layout, const u8 *ext, u32 coun
 			/* This board uses equal AP and MD offsets, not arbitrary remaps. */
 			if (ap != md)
 				return -EPROTO;
-			if (ap || !i)
-				offset = ap;
+			offset = ap;
 			size = get_unaligned_le32(ext + j * 16 + 8);
 			found = true;
 			break;
 		}
-		/* These two anchors cannot be reconstructed from a linear sum. */
+		/* The LK must provide these two extended regions explicitly. */
 		if ((entry->id == 10 || entry->id == 31) && (!found || !size))
 			return -ENODATA;
 		ret = ccci_smem_add(layout, entry->id, offset, size, false,
 				    entry->preserve, found);
 		if (ret)
 			return ret;
-		offset += size;
 	}
 	return 0;
 }
