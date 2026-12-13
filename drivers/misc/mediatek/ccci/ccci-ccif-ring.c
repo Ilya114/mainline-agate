@@ -173,33 +173,19 @@ static int ring_control(struct ccci_ccif_ring *r, bool tx, u32 *read, u32 *write
 		return ring_bad_control(r, tx, control + 8, value, length);
 	if (*write >= length || (*write & 7))
 		return ring_bad_control(r, tx, control + 4, *write, length);
-	if (*read >= length || (*read & 7)) {
-		if (tx && *read < length && (*read & 7) == 4 &&
-		    *read - 4 != *write) {
-			unsigned int retries = 0;
-			u32 sample = 0;
-			u32 next = *read + 4;
-
-			/* Accept only the next slot boundary actually read from MD. */
-			if (next == length)
-				next = 0;
-			ret = ring_get(r, control, &sample);
-			/* A changing but unexpected value is not safe to retry. */
-			while (!ret && sample == *read && r->ops->wait_tx_read &&
-			       retries < TX_READ_RETRIES) {
-				r->ops->wait_tx_read(r->context);
-				retries++;
-				ret = ring_get(r, control, &sample);
-			}
-			if (r->ops->bad_tx_read)
-				r->ops->bad_tx_read(r->context, r->slot.offset + control,
-						    *read, *write, length, ret, sample, retries);
-			if (ret || sample != next)
-				return -EBADMSG;
-			*read = sample;
-		} else {
+	if (*read >= length)
+		return ring_bad_control(r, tx, control, *read, length);
+	if (*read & 7) {
+		/*
+		 * The modem publishes the TX consumer position in 4-byte steps,
+		 * and may advance it across several consumed slots between our
+		 * header check and this read.  Rounding down can only understate
+		 * the free space (never overwrite unconsumed data); rejecting it
+		 * turned a fast FS drain into a fatal -EBADMSG.
+		 */
+		if (!tx)
 			return ring_bad_control(r, tx, control, *read, length);
-		}
+		*read &= ~7u;
 	}
 	r->ops->fence(r->context, false);
 	return 0;
