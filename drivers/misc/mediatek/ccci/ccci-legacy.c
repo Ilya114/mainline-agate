@@ -14,6 +14,8 @@
 #include <linux/cdev.h>
 #include <linux/device.h>
 #include <linux/fs.h>
+#include <linux/delay.h>
+#include <linux/jiffies.h>
 #include <linux/kernel.h>
 #include <linux/list.h>
 #include <linux/poll.h>
@@ -163,8 +165,23 @@ static ssize_t ccci_legacy_write(struct file *file, const char __user *buf,
 		kfree(copy);
 		return -EINVAL;
 	}
-	ret = ccci_ccif_service_send(legacy->ccif, copy, count,
-				     ccci_ccif_hs2_seen(legacy->ccif));
+	/*
+	 * The MD services one doorbell per queue at a time, so a multi-fragment
+	 * reply would otherwise race its ACK and fail fast.  The vendor char port
+	 * blocks here; do the same for up to five seconds instead of making the
+	 * userspace daemon burn its retries in a tenth of a second.
+	 */
+	for (unsigned int tries = 0; ; tries++) {
+		ret = ccci_ccif_service_send(legacy->ccif, copy, count,
+					     ccci_ccif_hs2_seen(legacy->ccif));
+		if (ret != -EBUSY && ret != -ENOSPC)
+			break;
+		if (tries >= 500) {
+			ret = -EBUSY;
+			break;
+		}
+		msleep(10);
+	}
 	kfree(copy);
 	return ret ?: count;
 }
@@ -290,8 +307,11 @@ int ccci_legacy_receive(void *context, const struct ccci_ccif_event *event)
 		ep = &legacy->ep[1];
 	else {
 		/* AT/net ports are not exposed yet; keep the first ones visible. */
-		pr_info_ratelimited("ccci: legacy drop channel %u size %u\n",
-				    channel, event->size);
+		pr_info_ratelimited("ccci: legacy drop ch%u size=%u data=%#x,%#x resv=%#x\n",
+				    channel, event->size,
+				    get_unaligned_le32(event->data),
+				    get_unaligned_le32(event->data + 4),
+				    get_unaligned_le32(event->data + 12));
 		return 0;
 	}
 	if (event->size < 16 || event->size > ep->max_len) {

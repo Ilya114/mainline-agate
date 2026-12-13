@@ -29,6 +29,8 @@ struct ccci_ccif {
 	bool tx_active;
 	u16 tx_sequence;
 	u16 service_sequence[4];
+	u32 service_tx;
+	u32 service_busy;
 	int tx_error;
 	struct ccci_ccif_rx *rx;
 	struct ccci_ccif_controller *control;
@@ -451,11 +453,12 @@ int ccci_ccif_rearm(struct ccci_ccif *ccif, bool commit)
 ssize_t ccci_ccif_status(struct ccci_ccif *ccif, char *buf)
 {
 	return sysfs_emit(buf,
-			  "step=%s error=%d attempted=%u prepared=%u rx_error=%d irq_armed=%u tx_error=%d tx_sequence=%u hs1=%u hs2=%u normal_bytes=%u exception_bytes=%u debug_md=%#x debug_size=%u cpu_release_issued=0\n",
+			  "step=%s error=%d attempted=%u prepared=%u rx_error=%d irq_armed=%u tx_error=%d tx_sequence=%u service_tx=%u service_busy=%u hs1=%u hs2=%u normal_bytes=%u exception_bytes=%u debug_md=%#x debug_size=%u cpu_release_issued=0\n",
 			  ccif->step, ccif->error, ccif->attempted, ccif->prepared,
 			  ccci_ccif_rx_error(ccif->rx),
 			  ccci_ccif_rx_armed(ccif->rx), READ_ONCE(ccif->tx_error),
 			  READ_ONCE(ccif->tx_sequence),
+			  READ_ONCE(ccif->service_tx), READ_ONCE(ccif->service_busy),
 			  ccci_ccif_hs1_seen(ccif), ccci_ccif_hs2_seen(ccif),
 			  ccif->layout.used[0], ccif->layout.used[1],
 			  ccif->layout.debug_md, ccif->layout.debug_size);
@@ -504,6 +507,7 @@ static int ccif_transmit(struct ccci_ccif *ccif, u8 *copy, u32 size, u32 channel
 	busy = readl(ccif->ap + 4);
 	if (busy & BIT(queue)) {
 		ret = -EBUSY;
+		ccif->service_busy++;
 		pr_info_ratelimited("ccci: service send deferred: channel=%u queue=%u busy=%#x\n",
 				    channel, queue, busy);
 		goto out;
@@ -526,6 +530,7 @@ static int ccif_transmit(struct ccci_ccif *ccif, u8 *copy, u32 size, u32 channel
 		goto out;
 	}
 	ccif->service_sequence[index] = (ccif->service_sequence[index] + 1) & 0x7fff;
+	ccif->service_tx++;
 	/* Complete WC payload and producer stores before ordinary queue doorbell. */
 	mb();
 	writel(BIT(queue), ccif->ap + 4);
