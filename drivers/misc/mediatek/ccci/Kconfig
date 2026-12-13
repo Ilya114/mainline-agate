@@ -82,3 +82,12 @@ config MTK_CCCI_CCISM_SYNC
 	  boot sync: SHM_INIT to MD, clear CCISM_SCP plus SCP IPI SHM_INIT on
 	  ACK, then SHM_INIT_DONE when the SCP reports RBREADY.  The SCP is
 	  never reset or restarted by this option.
+
+config MTK_CCCI_AT
+	bool "Expose the chopin AT/MUX byte pipe"
+	depends on MTK_CCCI_MD_BOOT
+	help
+	  Expose /dev/ccci-at0 as a root-only byte pipe for the modem's
+	  CCCI UART2 AT/MUX channel (RX channel 10, TX channel 12, queue 5).
+	  The kernel owns only the CCCI header; userspace owns the 0710
+	  stream.  No AT command is parsed or answered here.
