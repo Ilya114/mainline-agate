@@ -8,3 +8,5 @@ mt6893-ccci-lk-$(CONFIG_MTK_CCCI_CCIF) += ccci-ccif.o ccci-ccif-ring.o \
 mt6893-ccci-lk-$(CONFIG_MTK_CCCI_HANDSHAKE) += ccci-runtime.o ccci-runtime-profile.o \
 	ccci-ccif-tx.o ccci-handshake.o ccci-ccif-control.o
 mt6893-ccci-lk-$(CONFIG_MTK_CCCI_LEGACY) += ccci-legacy.o
+mt6893-ccci-lk-$(CONFIG_MTK_CCCI_NVRAM_CACHE) += ccci-nvram-cache.o
+mt6893-ccci-lk-$(CONFIG_MTK_CCCI_MD_BOOT) += ccci-smem-clear.o ccci-rtc32k.o

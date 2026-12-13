@@ -16,6 +16,11 @@
 #include <linux/soc/mediatek/mtk_sip_svc.h>
 #include <linux/soc/mediatek/mt6893-md.h>
 
+#include "ccci-nvram-cache.h"
+#include "ccci-rtc32k.h"
+#include "ccci-runtime.h"
+#include "ccci-smem-clear.h"
+
 #include "ccci-ccif.h"
 #include "ccci-legacy.h"
 #include "ccci-md-platform.h"
@@ -30,6 +35,7 @@
 struct ccci_md_platform {
 	/* Serializes commands, state reporting and shutdown. */
 	struct mutex lock;
+	struct device *dev;
 	struct ccci_md_power power;
 	struct ccci_smem_layout smem;
 	struct regmap *spm;
@@ -41,6 +47,14 @@ struct ccci_md_platform {
 	struct device *domain;
 	struct ccci_ccif *ccif;
 	struct ccci_legacy *legacy;
+	struct ccci_nvram_cache *cache;
+	struct ccci_runtime_offer offers[CCCI_RUNTIME_FEATURES];
+	enum { MD_BOOT_IDLE, MD_BOOT_PREPARED, MD_BOOT_RELEASED, MD_BOOT_FAILED } boot_state;
+	enum ccci_runtime_crystal crystal;
+	u64 generation;
+	u32 boot_ret;
+	u32 boot_status0;
+	u32 boot_status1;
 	bool ccif_prepared;
 };
 
@@ -233,6 +247,79 @@ static const struct ccci_md_power_ops md_power_ops = {
 	.handoff_acquire = md_handoff_acquire,
 };
 
+static int md_boot_prepare(struct ccci_md_platform *md)
+{
+	struct ccci_runtime_boot info = {
+		.booting_start_id = 0,
+		.crystal = md->crystal,
+	};
+	int ret;
+
+	if (md->boot_state != MD_BOOT_IDLE)
+		return -EBUSY;
+	if (md->power.state != CCCI_MD_POWERED || !md->power.clocks || !md->power.domain)
+		return -EHOSTDOWN;
+	if (!md->ccif_prepared) {
+		ret = md_domain_check(md, true);
+		if (ret)
+			return ret;
+		ret = ccci_ccif_prepare(md->ccif);
+		if (ret)
+			return ret;
+		md->ccif_prepared = true;
+	}
+	md->generation++;
+	ret = ccci_nvram_cache_prepare(md->cache);
+	if (!ret)
+		ret = ccci_smem_clear_first(md->dev, &md->smem);
+	if (!ret)
+		ret = ccci_runtime_bootstrap(&md->smem, &info, md->offers);
+	if (ret) {
+		md->boot_state = MD_BOOT_FAILED;
+		return ret;
+	}
+	md->boot_state = MD_BOOT_PREPARED;
+	return 0;
+}
+
+static int md_boot_release(struct ccci_md_platform *md)
+{
+	struct arm_smccc_res res;
+	int ret;
+
+	if (md->boot_state != MD_BOOT_PREPARED)
+		return -EINVAL;
+	if (!ccci_legacy_fs_connected(md->legacy))
+		return -EHOSTDOWN;
+	ret = ccci_ccif_handshake_start(md->ccif, md->offers,
+					ccci_legacy_receive, md->legacy);
+	if (ret) {
+		md->boot_state = MD_BOOT_FAILED;
+		return ret;
+	}
+	arm_smccc_smc(MTK_SIP_KERNEL_CCCI_CONTROL, 6, 0,
+		      0, 0, 0, 0, 0, &res);
+	md->boot_ret = res.a0;
+	md->boot_status0 = res.a1;
+	md->boot_status1 = res.a2;
+	if (res.a0 == (unsigned long)SMCCC_RET_NOT_SUPPORTED) {
+		ret = -EOPNOTSUPP;
+		goto fail;
+	}
+	if (res.a0) {
+		ret = -EIO;
+		goto fail;
+	}
+	md->boot_state = MD_BOOT_RELEASED;
+	return 0;
+fail:
+	ccci_ccif_quiesce_rx(md->ccif);
+	ccci_ccif_stop(md->ccif);
+	md->ccif_prepared = false;
+	md->boot_state = MD_BOOT_FAILED;
+	return ret;
+}
+
 static ssize_t md_power_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
 	static const char * const states[] = { "cold", "powered", "stopped", "lk-on", "fault" };
@@ -261,6 +348,10 @@ static ssize_t md_power_store(struct device *dev, struct device_attribute *attr,
 	else if (sysfs_streq(buf, "takeover"))
 		ret = ccci_md_power_takeover(&md->power);
 	else if (sysfs_streq(buf, "off")) {
+		if (md->boot_state == MD_BOOT_RELEASED) {
+			ret = -EBUSY;
+			goto out;
+		}
 		if (md->ccif_prepared) {
 			ret = ccci_ccif_stop(md->ccif);
 			if (ret)
@@ -268,6 +359,10 @@ static ssize_t md_power_store(struct device *dev, struct device_attribute *attr,
 			md->ccif_prepared = false;
 		}
 		ret = ccci_md_power_off(&md->power);
+		if (!ret && md->boot_state != MD_BOOT_IDLE) {
+			ccci_nvram_cache_stop(md->cache);
+			md->boot_state = MD_BOOT_IDLE;
+		}
 	}
 	else
 		ret = -EINVAL;
@@ -278,6 +373,52 @@ out:
 	return ret ?: count;
 }
 static DEVICE_ATTR_RW(md_power);
+
+static ssize_t md_boot_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	static const char * const states[] = { "idle", "prepared", "released", "failed" };
+	struct ccci_md_platform *md = dev_get_drvdata(dev);
+	const char *crystal = "unknown";
+	unsigned int supported = 0;
+	ssize_t ret;
+
+	for (unsigned int i = 0; i < CCCI_RUNTIME_FEATURES; i++)
+		if (md->offers[i].supported)
+			supported++;
+	if (md->crystal == CCCI_RUNTIME_CRYSTAL_PRESENT)
+		crystal = "present";
+	else if (md->crystal == CCCI_RUNTIME_CRYSTAL_ABSENT)
+		crystal = "absent";
+	mutex_lock(&md->lock);
+	ret = sysfs_emit(buf,
+			 "state=%s generation=%llu crystal=%s fs_connected=%u offers=%u boot_ret=%u status0=0x%x status1=0x%x cpu_release_issued=%u\n",
+			 states[md->boot_state], md->generation, crystal,
+			 ccci_legacy_fs_connected(md->legacy), supported,
+			 md->boot_ret, md->boot_status0, md->boot_status1,
+			 md->boot_state == MD_BOOT_RELEASED);
+	mutex_unlock(&md->lock);
+	return ret;
+}
+
+static ssize_t md_boot_store(struct device *dev, struct device_attribute *attr,
+			     const char *buf, size_t count)
+{
+	struct ccci_md_platform *md = dev_get_drvdata(dev);
+	int ret;
+
+	mutex_lock(&md->lock);
+	if (sysfs_streq(buf, "prepare"))
+		ret = md_boot_prepare(md);
+	else if (sysfs_streq(buf, "release"))
+		ret = md_boot_release(md);
+	else
+		ret = -EINVAL;
+	if (ret)
+		dev_err(dev, "MD boot request failed: %d\n", ret);
+	mutex_unlock(&md->lock);
+	return ret ?: count;
+}
+static DEVICE_ATTR_RW(md_boot);
 
 static ssize_t ccif_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
@@ -324,7 +465,9 @@ static ssize_t ccif_store(struct device *dev, struct device_attribute *attr,
 }
 static DEVICE_ATTR_RW(ccif);
 
-static struct attribute *md_attrs[] = { &dev_attr_md_power.attr, &dev_attr_ccif.attr, NULL };
+static struct attribute *md_attrs[] = {
+	&dev_attr_md_power.attr, &dev_attr_ccif.attr, &dev_attr_md_boot.attr, NULL
+};
 static const struct attribute_group md_group = { .attrs = md_attrs };
 
 static void md_lookup_release(struct device *dev)
@@ -392,6 +535,7 @@ int ccci_md_platform_create(struct platform_device *pdev, const struct ccci_smem
 	if (!md)
 		return -ENOMEM;
 	mutex_init(&md->lock);
+	md->dev = dev;
 	md->smem = *layout;
 	md->spm = syscon_regmap_lookup_by_phandle(dev->of_node, "mediatek,spm");
 	if (IS_ERR(md->spm))
@@ -443,6 +587,19 @@ int ccci_md_platform_create(struct platform_device *pdev, const struct ccci_smem
 			return dev_err_probe(dev, PTR_ERR(md->legacy),
 					     "legacy CCCI endpoints unavailable\n");
 	}
+	if (IS_ENABLED(CONFIG_MTK_CCCI_NVRAM_CACHE)) {
+		md->cache = ccci_nvram_cache_create(dev, &md->smem);
+		if (IS_ERR(md->cache))
+			return dev_err_probe(dev, PTR_ERR(md->cache),
+					     "NVRAM cache geometry unavailable\n");
+	}
+	if (IS_ENABLED(CONFIG_MTK_CCCI_MD_BOOT)) {
+		enum ccci_rtc32k_source source;
+
+		ret = ccci_rtc32k_read(dev, &md->crystal, &source);
+		if (ret)
+			return dev_err_probe(dev, ret, "32 kHz crystal fact unavailable\n");
+	}
 	ret = md_attach_domain(dev, md);
 	if (ret)
 		return dev_err_probe(dev, ret, "MD1 domain attachment failed\n");
@@ -467,6 +624,11 @@ void ccci_md_platform_shutdown(struct platform_device *pdev)
 	if (!md)
 		return;
 	mutex_lock(&md->lock);
+	if (md->boot_state == MD_BOOT_RELEASED) {
+		dev_info(&pdev->dev, "MD CPU was released; leaving it running across shutdown\n");
+		mutex_unlock(&md->lock);
+		return;
+	}
 	if (md->ccif_prepared) {
 		ret = ccci_ccif_stop(md->ccif);
 		if (ret)
