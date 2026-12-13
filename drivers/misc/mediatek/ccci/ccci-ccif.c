@@ -549,13 +549,12 @@ int ccci_ccif_service_send(struct ccci_ccif *ccif, const void *packet, u32 size,
 	    get_unaligned_le32(input + 4) != size)
 		return -EINVAL;
 	channel = get_unaligned_le32(input + 8) & 0xffff;
+	/* reserved is opqaue to the transport, exactly like the vendor char port. */
 	if (channel == 15) {
-		if (get_unaligned_le32(input + 12) >= 5)
-			return -ERANGE;
 		queue = 4;
 		index = 0;
 	} else if (channel == 33) {
-		if (size < 24 || size > 2048 || get_unaligned_le32(input + 12) > 2)
+		if (size < 24 || size > 2048)
 			return -ERANGE;
 		queue = 1;
 		index = 1;
