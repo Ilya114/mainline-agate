@@ -51,6 +51,8 @@ struct ccci_scp_ccism {
 	struct ccci_ipi_msg rx_msg;
 	atomic_t scp_state;
 	bool ipi_registered;
+	bool scp_init_sent;
+	bool rbready;
 	bool init_sent;
 	bool done_sent;
 	bool failed;
@@ -89,8 +91,10 @@ static int ccci_scp_ipi_handler(unsigned int id, void *prdata, void *data,
 	state = msg->data;
 	atomic_set(&ccism->scp_state, state);
 	dev_info(ccism->dev, "SCP CCCI state=%d\n", state);
-	if (state != SCP_CCCI_STATE_RBREADY || !ccism->init_sent ||
-	    ccism->done_sent || !ccci_ccif_hs1_seen(ccism->ccif))
+	if (state != SCP_CCCI_STATE_RBREADY)
+		return 0;
+	ccism->rbready = true;
+	if (!ccism->init_sent || ccism->done_sent || !ccci_ccif_hs1_seen(ccism->ccif))
 		return 0;
 	if (!ccci_ccif_system_send(ccism->ccif, CCCI_SYS_CCISM_SHM_INIT_DONE, 0)) {
 		ccism->done_sent = true;
@@ -126,6 +130,29 @@ int ccci_scp_ccism_receive(void *context, const struct ccci_ccif_event *event)
 	return 0;
 }
 
+int ccci_scp_ccism_scp_init(struct ccci_scp_ccism *ccism)
+{
+	int ret;
+
+	if (!ccism)
+		return -EINVAL;
+	if (ccism->scp_init_sent)
+		return 0;
+	if (!ccism->shm)
+		return -ENODEV;
+	memset_io(ccism->shm, 0, ccism->shm_size);
+	ret = ccci_scp_ipi_send(ccism, CCCI_OP_SHM_INIT, ccism->shm_phys);
+	if (ret) {
+		dev_err(ccism->dev, "SCP SHM_INIT failed: %d\n", ret);
+		ccism->failed = true;
+		return ret;
+	}
+	ccism->scp_init_sent = true;
+	dev_info(ccism->dev, "SCP SHM_INIT ap=0x%x size=0x%x\n",
+		 ccism->shm_phys, ccism->shm_size);
+	return 0;
+}
+
 int ccci_scp_ccism_kick(struct ccci_scp_ccism *ccism)
 {
 	int ret;
@@ -157,7 +184,12 @@ bool ccci_scp_ccism_poll(struct ccci_scp_ccism *ccism)
 		return false;
 	if (ret)
 		return true;
-	return true;
+	if (ccism->rbready && !ccism->done_sent && ccci_ccif_hs1_seen(ccism->ccif) &&
+	    !ccci_ccif_system_send(ccism->ccif, CCCI_SYS_CCISM_SHM_INIT_DONE, 0)) {
+		ccism->done_sent = true;
+		dev_info(ccism->dev, "CCISM SHM_INIT_DONE sent to MD\n");
+	}
+	return ccism->done_sent;
 }
 
 struct ccci_scp_ccism *ccci_scp_ccism_create(struct device *dev,
