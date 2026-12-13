@@ -6197,6 +6197,14 @@
 			mediatek,infracfg = <0x3c>;
 			phandle = <0x1c7>;
 
+			/* MT6893_POWER_DOMAIN_MD1 (24), see the power binding. */
+			md1: power-domain@24 {
+				reg = <24>;
+				#power-domain-cells = <0x00>;
+				mediatek,infracfg = <0x3c>;
+				status = "disabled";
+			};
+
 			power-domain@17 {
 				reg = <0x11>;
 				clocks = <&topckgen 0x74 &infracfg_ao 0x28 &infracfg_ao 0x22>;
