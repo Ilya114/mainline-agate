@@ -176,11 +176,20 @@ static ssize_t ccci_legacy_write(struct file *file, const char __user *buf,
 					     ccci_ccif_hs2_seen(legacy->ccif));
 		if (ret != -EBUSY && ret != -ENOSPC)
 			break;
-		if (tries >= 500) {
+		if (tries >= 30000) {
 			ret = -EBUSY;
 			break;
 		}
-		msleep(10);
+		/*
+		 * The MD acknowledges a queue in microseconds.  A 10 ms sleep
+		 * here stretched the 3600-item NVRAM pass to ~32 s and tripped
+		 * the modem's NVRAM-security deadline; spin first, then poll at
+		 * a few hundred microseconds for the remaining five seconds.
+		 */
+		if (tries < 50)
+			cpu_relax();
+		else
+			usleep_range(200, 400);
 	}
 	kfree(copy);
 	return ret ?: count;
