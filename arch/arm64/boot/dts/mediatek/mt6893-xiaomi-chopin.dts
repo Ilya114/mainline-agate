@@ -42,6 +42,8 @@
 		md-vsram-supply = <&mt_pmic_vsram_md_ldo_reg>;
 		mediatek,infracfg = <&infracfg_ao>;
 		mediatek,spm = <&spm_syscon>;
+		/* Stock FDT has no md_ccci_rtc/external-32k cell: RTC_32K_LESS. */
+		mediatek,no-external-32k;
 		status = "disabled";
 
 		/* Attached after the rails and clocks are validated; no auto power-on. */

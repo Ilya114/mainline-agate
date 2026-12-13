@@ -56,3 +56,20 @@ config MTK_CCCI_LEGACY
 	  channel 15 FAT-style FS TLVs and /dev/ccci_rpc for channel 33
 	  queries.  This is what mtk-ccci-fsd (Phonewave) expects.  The
 	  transport keeps sequence/assert ownership in the kernel.
+
+config MTK_CCCI_NVRAM_CACHE
+	bool "Own the chopin feature-36 NVRAM cache window"
+	depends on MTK_CCCI_MD_PLATFORM
+	help
+	  Map the cached user-32 window advertised by runtime feature 36 and
+	  apply the same-board first-start clear once.  No cache image is
+	  loaded and the region is never re-cleared on a later reconnect.
+
+config MTK_CCCI_MD_BOOT
+	bool "Build the chopin MD CPU release owner"
+	depends on MTK_CCCI_HANDSHAKE && MTK_CCCI_NVRAM_CACHE && MTK_CCCI_LEGACY
+	help
+	  Build the explicit MD boot owner: prepare the CCIF rings, NVRAM
+	  cache and shared-memory clears, publish the runtime offers, start
+	  the CCIF handshake and issue the single MD CPU boot SMC.  Requires
+	  the FS daemon to be connected before release.
