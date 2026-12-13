@@ -83,6 +83,7 @@ static int ccci_scp_ipi_handler(unsigned int id, void *prdata, void *data,
 
 	if (!ccism || !data || len * 4 < sizeof(*msg))
 		return -EINVAL;
+	dev_info(ccism->dev, "APCCCI IPI op=%u data=0x%x\n", msg->op_id, msg->data);
 	if (msg->op_id != CCCI_OP_SCP_STATE)
 		return 0;
 	state = msg->data;
@@ -109,10 +110,9 @@ int ccci_scp_ccism_receive(void *context, const struct ccci_ccif_event *event)
 		return 0;
 	data = event->data;
 	message = get_unaligned_le32(data + 4);
-	if (message != CCCI_SYS_CCISM_SHM_INIT_ACK) {
-		dev_dbg(ccism->dev, "system message 0x%x ignored\n", message);
+	dev_info(ccism->dev, "system ch3 message=0x%x size=%u\n", message, event->size);
+	if (message != CCCI_SYS_CCISM_SHM_INIT_ACK)
 		return 0;
-	}
 	if (!ccism->shm) {
 		dev_err(ccism->dev, "CCISM_SCP window unavailable\n");
 		ccism->failed = true;
@@ -126,6 +126,24 @@ int ccci_scp_ccism_receive(void *context, const struct ccci_ccif_event *event)
 	return 0;
 }
 
+int ccci_scp_ccism_kick(struct ccci_scp_ccism *ccism)
+{
+	int ret;
+
+	if (!ccism)
+		return -EINVAL;
+	if (ccism->failed)
+		return -EIO;
+	if (ccism->init_sent)
+		return 0;
+	ret = ccci_ccif_system_send(ccism->ccif, CCCI_SYS_CCISM_SHM_INIT, 0);
+	if (ret)
+		return ret;
+	ccism->init_sent = true;
+	dev_info(ccism->dev, "CCISM SHM_INIT queued before MD release\n");
+	return 0;
+}
+
 bool ccci_scp_ccism_poll(struct ccci_scp_ccism *ccism)
 {
 	int ret;
@@ -134,20 +152,11 @@ bool ccci_scp_ccism_poll(struct ccci_scp_ccism *ccism)
 		return true;
 	if (ccism->failed)
 		return true;
-	if (ccism->init_sent)
-		return true;
-	if (!ccci_ccif_hs1_seen(ccism->ccif))
-		return false;
-	ret = ccci_ccif_system_send(ccism->ccif, CCCI_SYS_CCISM_SHM_INIT, 0);
+	ret = ccci_scp_ccism_kick(ccism);
 	if (ret == -EBUSY)
 		return false;
-	if (ret) {
-		dev_err(ccism->dev, "CCISM SHM_INIT send failed: %d\n", ret);
-		ccism->failed = true;
+	if (ret)
 		return true;
-	}
-	ccism->init_sent = true;
-	dev_info(ccism->dev, "CCISM SHM_INIT sent to MD\n");
 	return true;
 }
 
