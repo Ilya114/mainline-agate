@@ -21,6 +21,8 @@ struct ccci_scp_ccism;
 struct ccci_scp_ccism *ccci_scp_ccism_create(struct device *dev,
 					     struct ccci_ccif *ccif,
 					     const struct ccci_smem_layout *smem);
+/* Clear CCISM_SCP and tell the SCP its AP view before the MD release. */
+int ccci_scp_ccism_scp_init(struct ccci_scp_ccism *ccism);
 /* Queue CCISM_SHM_INIT before the MD CPU release; safe to retry. */
 int ccci_scp_ccism_kick(struct ccci_scp_ccism *ccism);
 /* Returns true once SHM_INIT was sent (or a permanent error was logged). */
@@ -35,6 +37,7 @@ ccci_scp_ccism_create(struct device *dev, struct ccci_ccif *ccif,
 {
 	return NULL;
 }
+static inline int ccci_scp_ccism_scp_init(struct ccci_scp_ccism *ccism) { return -EOPNOTSUPP; }
 static inline int ccci_scp_ccism_kick(struct ccci_scp_ccism *ccism) { return -EOPNOTSUPP; }
 static inline bool ccci_scp_ccism_poll(struct ccci_scp_ccism *ccism) { return true; }
 static inline int ccci_scp_ccism_receive(void *context, const struct ccci_ccif_event *event)
