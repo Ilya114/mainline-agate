@@ -319,6 +319,9 @@ static int md_boot_release(struct ccci_md_platform *md)
 		md->boot_state = MD_BOOT_FAILED;
 		return ret;
 	}
+	/* Vendor queues CCISM_SHM_INIT before the MD CPU is released. */
+	if (IS_ENABLED(CONFIG_MTK_CCCI_CCISM_SYNC))
+		ccci_scp_ccism_kick(md->scp_ccism);
 	arm_smccc_smc(MTK_SIP_KERNEL_CCCI_CONTROL, 6, 0,
 		      0, 0, 0, 0, 0, &res);
 	md->boot_ret = res.a0;
