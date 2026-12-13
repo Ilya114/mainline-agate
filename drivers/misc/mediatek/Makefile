@@ -5,6 +5,7 @@
 obj-$(CONFIG_MTK_CMDQ_MBOX_EXT) += cmdq/
 obj-$(CONFIG_MTK_COMBO) += connectivity/
 obj-$(CONFIG_MTK_BTIF) += btif/
+obj-$(CONFIG_MTK_CCCI_LK_INSPECT) += ccci/
 obj-$(CONFIG_MTK_SCP_CHOPIN) += scp-chopin.o
 obj-$(CONFIG_MTK_TINYSYS_SCP_SUPPORT) += scp/
 obj-$(CONFIG_MTK_SENSORHUB) += sensor/2.0/
