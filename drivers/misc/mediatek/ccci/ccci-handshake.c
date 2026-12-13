@@ -90,6 +90,17 @@ int ccci_handshake_consume(struct ccci_handshake *hs, const struct ccci_ccif_eve
 	if (ret)
 		return handshake_fail(hs, ret);
 	kind = ccci_ccif_control_decode(&header);
+	/*
+	 * The modem spends up to a minute reading NVRAM/FS after HS1.  The
+	 * same-board FSM re-arms its boot poll on every FS request, so an
+	 * active service channel must extend the HS2 deadline as well.
+	 */
+	if (event->type == CCCI_CCIF_EVENT_RING && header.channel != 0 &&
+	    hs->state == CCCI_HANDSHAKE_WAIT_HS2) {
+		if (now_ms > U64_MAX - CCCI_HANDSHAKE_TIMEOUT_MS)
+			return handshake_fail(hs, -ERANGE);
+		hs->deadline_ms = now_ms + CCCI_HANDSHAKE_TIMEOUT_MS;
+	}
 	if (event->type == CCCI_CCIF_EVENT_SRAM) {
 		if (hs->state != CCCI_HANDSHAKE_WAIT_HS1 || kind != CCCI_CCIF_CONTROL_HS1)
 			return handshake_fail(hs, -EPROTO);

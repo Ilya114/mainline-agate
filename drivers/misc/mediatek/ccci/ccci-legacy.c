@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Legacy CCCI userspace endpoints: /dev/ccci_fs (channel 15) and
- * /dev/ccci_rpc (channel 33), matching the vendor packet ABI used by
- * mtk-ccci-fsd:
+ * Legacy CCCI userspace endpoints: /dev/ccci_fs (RX 14 / TX 15) and
+ * /dev/ccci_rpc (RX 32 / TX 33), matching the vendor packet ABI used by
+ * mtk-ccci-fsd.  The MD sends requests on the RX channel, the daemon replies
+ * on the TX channel; accepting only TX here silently dropped every NVRAM
+ * request and kept the modem from reaching HS2.
  *
  *   struct { u32 data[2]; u16 channel; u16 seq; u32 reserved; } header;
  *
@@ -25,8 +27,10 @@
 #include "ccci-ccif-rx.h"
 #include "ccci-legacy.h"
 
-#define CCCI_LEGACY_FS_CHANNEL		15
-#define CCCI_LEGACY_RPC_CHANNEL		33
+#define CCCI_LEGACY_FS_TX_CHANNEL	15
+#define CCCI_LEGACY_FS_RX_CHANNEL	14
+#define CCCI_LEGACY_RPC_TX_CHANNEL	33
+#define CCCI_LEGACY_RPC_RX_CHANNEL	32
 #define CCCI_LEGACY_FS_MAX		(16 + 0xd80)
 #define CCCI_LEGACY_RPC_MAX		2048
 #define CCCI_LEGACY_MAX_PACKETS		128
@@ -41,6 +45,7 @@ struct ccci_legacy_pkt {
 struct ccci_legacy_ep {
 	const char *name;
 	u16 channel;
+	u16 rx_channel;
 	u32 max_len;
 	spinlock_t lock;
 	struct list_head pkts;
@@ -228,13 +233,14 @@ void ccci_legacy_destroy(struct ccci_legacy *legacy)
 
 static int ccci_legacy_ep_init(struct ccci_legacy *legacy,
 			       struct ccci_legacy_ep *ep, const char *name,
-			       u16 channel, u32 max_len)
+			       u16 channel, u16 rx_channel, u32 max_len)
 {
 	dev_t devt;
 	int ret;
 
 	ep->name = name;
 	ep->channel = channel;
+	ep->rx_channel = rx_channel;
 	ep->max_len = max_len;
 	ep->legacy = legacy;
 	spin_lock_init(&ep->lock);
@@ -277,12 +283,16 @@ int ccci_legacy_receive(void *context, const struct ccci_ccif_event *event)
 	if (!legacy || !event || event->type != CCCI_CCIF_EVENT_RING)
 		return 0;
 	channel = event->header.channel;
-	if (channel == CCCI_LEGACY_FS_CHANNEL)
+	if (channel == legacy->ep[0].rx_channel)
 		ep = &legacy->ep[0];
-	else if (channel == CCCI_LEGACY_RPC_CHANNEL)
+	else if (channel == legacy->ep[1].rx_channel)
 		ep = &legacy->ep[1];
-	else
-		return 0;	/* AT/net ports are not exposed yet. */
+	else {
+		/* AT/net ports are not exposed yet; keep the first ones visible. */
+		pr_info_ratelimited("ccci: legacy drop channel %u size %u\n",
+				    channel, event->size);
+		return 0;
+	}
 	if (event->size < 16 || event->size > ep->max_len) {
 		ep->dropped++;
 		return 0;
@@ -327,11 +337,13 @@ struct ccci_legacy *ccci_legacy_create(struct device *dev, struct ccci_ccif *cci
 	if (IS_ERR(legacy->class))
 		return ERR_CAST(legacy->class);
 	ret = ccci_legacy_ep_init(legacy, &legacy->ep[0], "ccci_fs",
-				  CCCI_LEGACY_FS_CHANNEL, CCCI_LEGACY_FS_MAX);
+				  CCCI_LEGACY_FS_TX_CHANNEL,
+				  CCCI_LEGACY_FS_RX_CHANNEL, CCCI_LEGACY_FS_MAX);
 	if (ret)
 		goto err;
 	ret = ccci_legacy_ep_init(legacy, &legacy->ep[1], "ccci_rpc",
-				  CCCI_LEGACY_RPC_CHANNEL, CCCI_LEGACY_RPC_MAX);
+				  CCCI_LEGACY_RPC_TX_CHANNEL,
+				  CCCI_LEGACY_RPC_RX_CHANNEL, CCCI_LEGACY_RPC_MAX);
 	if (ret)
 		goto err;
 	return legacy;

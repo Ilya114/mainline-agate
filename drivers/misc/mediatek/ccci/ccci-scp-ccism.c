@@ -5,9 +5,10 @@
  * The SCP firmware is already running (started by LK/scp-chopin); this file
  * registers the APCCCI IPI receive pin and runs the same-board sequence:
  *
- *   HS1 accepted            -> CCISM_SHM_INIT (0x119) to MD, channel 3
+ *   MD READY (HS2)          -> CCISM_SHM_INIT (0x119) to MD, channel 3
  *   MD CCISM_SHM_INIT_ACK   -> clear CCISM_SCP, IPI SHM_INIT(ap_phys) to SCP
  *   SCP CCCI_OP_SCP_STATE   -> CCISM_SHM_INIT_DONE (0x11b) to MD
+ *   DONE                    -> CCCI_OP_MD_STATE(READY) to SCP
  *
  * It never resets or boots the SCP and never touches the CCIF2 runtime rings.
  */
@@ -38,6 +39,9 @@
 #define SCP_CCCI_STATE_BOOTING	1
 #define SCP_CCCI_STATE_RBREADY	2
 
+/* enum MD_STATE_FOR_USER: INVALID/BOOTING/READY/EXCEPTION. */
+#define CCCI_MD_STATE_READY	2
+
 struct ccci_ipi_msg {
 	u16 md_id;
 	u16 op_id;
@@ -62,6 +66,7 @@ struct ccci_scp_ccism {
 	bool rbready;
 	bool init_sent;
 	bool done_sent;
+	bool state_sent;
 	bool failed;
 };
 
@@ -115,15 +120,9 @@ static int ccci_scp_ipi_handler(unsigned int id, void *prdata, void *data,
 	state = msg->data;
 	atomic_set(&ccism->scp_state, state);
 	dev_info(ccism->dev, "SCP CCCI state=%d\n", state);
-	if (state != SCP_CCCI_STATE_RBREADY)
-		return 0;
-	ccism->rbready = true;
-	if (!ccism->init_sent || ccism->done_sent || !ccci_ccif_hs1_seen(ccism->ccif))
-		return 0;
-	if (!ccci_ccif_system_send(ccism->ccif, CCCI_SYS_CCISM_SHM_INIT_DONE, 0)) {
-		ccism->done_sent = true;
-		dev_info(ccism->dev, "CCISM SHM_INIT_DONE sent to MD\n");
-	}
+	/* The IPI callback may not sleep; the poll worker sends DONE. */
+	if (state == SCP_CCCI_STATE_RBREADY)
+		ccism->rbready = true;
 	return 0;
 }
 
@@ -143,27 +142,26 @@ int ccci_scp_ccism_receive(void *context, const struct ccci_ccif_event *event)
 		 event->header.channel, message, event->size);
 	if (message == CCCI_SYS_CCISM_SHM_INIT_DONE) {
 		dev_info(ccism->dev, "MD CCISM SHM_INIT_DONE\n");
+		/* 6.6 order: report READY only after the MD confirms DONE. */
+		if (ccism->done_sent && !ccism->state_sent &&
+		    !ccci_scp_ipi_send(ccism, CCCI_OP_MD_STATE, CCCI_MD_STATE_READY))
+			ccism->state_sent = true;
 		return 0;
 	}
 	if (message != CCCI_SYS_CCISM_SHM_INIT_ACK)
 		return 0;
+	if (!ccism->init_sent) {
+		dev_warn(ccism->dev, "ACK before initializing CCISM\n");
+		return 0;
+	}
 	ccism->ack_seen = true;
 	if (!ccism->shm) {
 		dev_err(ccism->dev, "CCISM_SCP window unavailable\n");
 		ccism->failed = true;
 		return 0;
 	}
-	memset_io(ccism->shm, 0, ccism->shm_size);
-	dev_info(ccism->dev, "CCISM_SHM_INIT_ACK: cleared 0x%x bytes\n",
-		 ccism->shm_size);
-	if (!ccism->scp_init_sent && ccci_scp_ccism_scp_init(ccism))
-		ccism->failed = true;
-	/* ACK means the MD consumed INIT, so the system queue is free again. */
-	if (!ccism->failed && ccism->rbready && !ccism->done_sent &&
-	    !ccci_ccif_system_send(ccism->ccif, CCCI_SYS_CCISM_SHM_INIT_DONE, 0)) {
-		ccism->done_sent = true;
-		dev_info(ccism->dev, "CCISM SHM_INIT_DONE sent to MD\n");
-	}
+	if (!ccism->scp_init_sent)
+		ccci_scp_ccism_scp_init(ccism);
 	return 0;
 }
 
@@ -177,20 +175,24 @@ int ccci_scp_ccism_scp_init(struct ccci_scp_ccism *ccism)
 		return 0;
 	if (!ccism->shm)
 		return -ENODEV;
+	/* Only clear the AP-owned window when entering SHM_INIT, not on retry. */
+	if (!ccism->init_tries)
+		memset_io(ccism->shm, 0, ccism->shm_size);
 	ccism->init_tries++;
-	memset_io(ccism->shm, 0, ccism->shm_size);
 	ret = ccci_scp_ipi_send(ccism, CCCI_OP_SHM_INIT, ccism->shm_phys);
 	dev_info(ccism->dev, "SCP SHM_INIT try=%u ap=0x%x ready=%u ret=%d\n",
 		 ccism->init_tries, ccism->shm_phys, is_scp_ready(SCP_A_ID), ret);
 	if (ret) {
-		ccism->failed = true;
+		/* Transport busy/timeout is retried by the poll worker. */
+		dev_err(ccism->dev, "SCP SHM_INIT failed: %d\n", ret);
 		return ret;
 	}
 	ccism->scp_init_sent = true;
 	return 0;
 }
 
-int ccci_scp_ccism_kick(struct ccci_scp_ccism *ccism)
+/* Send 0x119 only after the control wire reported HS2 (vendor READY). */
+static int ccci_scp_ccism_md_ready(struct ccci_scp_ccism *ccism)
 {
 	int ret;
 
@@ -204,7 +206,7 @@ int ccci_scp_ccism_kick(struct ccci_scp_ccism *ccism)
 	if (ret)
 		return ret;
 	ccism->init_sent = true;
-	dev_info(ccism->dev, "CCISM SHM_INIT queued before MD release\n");
+	dev_info(ccism->dev, "CCISM SHM_INIT sent to MD after HS2\n");
 	return 0;
 }
 
@@ -216,6 +218,15 @@ bool ccci_scp_ccism_poll(struct ccci_scp_ccism *ccism)
 		return true;
 	if (ccism->failed)
 		return true;
+	/* Vendor gates the whole CCISM exchange on the MD being READY (HS2). */
+	if (!ccci_ccif_hs2_seen(ccism->ccif))
+		return false;
+	if (!ccism->init_sent) {
+		ret = ccci_scp_ccism_md_ready(ccism);
+		return ret && ret != -EBUSY;
+	}
+	if (!ccism->ack_seen)
+		return false;
 	/* Keep asking the SCP until it reports RBREADY, at most twice a second. */
 	if (!ccism->rbready && ccism->init_tries < 40 &&
 	    (!ccism->last_init || time_after(jiffies, ccism->last_init + HZ / 2))) {
@@ -223,15 +234,21 @@ bool ccci_scp_ccism_poll(struct ccci_scp_ccism *ccism)
 		ccism->scp_init_sent = false;
 		ccci_scp_ccism_scp_init(ccism);
 	}
-	ret = ccci_scp_ccism_kick(ccism);
-	if (ret == -EBUSY)
-		return false;
-	if (ret)
-		return true;
-	if (ccism->ack_seen && ccism->rbready && !ccism->done_sent &&
-	    !ccci_ccif_system_send(ccism->ccif, CCCI_SYS_CCISM_SHM_INIT_DONE, 0)) {
+	if (ccism->rbready && !ccism->done_sent) {
+		ret = ccci_ccif_system_send(ccism->ccif, CCCI_SYS_CCISM_SHM_INIT_DONE, 0);
+		if (ret == -EBUSY)
+			return false;
+		if (ret) {
+			dev_err(ccism->dev, "CCISM SHM_INIT_DONE failed: %d\n", ret);
+			ccism->failed = true;
+			return true;
+		}
 		ccism->done_sent = true;
 		dev_info(ccism->dev, "CCISM SHM_INIT_DONE sent to MD\n");
+		/* 4.19 order: report the READY MD state to the SCP after DONE. */
+		if (!ccism->state_sent &&
+		    !ccci_scp_ipi_send(ccism, CCCI_OP_MD_STATE, CCCI_MD_STATE_READY))
+			ccism->state_sent = true;
 	}
 	return ccism->done_sent || (ccism->rbready && ccism->init_tries >= 40);
 }

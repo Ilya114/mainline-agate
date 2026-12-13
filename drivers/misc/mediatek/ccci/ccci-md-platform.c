@@ -51,6 +51,8 @@ struct ccci_md_platform {
 	struct ccci_nvram_cache *cache;
 	struct ccci_scp_ccism *scp_ccism;
 	struct delayed_work ccism_work;
+	unsigned int ccism_ticks;
+	bool ccism_smc13;
 	struct ccci_runtime_offer offers[CCCI_RUNTIME_FEATURES];
 	enum { MD_BOOT_IDLE, MD_BOOT_PREPARED, MD_BOOT_RELEASED, MD_BOOT_FAILED } boot_state;
 	enum ccci_runtime_crystal crystal;
@@ -265,7 +267,20 @@ static void md_ccism_work(struct work_struct *work)
 	struct ccci_md_platform *md = container_of(to_delayed_work(work),
 						   struct ccci_md_platform, ccism_work);
 
+	if (ccci_ccif_hs2_seen(md->ccif) && !md->ccism_smc13) {
+		struct arm_smccc_res res;
+
+		/* Vendor SCP_CLK_SET_DONE, right before the first 0x119. */
+		arm_smccc_smc(MTK_SIP_KERNEL_CCCI_CONTROL, 13, 0,
+			      0, 0, 0, 0, 0, &res);
+		md->ccism_smc13 = true;
+		dev_info(md->dev, "CCISM SMC13 ret=%lu status0=0x%lx\n",
+			 res.a0, res.a1);
+	}
 	if (ccci_scp_ccism_poll(md->scp_ccism))
+		return;
+	/* Bound the post-release poll so a dead modem cannot spin forever. */
+	if (++md->ccism_ticks > 3000)
 		return;
 	schedule_delayed_work(&md->ccism_work, msecs_to_jiffies(100));
 }
@@ -319,18 +334,9 @@ static int md_boot_release(struct ccci_md_platform *md)
 		md->boot_state = MD_BOOT_FAILED;
 		return ret;
 	}
-	/* Vendor queues CCISM_SHM_INIT before the MD CPU is released. */
-	if (IS_ENABLED(CONFIG_MTK_CCCI_CCISM_SYNC)) {
-		struct arm_smccc_res cci_res;
-
-		/* SCP_CLK_SET_DONE: the bridge sends this before the first INIT. */
-		arm_smccc_smc(MTK_SIP_KERNEL_CCCI_CONTROL, 13, 0,
-			      0, 0, 0, 0, 0, &cci_res);
-		dev_info(md->dev, "CCISM SMC13 ret=%lu status0=0x%lx\n",
-			 cci_res.a0, cci_res.a1);
-		ccci_scp_ccism_scp_init(md->scp_ccism);
-		ccci_scp_ccism_kick(md->scp_ccism);
-	}
+	/* CCISM starts only after HS2, in md_ccism_work(). */
+	md->ccism_ticks = 0;
+	md->ccism_smc13 = false;
 	arm_smccc_smc(MTK_SIP_KERNEL_CCCI_CONTROL, 6, 0,
 		      0, 0, 0, 0, 0, &res);
 	md->boot_ret = res.a0;
@@ -345,7 +351,8 @@ static int md_boot_release(struct ccci_md_platform *md)
 		goto fail;
 	}
 	md->boot_state = MD_BOOT_RELEASED;
-	schedule_delayed_work(&md->ccism_work, msecs_to_jiffies(100));
+	if (IS_ENABLED(CONFIG_MTK_CCCI_CCISM_SYNC))
+		schedule_delayed_work(&md->ccism_work, msecs_to_jiffies(100));
 	return 0;
 fail:
 	ccci_ccif_quiesce_rx(md->ccif);

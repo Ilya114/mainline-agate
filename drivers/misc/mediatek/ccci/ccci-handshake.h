@@ -5,7 +5,7 @@
 #include "ccci-ccif-rx.h"
 #include "ccci-runtime.h"
 
-#define CCCI_HANDSHAKE_TIMEOUT_MS	60000
+#define CCCI_HANDSHAKE_TIMEOUT_MS	180000
 
 enum ccci_handshake_state {
 	CCCI_HANDSHAKE_IDLE,
