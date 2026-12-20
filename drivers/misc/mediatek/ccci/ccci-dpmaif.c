@@ -17,6 +17,7 @@
 #include <linux/bits.h>
 #include <linux/clk.h>
 #include <linux/device.h>
+#include <linux/delay.h>
 #include <linux/dma-mapping.h>
 #include <linux/dmapool.h>
 #include <linux/interrupt.h>
@@ -1538,7 +1539,7 @@ int ccci_dpmaif_reset_after_off(struct ccci_dpmaif *dpmaif)
 int ccci_dpmaif_release_with_dl(struct ccci_dpmaif *dpmaif,
 			       int (*release)(void *), void *data)
 {
-	int ret;
+	int attempt, ret;
 
 	if (!dpmaif)
 		return -EOPNOTSUPP;
@@ -1547,9 +1548,20 @@ int ccci_dpmaif_release_with_dl(struct ccci_dpmaif *dpmaif,
 		ret = -ESHUTDOWN;
 		goto out;
 	}
-	ret = dpmaif_reset(dpmaif, true);
-	if (!ret)
-		ret = dpmaif_dl_start(dpmaif, 8192, CCCI_DPMAIF_DL_PIT_ENTRIES, false);
+	for (attempt = 0; attempt < 3; attempt++) {
+		ret = dpmaif_reset(dpmaif, true);
+		if (!ret)
+			ret = dpmaif_dl_start(dpmaif, 8192,
+					      CCCI_DPMAIF_DL_PIT_ENTRIES, false);
+		if (!ret)
+			break;
+		if (ret != -ETIMEDOUT || attempt == 2)
+			break;
+		dev_info(dpmaif->dev,
+			 "DPMAIF DL bring-up attempt %d failed (%d); retrying\n",
+			 attempt + 1, ret);
+		msleep(200);
+	}
 	if (!ret) {
 		dev_info(dpmaif->dev, "DPMAIF reset and DL ready before MD release\n");
 		ret = release(data);
