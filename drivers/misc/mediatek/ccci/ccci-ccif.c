@@ -505,18 +505,16 @@ static int ccif_transmit(struct ccci_ccif *ccif, u8 *copy, u32 size, u32 channel
 	ret = ccci_ccif_rx_error(ccif->rx);
 	if (ret)
 		goto out;
-	/* One read of the AP busy word: it decides the send and feeds the log. */
-	busy = readl(ccif->ap + 4);
-	if (busy & BIT(queue)) {
-		ret = -EBUSY;
-		ccif->service_busy++;
-		pr_info_ratelimited("ccci: service send deferred: channel=%u queue=%u busy=%#x\n",
-				    channel, queue, busy);
-		goto out;
-	}
 	/* HIF owns sequence per channel; FS/RPC assert only while awaiting HS2. */
 	put_unaligned_le32(channel | ((u32)ccif->service_sequence[index] << 16) |
 			   (hs2_seen ? 0 : BIT(31)), copy + 8);
+	/*
+	 * Match the vendor ring writer: queue the packet even when the
+	 * hardware busy bit is still set by the previous packet.  The MD
+	 * drains the ring while it processes a multi-fragment FS reply; the
+	 * old early -EBUSY here made AP stop after fragment N and left the
+	 * MD waiting for fragment N+1 until it asserted.
+	 */
 	ret = ccci_ccif_ring_transmit(&ccif->ring[CCCI_CCIF_NORMAL][queue], copy, size);
 	if (ret == -ENOSPC) {
 		pr_info_ratelimited("ccci: service ring full: channel=%u queue=%u size=%u\n",
@@ -535,6 +533,14 @@ static int ccif_transmit(struct ccci_ccif *ccif, u8 *copy, u32 size, u32 channel
 	ccif->service_tx++;
 	/* Complete WC payload and producer stores before ordinary queue doorbell. */
 	mb();
+	busy = readl(ccif->ap + 4);
+	if (busy & BIT(queue)) {
+		ccif->service_busy++;
+		pr_info_ratelimited("ccci: service queued behind busy: channel=%u queue=%u busy=%#x\n",
+				    channel, queue, busy);
+		ret = 0;
+		goto out;
+	}
 	writel(BIT(queue), ccif->ap + 4);
 	/* Order BUSY before TCHNUM: if the doorbell is observed first, the MD
 	 * can consume the packet before AP_BUSY is set, leaving the bit stuck

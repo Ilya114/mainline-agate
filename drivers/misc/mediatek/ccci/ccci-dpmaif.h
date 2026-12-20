@@ -241,7 +241,7 @@
  * is deliberately short: a stalled ring must be reported, not spin with
  * interrupts disabled.
  */
-#define CCCI_DPMAIF_DL_POLL_LIMIT	10000
+#define CCCI_DPMAIF_DL_POLL_LIMIT	1600000
 
 /* Two-word BAT entry, then the four-word v2 normal PIT entry. */
 struct ccci_dpmaif_bat {
