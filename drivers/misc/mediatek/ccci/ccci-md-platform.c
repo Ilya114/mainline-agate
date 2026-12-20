@@ -664,6 +664,9 @@ int ccci_md_platform_create(struct platform_device *pdev, const struct ccci_smem
 			return dev_err_probe(dev, PTR_ERR(md->dpmaif),
 					     "DPMAIF unavailable\n");
 		if (md->dpmaif) {
+			ccci_dpmaif_set_md_base(md->dpmaif, md->smem.bank0.base);
+			dev_info(dev, "DPMAIF MD bank0 base 0x%llx\n",
+				 (unsigned long long)md->smem.bank0.base);
 			ret = ccci_dpmaif_quiesce(md->dpmaif);
 			if (ret)
 				return dev_err_probe(dev, ret, "DPMAIF not quiescent\n");

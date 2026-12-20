@@ -135,6 +135,7 @@ struct ccci_dpmaif {
 	bool net_rx;
 	bool power_blocked;
 	bool reset_pending;
+	u64 md_base;
 	u8 net_channel;
 	struct ccci_dpmaif_ul ul;
 	struct ccci_dpmaif_dl dl;
@@ -273,6 +274,7 @@ static int dpmaif_ul_irq_enable(struct ccci_dpmaif *dpmaif)
 	writel(0xffffffff, dpmaif_ap_misc(dpmaif) + CCCI_DPMAIF_PD_AP_UL_L2TISAR0);
 	writel(CCCI_DPMAIF_UL_INT_EN, ao + CCCI_DPMAIF_AO_UL_AP_L2TIMCR0);
 	writel(~CCCI_DPMAIF_UL_INT_EN, ao + CCCI_DPMAIF_AO_UL_AP_L2TIMSR0);
+	writel(0, ao + CCCI_DPMAIF_AO_UL_AP_DL_UL_IP_BUSY_MASK);
 	while ((readl(ao + CCCI_DPMAIF_AO_UL_AP_L2TIMR0) &
 		CCCI_DPMAIF_UL_INT_EN) == CCCI_DPMAIF_UL_INT_EN) {
 		if (++count >= CCCI_DPMAIF_UL_POLL_LIMIT)
@@ -677,6 +679,48 @@ static int dpmaif_dl_add_pit(struct ccci_dpmaif *dpmaif, u32 cnt)
 }
 
 /*
+ * Program the MD-domain bus remap that lets the modem-side DPMAIF data path
+ * reach the modem's reserved DRAM banks. The vendor packs two 32 MiB window
+ * descriptors into each remap word and advances by 64 MiB per map.
+ */
+static void dpmaif_md_hw_bus_remap(struct ccci_dpmaif *dpmaif)
+{
+	void __iomem *md = dpmaif->block[0] + CCCI_DPMAIF_AO_MD_DL_BASE;
+	static const u32 map_offsets[] = {
+		CCCI_DPMAIF_AO_MD_BANK0_MAPA, CCCI_DPMAIF_AO_MD_BANK0_MAPB,
+		CCCI_DPMAIF_AO_MD_BANK0_MAPC, CCCI_DPMAIF_AO_MD_BANK0_MAPD,
+		CCCI_DPMAIF_AO_MD_BANK1_MAPA, CCCI_DPMAIF_AO_MD_BANK1_MAPB,
+		CCCI_DPMAIF_AO_MD_BANK1_MAPC, CCCI_DPMAIF_AO_MD_BANK1_MAPD,
+	};
+	u32 value, tmp;
+	unsigned int i;
+
+	if (!dpmaif->md_base) {
+		dev_warn(dpmaif->dev, "no MD bank0 base; skipping MD bus remap\n");
+		return;
+	}
+	/* MD domain:1, AP domain:0 on both read and write paths. */
+	value = (1u << 0) | (1u << 8);
+	writel(value, md + CCCI_DPMAIF_AO_MD_REMAP_DOMAIN);
+	/* MD cache bank0:6, bank1:7. */
+	value = (6u << 0) | (7u << 8);
+	writel(value, md + CCCI_DPMAIF_AO_MD_REMAP_CACHE);
+
+	tmp = (u32)dpmaif->md_base;
+	for (i = 0; i < ARRAY_SIZE(map_offsets); i++) {
+		value = ((tmp >> 24) & 0xff) |
+			((((tmp + 0x2000000) >> 8) & 0xff0000));
+		value |= (1u << 16) | 1u;
+		writel(value, md + map_offsets[i]);
+		tmp += 0x2000000 * 2;
+	}
+	/* Enable DPMAIF HW remap. */
+	value = readl(md + CCCI_DPMAIF_AO_MD_CFG1);
+	value |= BIT(0);
+	writel(value, md + CCCI_DPMAIF_AO_MD_CFG1);
+}
+
+/*
  * Bring the downlink engine out of the state the bootloader left it in. The
  * vendor does this once per power-on: ungated AP-side clocks, the write-DMA
  * outstanding limit, the level-1 timer mask, and the power flag the ring
@@ -702,6 +746,7 @@ static void dpmaif_dl_hw_prepare(struct ccci_dpmaif *dpmaif)
 	/* Keep the top half and clear the interval fields below it. */
 	value = readl(wdma + CCCI_DPMAIF_PD_WDMA_WR_CMD_CON0) & 0xffff0000;
 	writel(value, wdma + CCCI_DPMAIF_PD_WDMA_WR_CMD_CON0);
+	dpmaif_md_hw_bus_remap(dpmaif);
 	writel(CCCI_DPMAIF_AO_UL_L1TIMR0_VAL,
 	       dpmaif_ao_ul(dpmaif) + CCCI_DPMAIF_AO_UL_AP_L1TIMR0);
 	writel(CCCI_DPMAIF_DL_POWER_ON,
@@ -1324,6 +1369,15 @@ void ccci_dpmaif_allow_start(struct ccci_dpmaif *dpmaif)
 		return;
 	mutex_lock(&dpmaif->lock);
 	dpmaif->power_blocked = false;
+	mutex_unlock(&dpmaif->lock);
+}
+
+void ccci_dpmaif_set_md_base(struct ccci_dpmaif *dpmaif, u64 md_base)
+{
+	if (!dpmaif)
+		return;
+	mutex_lock(&dpmaif->lock);
+	dpmaif->md_base = md_base;
 	mutex_unlock(&dpmaif->lock);
 }
 

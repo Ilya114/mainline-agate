@@ -64,6 +64,19 @@
  */
 #define CCCI_DPMAIF_AO_DL_BASE		0x400
 #define CCCI_DPMAIF_AO_MD_DL_BASE	0x800
+#define CCCI_DPMAIF_AO_MD_CFG1		0x04
+#define CCCI_DPMAIF_AO_MD_REMAP_DOMAIN	0x20
+#define CCCI_DPMAIF_AO_MD_REMAP_CACHE	0x24
+#define CCCI_DPMAIF_AO_MD_REMAP_ALIGN	0x28
+#define CCCI_DPMAIF_AO_MD_REMAP_LOCK	0x2c
+#define CCCI_DPMAIF_AO_MD_BANK0_MAPA	0x30
+#define CCCI_DPMAIF_AO_MD_BANK0_MAPB	0x34
+#define CCCI_DPMAIF_AO_MD_BANK0_MAPC	0x38
+#define CCCI_DPMAIF_AO_MD_BANK0_MAPD	0x3c
+#define CCCI_DPMAIF_AO_MD_BANK1_MAPA	0x40
+#define CCCI_DPMAIF_AO_MD_BANK1_MAPB	0x44
+#define CCCI_DPMAIF_AO_MD_BANK1_MAPC	0x48
+#define CCCI_DPMAIF_AO_MD_BANK1_MAPD	0x4c
 #define CCCI_DPMAIF_PD_DL_BASE		0x100
 #define CCCI_DPMAIF_PD_WDMA_BASE	0x300
 
@@ -120,6 +133,7 @@
 #define CCCI_DPMAIF_WDMA_CTRL_OSTD_MSK	0xf
 #define CCCI_DPMAIF_WDMA_CTRL_OSTD_VALUE	0xe
 #define CCCI_DPMAIF_AO_UL_L1TIMR0_VAL	((BIT(9) | BIT(10) | BIT(15) | BIT(16)))
+#define CCCI_DPMAIF_AO_UL_AP_DL_UL_IP_BUSY_MASK	0x9c
 
 /*
  * INFRA_AO_MEM word 0: the vendor sets this bit before the first ring write and
@@ -140,8 +154,10 @@
 #define CCCI_DPMAIF_PD_RST_MASK		BIT(2)
 
 #define CCCI_DPMAIF_DL_INT_QDONE	BIT(0)
+#define CCCI_DPMAIF_DL_INT_SKB_LEN_ERR	BIT(1)
 #define CCCI_DPMAIF_DL_INT_MTU_ERR	BIT(6)
 #define CCCI_DPMAIF_DL_INT_EN		(CCCI_DPMAIF_DL_INT_QDONE | \
+					 CCCI_DPMAIF_DL_INT_SKB_LEN_ERR | \
 					 CCCI_DPMAIF_DL_INT_MTU_ERR)
 /* Mask field inside AO_DL_RDY_CHK_THRES; a set bit there masks the event. */
 #define CCCI_DPMAIF_AO_DL_ISR_MSK	0x7f
@@ -353,6 +369,7 @@ struct ccci_dpmaif;
 #if IS_ENABLED(CONFIG_MTK_CCCI_DPMAIF)
 struct ccci_dpmaif *ccci_dpmaif_find(struct device *consumer);
 void ccci_dpmaif_allow_start(struct ccci_dpmaif *dpmaif);
+void ccci_dpmaif_set_md_base(struct ccci_dpmaif *dpmaif, u64 md_base);
 int ccci_dpmaif_quiesce(struct ccci_dpmaif *dpmaif);
 int ccci_dpmaif_reset_after_off(struct ccci_dpmaif *dpmaif);
 int ccci_dpmaif_release_with_dl(struct ccci_dpmaif *dpmaif,
@@ -366,6 +383,7 @@ ssize_t ccci_dpmaif_format_dl(const struct ccci_dpmaif_dl_state *dl, char *buf, 
 #else
 static inline struct ccci_dpmaif *ccci_dpmaif_find(struct device *consumer) { return NULL; }
 static inline void ccci_dpmaif_allow_start(struct ccci_dpmaif *dpmaif) { }
+static inline void ccci_dpmaif_set_md_base(struct ccci_dpmaif *dpmaif, u64 md_base) { }
 static inline int ccci_dpmaif_quiesce(struct ccci_dpmaif *dpmaif) { return 0; }
 static inline int ccci_dpmaif_reset_after_off(struct ccci_dpmaif *dpmaif) { return 0; }
 
