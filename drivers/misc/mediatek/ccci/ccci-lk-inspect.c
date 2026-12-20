@@ -9,6 +9,7 @@
 #include <linux/slab.h>
 
 #include "ccci-lk.h"
+#include "ccci-lk-chopin.h"
 #include "ccci-md-platform.h"
 #include "ccci-smem.h"
 
@@ -71,6 +72,19 @@ static int ccci_lk_read_header(struct ccci_lk_header *header)
 	return -ENODATA;
 }
 
+static bool ccci_lk_buffer_is_blank(const void *data, size_t size)
+{
+	const u8 *bytes = data;
+	size_t i;
+
+	if (!size)
+		return false;
+	for (i = 0; i < size; i++)
+		if (bytes[i] != 0xff)
+			return false;
+	return true;
+}
+
 static int ccci_lk_inspect_probe(struct platform_device *pdev)
 {
 	struct ccci_lk_region tags, noncached, cached;
@@ -129,6 +143,14 @@ static int ccci_lk_inspect_probe(struct platform_device *pdev)
 	stage = "tags/layout";
 	ret = ccci_lk_parse(&header, snapshot, header.size, &noncached, &cached,
 			    workspace, &layout);
+	if (ret && ccci_lk_buffer_is_blank(snapshot, header.size) &&
+	    header.version == 3 && header.size == CCCI_LK_CHOPIN_FALLBACK_SIZE &&
+	    header.count == CCCI_LK_CHOPIN_FALLBACK_TAGS) {
+		dev_warn(dev, "LK tag buffer is blank; using built-in chopin layout\n");
+		memcpy(snapshot, ccci_lk_chopin_fallback, header.size);
+		ret = ccci_lk_parse(&header, snapshot, header.size, &noncached,
+				    &cached, workspace, &layout);
+	}
 	if (ret)
 		goto out;
 	if (IS_ENABLED(CONFIG_MTK_CCCI_SMEM)) {
