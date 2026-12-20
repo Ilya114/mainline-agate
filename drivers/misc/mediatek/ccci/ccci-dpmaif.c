@@ -581,8 +581,14 @@ static void dpmaif_dl_publish(struct ccci_dpmaif_bat_ring *ring, u32 bid)
 	ring->wr = (ring->wr + 1) % ring->entries;
 }
 
-static int dpmaif_dl_bat_program(struct ccci_dpmaif *dpmaif,
-				 struct ccci_dpmaif_bat_ring *ring, bool frag)
+/*
+ * Program the ring base/size registers without ringing the update latch yet.
+ * The same-board driver fills both BAT and PIT descriptors, enables PIT, and
+ * only then posts the BAT_INIT/PIT_INIT doorbells. Posting BAT_INIT while PIT
+ * is still disabled leaves the hardware update bit set forever.
+ */
+static void dpmaif_dl_bat_setup(struct ccci_dpmaif *dpmaif,
+				struct ccci_dpmaif_bat_ring *ring)
 {
 	void __iomem *pd = dpmaif_pd_dl(dpmaif);
 	u64 base = (u64)ring->ring_dma;
@@ -596,6 +602,10 @@ static int dpmaif_dl_bat_program(struct ccci_dpmaif *dpmaif,
 	value |= ring->entries & CCCI_DPMAIF_BAT_SIZE_MSK;
 	value &= ~CCCI_DPMAIF_BAT_EN_MSK;
 	writel(value, pd + CCCI_DPMAIF_PD_DL_BAT_INIT_CON1);
+}
+
+static int dpmaif_dl_bat_init_done(struct ccci_dpmaif *dpmaif, bool frag)
+{
 	/*
 	 * The packet and fragment rings share CON0/CON1 but latch separately: the
 	 * same-board driver distinguishes them with BAT_INIT_FRG_INIT and always
@@ -606,7 +616,7 @@ static int dpmaif_dl_bat_program(struct ccci_dpmaif *dpmaif,
 				(frag ? CCCI_DPMAIF_DL_BAT_FRG_INIT : 0));
 }
 
-static int dpmaif_dl_pit_program(struct ccci_dpmaif *dpmaif)
+static int dpmaif_dl_pit_setup(struct ccci_dpmaif *dpmaif)
 {
 	struct ccci_dpmaif_dl *dl = &dpmaif->dl;
 	void __iomem *pd = dpmaif_pd_dl(dpmaif);
@@ -623,16 +633,14 @@ static int dpmaif_dl_pit_program(struct ccci_dpmaif *dpmaif)
 	value = readl(pd + CCCI_DPMAIF_PD_DL_PIT_INIT_CON3);
 	value |= CCCI_DPMAIF_PIT_EN_MSK;
 	writel(value, pd + CCCI_DPMAIF_PD_DL_PIT_INIT_CON3);
-	/*
-	 * Both vendor drivers declare this handshake void and merely log when the
-	 * ready bit does not clear, then go on to add entries. Treating it as fatal
-	 * would stop the ring where the same-board driver keeps going, so record
-	 * the state and let the caller decide from the counters.
-	 */
-	dl->pit_init_stuck = dpmaif_dl_update(dpmaif, CCCI_DPMAIF_PD_DL_PIT_INIT,
-					      CCCI_DPMAIF_DL_PIT_INIT_ALLSET |
-					      CCCI_DPMAIF_DL_PIT_INIT_EN) ? 1 : 0;
 	return 0;
+}
+
+static int dpmaif_dl_pit_init_done(struct ccci_dpmaif *dpmaif)
+{
+	return dpmaif_dl_update(dpmaif, CCCI_DPMAIF_PD_DL_PIT_INIT,
+				CCCI_DPMAIF_DL_PIT_INIT_ALLSET |
+				CCCI_DPMAIF_DL_PIT_INIT_EN);
 }
 
 static int dpmaif_dl_add_bat(struct ccci_dpmaif *dpmaif, u32 cnt)
@@ -1223,15 +1231,26 @@ static int dpmaif_dl_start(struct ccci_dpmaif *dpmaif, u32 bat_entries,
 	dl->fail_reg = 0;
 	dpmaif->reset_pending = true;
 	dpmaif_dl_hw_prepare(dpmaif);
+	/* Match the vendor init order: interrupts/idle cleared before rings. */
+	ret = dpmaif_ul_irq_enable(dpmaif);
+	if (ret)
+		goto out_unprogram;
+	dpmaif_dl_irq_enable(dpmaif);
 	dpmaif_dl_tune(dpmaif);
 	dpmaif_dl_log_clocks(dpmaif, "before BAT");
-	ret = dpmaif_dl_bat_program(dpmaif, &dl->bat, false);
+	dpmaif_dl_bat_setup(dpmaif, &dl->bat);
+	dpmaif_dl_pit_setup(dpmaif);
+	ret = dpmaif_dl_bat_init_done(dpmaif, false);
 	if (ret)
 		goto out_unprogram;
-	ret = dpmaif_dl_bat_program(dpmaif, &dl->frg, true);
-	if (ret)
-		goto out_unprogram;
-	ret = dpmaif_dl_pit_program(dpmaif);
+	ret = dpmaif_dl_pit_init_done(dpmaif);
+	/*
+	 * The vendor driver logs a stuck PIT handshake but keeps going, then
+	 * arms the fragment ring with its own BAT_INIT_FRG_INIT handshake.
+	 */
+	dl->pit_init_stuck = ret ? 1 : 0;
+	dpmaif_dl_bat_setup(dpmaif, &dl->frg);
+	ret = dpmaif_dl_bat_init_done(dpmaif, true);
 	if (ret)
 		goto out_unprogram;
 	/*
@@ -1255,7 +1274,6 @@ static int dpmaif_dl_start(struct ccci_dpmaif *dpmaif, u32 bat_entries,
 	spin_lock_irq(&dl->lock);
 	dl->started = true;
 	spin_unlock_irq(&dl->lock);
-	dpmaif_dl_irq_enable(dpmaif);
 	ret = dpmaif_irq_get(dpmaif);
 	if (ret) {
 		spin_lock_irq(&dl->lock);
