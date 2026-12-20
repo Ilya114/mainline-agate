@@ -1463,54 +1463,102 @@ static int dpmaif_reset_readback(struct ccci_dpmaif *dpmaif,
 	return 0;
 }
 
+/*
+ * Pulse both DPMAIF resets.  The caller must have stopped the block's main
+ * clock: releasing reset while dpmaif-main is running lets the internal
+ * update state machine come up in a wedged state where the deferred BAT_INIT
+ * and PIT_INIT latches never clear.  The vendor's MT6297 stop path likewise
+ * gates both clocks before calling dpmaif_hw_reset().
+ */
+static int dpmaif_reset_pulse(struct ccci_dpmaif *dpmaif)
+{
+	int ret, deassert_ret;
+
+	ret = regmap_write(dpmaif->infra, CCCI_DPMAIF_INFRA_RST0_AO,
+			   CCCI_DPMAIF_AO_RST_MASK);
+	if (!ret)
+		ret = regmap_write(dpmaif->infra, CCCI_DPMAIF_INFRA_RST0_PD,
+				   CCCI_DPMAIF_PD_RST_MASK);
+	if (ret)
+		return ret;
+	usleep_range(1000, 2000);
+
+	deassert_ret = regmap_write(dpmaif->infra, CCCI_DPMAIF_INFRA_RST1_AO,
+				    CCCI_DPMAIF_AO_RST_MASK);
+	if (!deassert_ret)
+		deassert_ret = regmap_write(dpmaif->infra,
+					    CCCI_DPMAIF_INFRA_RST1_PD,
+					    CCCI_DPMAIF_PD_RST_MASK);
+	if (deassert_ret)
+		return deassert_ret;
+	usleep_range(1000, 2000);
+	return 0;
+}
+
 static int dpmaif_reset(struct ccci_dpmaif *dpmaif, bool restore_prot)
 {
 	void __iomem *prot = dpmaif_infra_ao_mem(dpmaif);
 	struct dpmaif_reset_sample before, after;
+	bool bus_on = false, main_on = false;
 	u32 value;
 	int ret;
 
 	if (dpmaif->ul.drb || dpmaif->dl.pit || dpmaif->irq_refs)
 		return -EBUSY;
-	ret = clk_prepare_enable(dpmaif->clk_main);
-	if (ret)
-		return ret;
+
+	/* Clocks are off on entry; enable them for the samples and readback. */
 	ret = clk_prepare_enable(dpmaif->clk_bus);
 	if (ret)
-		goto disable_main;
+		return ret;
+	bus_on = true;
+	ret = clk_prepare_enable(dpmaif->clk_main);
+	if (ret)
+		goto out;
+	main_on = true;
 
 	value = readl(prot);
 	writel(value & ~CCCI_DPMAIF_INFRA_PROT, prot);
 	if (readl(prot) & CCCI_DPMAIF_INFRA_PROT) {
 		ret = -EIO;
-		goto disable_bus;
+		goto out;
 	}
 	before = dpmaif_reset_sample(dpmaif);
-	ret = regmap_write(dpmaif->infra, CCCI_DPMAIF_INFRA_RST0_AO, CCCI_DPMAIF_AO_RST_MASK);
-	if (!ret)
-		ret = regmap_write(dpmaif->infra, CCCI_DPMAIF_INFRA_RST1_AO,
-				   CCCI_DPMAIF_AO_RST_MASK);
-	if (!ret)
-		ret = regmap_write(dpmaif->infra, CCCI_DPMAIF_INFRA_RST0_PD,
-				   CCCI_DPMAIF_PD_RST_MASK);
-	if (!ret)
-		ret = regmap_write(dpmaif->infra, CCCI_DPMAIF_INFRA_RST1_PD,
-				   CCCI_DPMAIF_PD_RST_MASK);
-	if (!ret) {
-		after = dpmaif_reset_sample(dpmaif);
-		ret = dpmaif_reset_readback(dpmaif, &after);
-		dev_info(dpmaif->dev,
-			 "reset readback: AO threshold %#x->%#x PD reserve %#x->%#x BAT_INIT %#x->%#x PIT_INIT %#x->%#x ret=%d\n",
-			 before.ao_threshold, after.ao_threshold,
-			 before.dl_reserve, after.dl_reserve, before.bat_init,
-			 after.bat_init, before.pit_init, after.pit_init, ret);
-	}
+
+	/* Stop dpmaif-main and verify the gate is off before touching reset. */
+	clk_disable_unprepare(dpmaif->clk_main);
+	main_on = false;
+	ret = regmap_read_poll_timeout(dpmaif->infra, CCCI_DPMAIF_INFRA_AO4_STA,
+				       value, value & CCCI_DPMAIF_MAIN_GATE_OFF,
+				       100, 10000);
+	if (ret)
+		goto out;
+	usleep_range(1000, 2000);
+
+	ret = dpmaif_reset_pulse(dpmaif);
+	if (ret)
+		goto out;
+
+	/* Bring the main clock back to read the reset state from the block. */
+	ret = clk_prepare_enable(dpmaif->clk_main);
+	if (ret)
+		goto out;
+	main_on = true;
+	usleep_range(1000, 2000);
+
+	after = dpmaif_reset_sample(dpmaif);
+	ret = dpmaif_reset_readback(dpmaif, &after);
+	dev_info(dpmaif->dev,
+		 "reset readback: AO threshold %#x->%#x PD reserve %#x->%#x BAT_INIT %#x->%#x PIT_INIT %#x->%#x ret=%d\n",
+		 before.ao_threshold, after.ao_threshold,
+		 before.dl_reserve, after.dl_reserve, before.bat_init,
+		 after.bat_init, before.pit_init, after.pit_init, ret);
 	if (!ret && restore_prot && (value & CCCI_DPMAIF_INFRA_PROT))
 		writel(readl(prot) | CCCI_DPMAIF_INFRA_PROT, prot);
-disable_bus:
-	clk_disable_unprepare(dpmaif->clk_bus);
-disable_main:
-	clk_disable_unprepare(dpmaif->clk_main);
+out:
+	if (main_on)
+		clk_disable_unprepare(dpmaif->clk_main);
+	if (bus_on)
+		clk_disable_unprepare(dpmaif->clk_bus);
 	return ret;
 }
 
