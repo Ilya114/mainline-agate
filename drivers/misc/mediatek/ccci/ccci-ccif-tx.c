@@ -50,6 +50,11 @@ int ccci_ccif_runtime_send(const struct ccci_ccif_tx_ops *ops, void *context,
 	ret = ops->write(context, 4, BIT(15));
 	if (ret)
 		return ret;
+	/* BUSY must be visible before TCHNUM raises the MD doorbell. */
+	ops->fence(context);
 	/* TCHNUM contains the channel number, not its bit mask. */
-	return ops->write(context, 0xc, 15);
+	ret = ops->write(context, 0xc, 15);
+	if (!ret)
+		ops->fence(context);
+	return ret;
 }

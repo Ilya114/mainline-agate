@@ -265,7 +265,9 @@ int ccci_ccif_system_send(struct ccci_ccif *ccif, u32 message, u32 reserved)
 	/* Publish WC packet and producer pointer before ringing ordinary queue 0. */
 	mb();
 	writel(BIT(0), ccif->ap + 4);
+	mb();
 	writel(0, ccif->ap + 0xc);
+	mb();
 	ret = 0;
 out:
 	mutex_unlock(&ccif->tx_lock);
@@ -534,7 +536,13 @@ static int ccif_transmit(struct ccci_ccif *ccif, u8 *copy, u32 size, u32 channel
 	/* Complete WC payload and producer stores before ordinary queue doorbell. */
 	mb();
 	writel(BIT(queue), ccif->ap + 4);
+	/* Order BUSY before TCHNUM: if the doorbell is observed first, the MD
+	 * can consume the packet before AP_BUSY is set, leaving the bit stuck
+	 * and every later FS/RPC reply deferred forever.
+	 */
+	mb();
 	writel(queue, ccif->ap + 0xc);
+	mb();
 	ret = 0;
 out:
 	mutex_unlock(&ccif->tx_lock);
