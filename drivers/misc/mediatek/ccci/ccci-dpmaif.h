@@ -153,6 +153,14 @@
 #define CCCI_DPMAIF_INFRA_RST1_PD	0x154
 #define CCCI_DPMAIF_PD_RST_MASK		BIT(2)
 
+/*
+ * Infracfg AO gate status for dpmaif-main.  The status bit is active-high
+ * when the gate is off (same register/bit as CLK_INFRA_AO_DPMAIF_MAIN in
+ * clk-mt6893-infra_ao.c).
+ */
+#define CCCI_DPMAIF_INFRA_AO4_STA	0xc8
+#define CCCI_DPMAIF_MAIN_GATE_OFF	BIT(26)
+
 #define CCCI_DPMAIF_DL_INT_QDONE	BIT(0)
 #define CCCI_DPMAIF_DL_INT_SKB_LEN_ERR	BIT(1)
 #define CCCI_DPMAIF_DL_INT_MTU_ERR	BIT(6)
