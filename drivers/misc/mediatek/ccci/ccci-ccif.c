@@ -489,7 +489,7 @@ ssize_t ccci_ccif_fs_tx_status(struct ccci_ccif *ccif, char *buf)
  * caller has already validated the packet and owns the copy.
  */
 static int ccif_transmit(struct ccci_ccif *ccif, u8 *copy, u32 size, u32 channel,
-			 u32 queue, u32 index, bool hs2_seen)
+			 u32 queue, u32 index, bool hs2_seen, bool queue_if_busy)
 {
 	u32 busy;
 	int ret;
@@ -505,16 +505,19 @@ static int ccif_transmit(struct ccci_ccif *ccif, u8 *copy, u32 size, u32 channel
 	ret = ccci_ccif_rx_error(ccif->rx);
 	if (ret)
 		goto out;
+	if (!queue_if_busy) {
+		busy = readl(ccif->ap + 4);
+		if (busy & BIT(queue)) {
+			ret = -EBUSY;
+			ccif->service_busy++;
+			pr_info_ratelimited("ccci: service send deferred: channel=%u queue=%u busy=%#x\n",
+					    channel, queue, busy);
+			goto out;
+		}
+	}
 	/* HIF owns sequence per channel; FS/RPC assert only while awaiting HS2. */
 	put_unaligned_le32(channel | ((u32)ccif->service_sequence[index] << 16) |
 			   (hs2_seen ? 0 : BIT(31)), copy + 8);
-	/*
-	 * Match the vendor ring writer: queue the packet even when the
-	 * hardware busy bit is still set by the previous packet.  The MD
-	 * drains the ring while it processes a multi-fragment FS reply; the
-	 * old early -EBUSY here made AP stop after fragment N and left the
-	 * MD waiting for fragment N+1 until it asserted.
-	 */
 	ret = ccci_ccif_ring_transmit(&ccif->ring[CCCI_CCIF_NORMAL][queue], copy, size);
 	if (ret == -ENOSPC) {
 		pr_info_ratelimited("ccci: service ring full: channel=%u queue=%u size=%u\n",
@@ -533,13 +536,15 @@ static int ccif_transmit(struct ccci_ccif *ccif, u8 *copy, u32 size, u32 channel
 	ccif->service_tx++;
 	/* Complete WC payload and producer stores before ordinary queue doorbell. */
 	mb();
-	busy = readl(ccif->ap + 4);
-	if (busy & BIT(queue)) {
-		ccif->service_busy++;
-		pr_info_ratelimited("ccci: service queued behind busy: channel=%u queue=%u busy=%#x\n",
-				    channel, queue, busy);
-		ret = 0;
-		goto out;
+	if (queue_if_busy) {
+		busy = readl(ccif->ap + 4);
+		if (busy & BIT(queue)) {
+			ccif->service_busy++;
+			pr_info_ratelimited("ccci: service queued behind busy: channel=%u queue=%u busy=%#x\n",
+					    channel, queue, busy);
+			ret = 0;
+			goto out;
+		}
 	}
 	writel(BIT(queue), ccif->ap + 4);
 	/* Order BUSY before TCHNUM: if the doorbell is observed first, the MD
@@ -583,7 +588,10 @@ int ccci_ccif_service_send(struct ccci_ccif *ccif, const void *packet, u32 size,
 	copy = kmemdup(packet, size, GFP_KERNEL);
 	if (!copy)
 		return -ENOMEM;
-	ret = ccif_transmit(ccif, copy, size, channel, queue, index, hs2_seen);
+	/* FS/RPC: a multi-fragment reply must keep filling the ring while the
+	 * MD is still consuming the previous fragment (vendor ring behavior).
+	 */
+	ret = ccif_transmit(ccif, copy, size, channel, queue, index, hs2_seen, true);
 	kfree_sensitive(copy);
 	return ret;
 }
@@ -609,8 +617,11 @@ int ccci_ccif_at_send(struct ccci_ccif *ccif, const void *payload, u32 size,
 	put_unaligned_le32(CCCI_CCIF_AT_CHANNEL, copy + 8);
 	put_unaligned_le32(0, copy + 12);
 	memcpy(copy + CCCI_CCIF_HEADER, payload, size);
+	/* AT byte-stream writes must not pretend to be delivered while busy:
+	 * the caller retries a -EBUSY/EAGAIN write and rings the doorbell then.
+	 */
 	ret = ccif_transmit(ccif, copy, CCCI_CCIF_HEADER + size, CCCI_CCIF_AT_CHANNEL,
-			    CCCI_CCIF_AT_QUEUE, 2, hs2_seen);
+			    CCCI_CCIF_AT_QUEUE, 2, hs2_seen, false);
 	kfree_sensitive(copy);
 	return ret;
 }
@@ -638,7 +649,7 @@ int ccci_ccif_net_send(struct ccci_ccif *ccif, u32 index, u32 queue,
 	put_unaligned_le32(0, copy + 12);
 	memcpy(copy + CCCI_CCIF_HEADER, payload, size);
 	ret = ccif_transmit(ccif, copy, CCCI_CCIF_HEADER + size, CCCI_CCIF_NET_CHANNEL,
-			    queue, 3, true);
+			    queue, 3, true, false);
 	kfree_sensitive(copy);
 	return ret;
 }
