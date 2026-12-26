@@ -117,6 +117,8 @@ struct ccci_dpmaif_dl {
 	spinlock_t lock;
 };
 
+#define CCCI_DPMAIF_NET_CHANNELS 8
+
 struct ccci_dpmaif {
 	struct device *dev;
 	void __iomem *block[CCCI_DPMAIF_BLOCKS];
@@ -129,7 +131,7 @@ struct ccci_dpmaif {
 	unsigned int irq_refs;
 	/* Serializes the clock-on/sample/clock-off window and both rings. */
 	struct mutex lock;
-	struct net_device *net;
+	struct net_device *net[CCCI_DPMAIF_NET_CHANNELS];
 	/* Protects the TX ring and IRQ wakeups against atomic transmit. */
 	spinlock_t tx_lock;
 	bool net_tx;
@@ -144,6 +146,12 @@ struct ccci_dpmaif {
 	u32 peek_block;
 	u32 peek_offset;
 	u32 peek_value;
+};
+
+struct ccci_dpmaif_net {
+	struct ccci_dpmaif *dpmaif;
+	u8 channel;
+	bool up;
 };
 
 /*
@@ -314,9 +322,19 @@ static bool dpmaif_ul_irq(struct ccci_dpmaif *dpmaif)
 	ul->irqs++;
 	ul->last_status = status;
 	if (status & CCCI_DPMAIF_UL_INT_DONE(ul->queue)) {
+		u32 i;
+
 		ul->done++;
 		if (dpmaif->net_tx && dpmaif_ul_space(dpmaif) >= 2)
-			netif_wake_queue(dpmaif->net);
+			for (i = 0; i < CCCI_DPMAIF_NET_CHANNELS; i++) {
+				struct ccci_dpmaif_net *priv;
+
+				if (!dpmaif->net[i])
+					continue;
+				priv = netdev_priv(dpmaif->net[i]);
+				if (priv->up)
+					netif_wake_queue(dpmaif->net[i]);
+			}
 	}
 	errors = status & (CCCI_DPMAIF_UL_INT_ERR_MSK | CCCI_DPMAIF_UL_INT_MD_NOTREADY_MSK |
 			   CCCI_DPMAIF_UL_INT_MD_PWR_NOTREADY_MSK);
@@ -898,6 +916,23 @@ static void dpmaif_net_receive(struct net_device *net, const void *data, u32 len
 	netif_rx(skb);
 }
 
+static struct net_device *dpmaif_net_for_channel(struct ccci_dpmaif *dpmaif,
+						 u8 channel)
+{
+	u32 i;
+
+	for (i = 0; i < CCCI_DPMAIF_NET_CHANNELS; i++) {
+		struct ccci_dpmaif_net *priv;
+
+		if (!dpmaif->net[i])
+			continue;
+		priv = netdev_priv(dpmaif->net[i]);
+		if (priv->channel == channel)
+			return dpmaif->net[i];
+	}
+	return NULL;
+}
+
 /*
  * Walk every PIT entry the modem has published and hand the buffers back. The
  * When the raw IP interface is up, deliver complete single-buffer packets.
@@ -959,10 +994,13 @@ static void dpmaif_dl_drain(struct ccci_dpmaif *dpmaif)
 						dl->snap_len = snap;
 						memcpy(dl->snap, data, dl->snap_len);
 					}
-					if (dpmaif->net_rx && dl->rx_head && !pit->c_bit &&
-					    dl->rx_channel == dpmaif->net_channel &&
-					    len <= ETH_DATA_LEN)
-						dpmaif_net_receive(dpmaif->net, data, len);
+					if (dpmaif->net_rx && dl->rx_head && !pit->c_bit) {
+						struct net_device *rxnet =
+							dpmaif_net_for_channel(dpmaif, dl->rx_channel);
+
+						if (rxnet && len <= rxnet->mtu)
+							dpmaif_net_receive(rxnet, data, len);
+					}
 				}
 				dpmaif_dl_publish(&dl->bat, pit->buffer_id);
 				bat_add++;
@@ -1646,14 +1684,31 @@ out:
 	return ret;
 }
 
-static struct ccci_dpmaif *dpmaif_net_priv(struct net_device *net)
+static struct ccci_dpmaif_net *dpmaif_net_priv(struct net_device *net)
 {
-	return *(struct ccci_dpmaif **)netdev_priv(net);
+	return netdev_priv(net);
+}
+
+static bool dpmaif_any_net_up(struct ccci_dpmaif *dpmaif)
+{
+	u32 i;
+
+	for (i = 0; i < CCCI_DPMAIF_NET_CHANNELS; i++) {
+		struct ccci_dpmaif_net *priv;
+
+		if (!dpmaif->net[i])
+			continue;
+		priv = dpmaif_net_priv(dpmaif->net[i]);
+		if (priv->up)
+			return true;
+	}
+	return false;
 }
 
 static int dpmaif_net_open(struct net_device *net)
 {
-	struct ccci_dpmaif *dpmaif = dpmaif_net_priv(net);
+	struct ccci_dpmaif_net *priv = dpmaif_net_priv(net);
+	struct ccci_dpmaif *dpmaif = priv->dpmaif;
 
 	mutex_lock(&dpmaif->lock);
 	/* Rings are explicitly armed by the modem bring-up sequence. */
@@ -1666,6 +1721,7 @@ static int dpmaif_net_open(struct net_device *net)
 	spin_unlock_irq(&dpmaif->dl.lock);
 	spin_lock_irq(&dpmaif->tx_lock);
 	dpmaif->net_tx = true;
+	priv->up = true;
 	netif_start_queue(net);
 	spin_unlock_irq(&dpmaif->tx_lock);
 	netif_carrier_on(net);
@@ -1675,17 +1731,26 @@ static int dpmaif_net_open(struct net_device *net)
 
 static int dpmaif_net_stop(struct net_device *net)
 {
-	struct ccci_dpmaif *dpmaif = dpmaif_net_priv(net);
+	struct ccci_dpmaif_net *priv = dpmaif_net_priv(net);
+	struct ccci_dpmaif *dpmaif = priv->dpmaif;
+	bool any_up;
 
 	mutex_lock(&dpmaif->lock);
 	spin_lock_irq(&dpmaif->tx_lock);
-	dpmaif->net_tx = false;
+	priv->up = false;
 	netif_stop_queue(net);
 	spin_unlock_irq(&dpmaif->tx_lock);
 	netif_tx_disable(net);
-	spin_lock_irq(&dpmaif->dl.lock);
-	dpmaif->net_rx = false;
-	spin_unlock_irq(&dpmaif->dl.lock);
+	spin_lock_irq(&dpmaif->tx_lock);
+	any_up = dpmaif_any_net_up(dpmaif);
+	if (!any_up)
+		dpmaif->net_tx = false;
+	spin_unlock_irq(&dpmaif->tx_lock);
+	if (!any_up) {
+		spin_lock_irq(&dpmaif->dl.lock);
+		dpmaif->net_rx = false;
+		spin_unlock_irq(&dpmaif->dl.lock);
+	}
 	netif_carrier_off(net);
 	mutex_unlock(&dpmaif->lock);
 	return 0;
@@ -1693,14 +1758,15 @@ static int dpmaif_net_stop(struct net_device *net)
 
 static netdev_tx_t dpmaif_net_xmit(struct sk_buff *skb, struct net_device *net)
 {
-	struct ccci_dpmaif *dpmaif = dpmaif_net_priv(net);
+	struct ccci_dpmaif_net *priv = dpmaif_net_priv(net);
+	struct ccci_dpmaif *dpmaif = priv->dpmaif;
 	unsigned long flags;
 	int ret = -EINVAL;
 
 	spin_lock_irqsave(&dpmaif->tx_lock, flags);
 	if (dpmaif->net_tx && skb->len && skb->len <= net->mtu &&
 	    (skb->protocol == htons(ETH_P_IP) || skb->protocol == htons(ETH_P_IPV6)))
-		ret = dpmaif_ul_send(dpmaif, dpmaif->net_channel, skb);
+		ret = dpmaif_ul_send(dpmaif, priv->channel, skb);
 	if (ret == -ENOSPC) {
 		netif_stop_queue(net);
 		spin_unlock_irqrestore(&dpmaif->tx_lock, flags);
@@ -1736,24 +1802,51 @@ static void dpmaif_net_setup(struct net_device *net)
 	net->tx_queue_len = 1000;
 }
 
+static void dpmaif_net_unregister(struct ccci_dpmaif *dpmaif)
+{
+	u32 i;
+
+	for (i = 0; i < CCCI_DPMAIF_NET_CHANNELS; i++) {
+		if (!dpmaif->net[i])
+			continue;
+		unregister_netdev(dpmaif->net[i]);
+		free_netdev(dpmaif->net[i]);
+		dpmaif->net[i] = NULL;
+	}
+}
+
 static int dpmaif_net_register(struct ccci_dpmaif *dpmaif)
 {
-	struct net_device *net;
-	int ret;
+	u32 i;
 
-	/* ccmni0 is currently reserved by the legacy CCIF diagnostic endpoint. */
-	net = alloc_netdev(sizeof(struct ccci_dpmaif *), "ccmnidp%d",
-			   NET_NAME_ENUM, dpmaif_net_setup);
-	if (!net)
-		return -ENOMEM;
-	*(struct ccci_dpmaif **)netdev_priv(net) = dpmaif;
-	SET_NETDEV_DEV(net, dpmaif->dev);
-	netif_carrier_off(net);
-	dpmaif->net = net;
-	ret = register_netdev(net);
-	if (ret)
-		free_netdev(net);
-	return ret;
+	for (i = 0; i < CCCI_DPMAIF_NET_CHANNELS; i++) {
+		struct ccci_dpmaif_net *priv;
+		struct net_device *net;
+		int ret;
+
+		/* ccmni0 is currently reserved by the legacy CCIF diagnostic endpoint. */
+		net = alloc_netdev(sizeof(struct ccci_dpmaif_net), "ccmnidp%d",
+				   NET_NAME_ENUM, dpmaif_net_setup);
+		if (!net) {
+			dpmaif_net_unregister(dpmaif);
+			return -ENOMEM;
+		}
+		priv = netdev_priv(net);
+		priv->dpmaif = dpmaif;
+		priv->channel = (u8)i;
+		priv->up = false;
+		SET_NETDEV_DEV(net, dpmaif->dev);
+		netif_carrier_off(net);
+		dpmaif->net[i] = net;
+		ret = register_netdev(net);
+		if (ret) {
+			dpmaif->net[i] = NULL;
+			free_netdev(net);
+			dpmaif_net_unregister(dpmaif);
+			return ret;
+		}
+	}
+	return 0;
 }
 
 static int dpmaif_collect(struct ccci_dpmaif *dpmaif, struct ccci_dpmaif_sample *sample)
@@ -2344,18 +2437,34 @@ static ssize_t net_channel_store(struct device *dev, struct device_attribute *at
 				 const char *buf, size_t count)
 {
 	struct ccci_dpmaif *dpmaif = dev_get_drvdata(dev);
+	struct ccci_dpmaif_net *priv;
 	u8 channel;
 	int ret;
 
 	ret = kstrtou8(buf, 10, &channel);
 	if (ret)
 		return ret;
+	if (channel >= CCCI_DPMAIF_NET_CHANNELS)
+		return -EINVAL;
 
 	mutex_lock(&dpmaif->lock);
-	/* Open/stop hold this mutex while enabling or quiescing both paths. */
-	if (dpmaif->net_tx || dpmaif->net_rx)
-		ret = -EBUSY;
-	else
+	/* With per-channel netdevs a request for the matching ccmnidpN is a
+	 * no-op.  The legacy knob remains for ccmnidp0 only.
+	 */
+	if (channel && dpmaif->net[channel]) {
+		mutex_unlock(&dpmaif->lock);
+		return count;
+	}
+	if (!dpmaif->net[0]) {
+		ret = -ENODEV;
+	} else {
+		priv = dpmaif_net_priv(dpmaif->net[0]);
+		if (priv->up)
+			ret = -EBUSY;
+		else
+			priv->channel = channel;
+	}
+	if (!ret)
 		dpmaif->net_channel = channel;
 	mutex_unlock(&dpmaif->lock);
 
@@ -2438,14 +2547,13 @@ static void dpmaif_remove(struct platform_device *pdev)
 {
 	struct ccci_dpmaif *dpmaif = platform_get_drvdata(pdev);
 
-	unregister_netdev(dpmaif->net);
+	dpmaif_net_unregister(dpmaif);
 	mutex_lock(&dpmaif->lock);
 	if (dpmaif_dl_stop(dpmaif))
 		dev_err(dpmaif->dev, "DL stop unconfirmed; retaining DMA buffers\n");
 	if (dpmaif_ul_stop(dpmaif))
 		dev_err(dpmaif->dev, "UL stop unconfirmed; retaining DMA buffers\n");
 	mutex_unlock(&dpmaif->lock);
-	free_netdev(dpmaif->net);
 }
 
 static const struct of_device_id dpmaif_of_ids[] = {
