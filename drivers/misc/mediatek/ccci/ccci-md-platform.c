@@ -599,6 +599,20 @@ put:
 	return ret;
 }
 
+static void md_domain_detach(void *data)
+{
+	struct ccci_md_platform *md = data;
+
+	if (!IS_ERR_OR_NULL(md->domain)) {
+		dev_pm_domain_detach(md->domain, false);
+		md->domain = NULL;
+	}
+	if (md->lookup) {
+		device_unregister(md->lookup);
+		md->lookup = NULL;
+	}
+}
+
 int ccci_md_platform_create(struct platform_device *pdev, const struct ccci_smem_layout *layout)
 {
 	static const char * const supplies[] = { "md-vmodem", "md-vsram" };
@@ -652,6 +666,18 @@ int ccci_md_platform_create(struct platform_device *pdev, const struct ccci_smem
 		dev_info(dev, "MD rail %s: %d uV, enabled=%d (not owned by AP)\n",
 			 supplies[i], md->voltage[i],
 			 regulator_is_enabled(md->rails[i]));
+	/*
+	 * Attach the power domain before creating any char devices or classes:
+	 * dev_pm_domain_attach_by_id() can return -EPROBE_DEFER while the
+	 * power-domain driver is still probing, and leaking the global ccci
+	 * class would make the retried probe fail with -EEXIST.
+	 */
+	ret = md_attach_domain(dev, md);
+	if (ret)
+		return dev_err_probe(dev, ret, "MD1 domain attachment failed\n");
+	ret = devm_add_action_or_reset(dev, md_domain_detach, md);
+	if (ret)
+		return ret;
 	if (IS_ENABLED(CONFIG_MTK_CCCI_CCIF)) {
 		md->ccif = ccci_ccif_create(pdev, &md->smem, md->infra);
 		if (IS_ERR(md->ccif))
@@ -671,12 +697,6 @@ int ccci_md_platform_create(struct platform_device *pdev, const struct ccci_smem
 			if (ret)
 				return dev_err_probe(dev, ret, "DPMAIF not quiescent\n");
 		}
-	}
-	if (IS_ENABLED(CONFIG_MTK_CCCI_LEGACY)) {
-		md->legacy = ccci_legacy_create(dev, md->ccif);
-		if (IS_ERR(md->legacy))
-			return dev_err_probe(dev, PTR_ERR(md->legacy),
-					     "legacy CCCI endpoints unavailable\n");
 	}
 	if (IS_ENABLED(CONFIG_MTK_CCCI_AT)) {
 		md->at = ccci_md_at_create(dev, md->ccif);
@@ -704,16 +724,19 @@ int ccci_md_platform_create(struct platform_device *pdev, const struct ccci_smem
 					     "CCISM SCP sync unavailable\n");
 		INIT_DELAYED_WORK(&md->ccism_work, md_ccism_work);
 	}
-	ret = md_attach_domain(dev, md);
-	if (ret)
-		return dev_err_probe(dev, ret, "MD1 domain attachment failed\n");
 	platform_set_drvdata(pdev, md);
 	ret = devm_device_add_group(dev, &md_group);
 	if (ret) {
 		platform_set_drvdata(pdev, NULL);
-		dev_pm_domain_detach(md->domain, false);
-		device_unregister(md->lookup);
 		return ret;
+	}
+	if (IS_ENABLED(CONFIG_MTK_CCCI_LEGACY)) {
+		md->legacy = ccci_legacy_create(dev, md->ccif);
+		if (IS_ERR(md->legacy)) {
+			platform_set_drvdata(pdev, NULL);
+			return dev_err_probe(dev, PTR_ERR(md->legacy),
+					     "legacy CCCI endpoints unavailable\n");
+		}
 	}
 	dev_info(dev, "MD owner ready: step=%s, SMEM retained, two rails, six CCIF clocks and MD1 attached; CPU release not issued\n",
 		 md->power.step);
