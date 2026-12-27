@@ -2340,7 +2340,7 @@
 		compatible = "mediatek,mt6893-mt6359";
 		model = "mt6893_mt6359";
 		mediatek,platform = <0x282>;
-		pinctrl-names = "default", "aud_clk_mosi_off", "aud_clk_mosi_on", "aud_dat_mosi_off", "aud_dat_mosi_on", "aud_dat_miso_off", "aud_dat_miso_on", "aud_gpio_i2s3_off", "aud_gpio_i2s3_on";
+		pinctrl-names = "default", "aud_clk_mosi_off", "aud_clk_mosi_on", "aud_dat_mosi_off", "aud_dat_mosi_on", "aud_dat_miso_off", "aud_dat_miso_on", "aud_gpio_i2s3_off", "aud_gpio_i2s3_on", "aud_dat_mosi_ch34_off", "aud_dat_mosi_ch34_on", "aud_dat_miso_ch34_off", "aud_dat_miso_ch34_on";
 		pinctrl-0 = <0xdc>;
 		pinctrl-1 = <0xc7>;
 		pinctrl-2 = <0xc8>;
@@ -2350,6 +2350,10 @@
 		pinctrl-6 = <0xcc>;
 		pinctrl-7 = <0xdb>;
 		pinctrl-8 = <0xdc>;
+		pinctrl-9 = <&aud_dat_mosi_ch34_off>;
+		pinctrl-10 = <&aud_dat_mosi_ch34_on>;
+		pinctrl-11 = <&aud_dat_miso_ch34_off>;
+		pinctrl-12 = <&aud_dat_miso_ch34_on>;
 		phandle = <0x289>;
 
 		speaker-codecs {
@@ -2402,6 +2406,20 @@
 	scp_start: scp-start {
 		compatible = "mediatek,scp-chopin-start";
 		phandle = <0x28d>;
+	};
+};
+
+/*
+ * The MT6359 codec driver needs its board configuration below the PMIC
+ * node.  Both built-in microphones are wired as analog electret inputs in
+ * the default configuration (AIN0 and AIN2, MICBIAS0 and MICBIAS2).
+ */
+&main_pmic {
+	audio-codec {
+		compatible = "mediatek,mt6359-codec";
+		mediatek,mic-type-0 = <1>;
+		mediatek,mic-type-1 = <1>;
+		mediatek,mic-type-2 = <1>;
 	};
 };
 

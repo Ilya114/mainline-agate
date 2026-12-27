@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * mt6893-mt6359.c -- chopin (MT6893) speaker card.
+ * mt6893-mt6359.c -- chopin (MT6893) audio card.
  *
  * The board has no 3.5mm jack: playback leaves the AP through AFE I2S3 into a
  * pair of CS35L41 Class-D amplifiers on i2c6 (0x40 and 0x42), one per speaker.
- * The MT6359 PMIC codec is only needed for the microphone path and is not
- * wired into the card yet.
+ * Capture comes from the MT6359 PMIC codec through MTKAIF into AFE ADDA.
  *
- * This is deliberately a small card: one DPCM front end (AFE DL1) and one
- * back end (I2S3 + the two amps).  It is modelled on mt8192's mt6359 card for
- * the MTK plumbing and on mt8189's cs35l41 link for the codec side.
+ * The card is deliberately small: DPCM front ends for playback (DL1) and
+ * capture (UL1), back ends for I2S3 + the two amps and for the MT6359 ADDA
+ * path.  It is modelled on mt8192's mt6359 card for the MTK plumbing and on
+ * mt8189's cs35l41 link for the amplifier side.
  */
 
 #include <linux/module.h>
@@ -23,6 +23,7 @@
 #include <sound/soc.h>
 
 #include "../../codecs/cs35l41.h"
+#include "../../codecs/mt6359.h"
 #include "../common/mtk-soc-card.h"
 #include "../common/mtk-afe-platform-driver.h"
 #include "../common/mtk-base-afe.h"
@@ -34,10 +35,16 @@
 #define DRIVER_NAME		"mt6893_mt6359"
 #define CARD_NAME		"mt6893_mt6359"
 #define CS35L41_CODEC_DAI	"cs35l41-pcm"
+#define MT6359_CODEC_DAI	"mt6359-snd-codec-aif1"
 
 /* FE */
 SND_SOC_DAILINK_DEFS(playback1,
 		     DAILINK_COMP_ARRAY(COMP_CPU("DL1")),
+		     DAILINK_COMP_ARRAY(COMP_DUMMY()),
+		     DAILINK_COMP_ARRAY(COMP_EMPTY()));
+
+SND_SOC_DAILINK_DEFS(capture1,
+		     DAILINK_COMP_ARRAY(COMP_CPU("UL1")),
 		     DAILINK_COMP_ARRAY(COMP_DUMMY()),
 		     DAILINK_COMP_ARRAY(COMP_EMPTY()));
 
@@ -47,6 +54,13 @@ SND_SOC_DAILINK_DEFS(i2s3,
 		     DAILINK_COMP_ARRAY(COMP_EMPTY()),
 		     DAILINK_COMP_ARRAY(COMP_EMPTY()));
 
+/* BE: AFE ADDA -> MT6359 codec AIF1 (microphone capture) */
+SND_SOC_DAILINK_DEFS(primary_codec,
+		     DAILINK_COMP_ARRAY(COMP_CPU("ADDA")),
+		     DAILINK_COMP_ARRAY(COMP_CODEC("mt6359-sound",
+						   MT6359_CODEC_DAI)),
+		     DAILINK_COMP_ARRAY(COMP_EMPTY()));
+
 static struct device *mt6893_afe_dev;
 
 static struct mtk_base_afe *mt6893_afe_from_rtd(struct snd_soc_pcm_runtime *rtd)
@@ -54,6 +68,203 @@ static struct mtk_base_afe *mt6893_afe_from_rtd(struct snd_soc_pcm_runtime *rtd)
 	struct snd_soc_component *cmpnt = snd_soc_rtdcom_lookup(rtd, AFE_PCM_NAME);
 
 	return cmpnt ? snd_soc_component_get_drvdata(cmpnt) : NULL;
+}
+
+/*
+ * The MT6359 uplink goes through MTKAIF.  Its clock/data phases have to be
+ * calibrated per board before the ADDA capture path can be used.  This is the
+ * standard MT8192/MT6893 MT6359 calibration sequence: ask the AFE to send a
+ * synchronizer pulse and let the codec loop MISO back, scanning the phase
+ * until both MISO1 and MISO2 (plus MISO2/ch34) see it reliably.
+ */
+static int mt6893_mt6359_mtkaif_calibration(struct snd_soc_pcm_runtime *rtd)
+{
+	struct snd_soc_component *cmpnt_afe =
+		snd_soc_rtdcom_lookup(rtd, AFE_PCM_NAME);
+	struct snd_soc_component *cmpnt_codec =
+		snd_soc_rtd_to_codec(rtd, 0)->component;
+	struct mtk_base_afe *afe = snd_soc_component_get_drvdata(cmpnt_afe);
+	struct mt8192_afe_private *afe_priv = afe->platform_priv;
+	int phase;
+	unsigned int monitor;
+	int test_done_1, test_done_2, test_done_3;
+	int cycle_1, cycle_2, cycle_3;
+	int prev_cycle_1, prev_cycle_2, prev_cycle_3;
+	int chosen_phase_1, chosen_phase_2, chosen_phase_3;
+	int counter;
+	int mtkaif_calib_ok;
+	int ret = 0;
+
+	ret = pm_runtime_resume_and_get(afe->dev);
+	if (ret < 0)
+		return ret;
+	ret = mt8192_afe_gpio_request(afe->dev, true, MT8192_DAI_ADDA, 1);
+	if (ret)
+		goto err_pm_put;
+	ret = mt8192_afe_gpio_request(afe->dev, true, MT8192_DAI_ADDA, 0);
+	if (ret)
+		goto err_disable_adda_1;
+	ret = mt8192_afe_gpio_request(afe->dev, true, MT8192_DAI_ADDA_CH34, 1);
+	if (ret)
+		goto err_disable_adda_0;
+	ret = mt8192_afe_gpio_request(afe->dev, true, MT8192_DAI_ADDA_CH34, 0);
+	if (ret)
+		goto err_disable_adda_ch34_1;
+
+	mt6359_mtkaif_calibration_enable(cmpnt_codec);
+
+	/* set clock protocol 2 */
+	regmap_update_bits(afe->regmap, AFE_AUD_PAD_TOP, 0xff, 0x38);
+	regmap_update_bits(afe->regmap, AFE_AUD_PAD_TOP, 0xff, 0x39);
+
+	/* set test type to synchronizer pulse */
+	regmap_update_bits(afe_priv->topckgen,
+			   CKSYS_AUD_TOP_CFG, 0xffff, 0x4);
+
+	mtkaif_calib_ok = true;
+	afe_priv->mtkaif_calibration_num_phase = 42;	/* mt6359: 0 ~ 42 */
+	afe_priv->mtkaif_chosen_phase[0] = -1;
+	afe_priv->mtkaif_chosen_phase[1] = -1;
+	afe_priv->mtkaif_chosen_phase[2] = -1;
+
+	for (phase = 0;
+	     phase <= afe_priv->mtkaif_calibration_num_phase &&
+	     mtkaif_calib_ok;
+	     phase++) {
+		mt6359_set_mtkaif_calibration_phase(cmpnt_codec,
+						    phase, phase, phase);
+
+		regmap_update_bits(afe_priv->topckgen,
+				   CKSYS_AUD_TOP_CFG, 0x1, 0x1);
+
+		test_done_1 = 0;
+		test_done_2 = 0;
+		test_done_3 = 0;
+		cycle_1 = -1;
+		cycle_2 = -1;
+		cycle_3 = -1;
+		counter = 0;
+		while (test_done_1 == 0 ||
+		       test_done_2 == 0 ||
+		       test_done_3 == 0) {
+			regmap_read(afe_priv->topckgen,
+				    CKSYS_AUD_TOP_MON, &monitor);
+
+			test_done_1 = (monitor >> 28) & 0x1;
+			test_done_2 = (monitor >> 29) & 0x1;
+			test_done_3 = (monitor >> 30) & 0x1;
+			if (test_done_1 == 1)
+				cycle_1 = monitor & 0xf;
+
+			if (test_done_2 == 1)
+				cycle_2 = (monitor >> 4) & 0xf;
+
+			if (test_done_3 == 1)
+				cycle_3 = (monitor >> 8) & 0xf;
+
+			/* handle if never test done */
+			if (++counter > 10000) {
+				dev_err(afe->dev, "%s(), test fail, cycle_1 %d, cycle_2 %d, cycle_3 %d, monitor 0x%x\n",
+					__func__,
+					cycle_1, cycle_2, cycle_3, monitor);
+				mtkaif_calib_ok = false;
+				break;
+			}
+		}
+
+		if (phase == 0) {
+			prev_cycle_1 = cycle_1;
+			prev_cycle_2 = cycle_2;
+			prev_cycle_3 = cycle_3;
+		}
+
+		if (cycle_1 != prev_cycle_1 &&
+		    afe_priv->mtkaif_chosen_phase[0] < 0) {
+			afe_priv->mtkaif_chosen_phase[0] = phase - 1;
+			afe_priv->mtkaif_phase_cycle[0] = prev_cycle_1;
+		}
+
+		if (cycle_2 != prev_cycle_2 &&
+		    afe_priv->mtkaif_chosen_phase[1] < 0) {
+			afe_priv->mtkaif_chosen_phase[1] = phase - 1;
+			afe_priv->mtkaif_phase_cycle[1] = prev_cycle_2;
+		}
+
+		if (cycle_3 != prev_cycle_3 &&
+		    afe_priv->mtkaif_chosen_phase[2] < 0) {
+			afe_priv->mtkaif_chosen_phase[2] = phase - 1;
+			afe_priv->mtkaif_phase_cycle[2] = prev_cycle_3;
+		}
+
+		regmap_update_bits(afe_priv->topckgen,
+				   CKSYS_AUD_TOP_CFG, 0x1, 0x0);
+
+		if (afe_priv->mtkaif_chosen_phase[0] >= 0 &&
+		    afe_priv->mtkaif_chosen_phase[1] >= 0 &&
+		    afe_priv->mtkaif_chosen_phase[2] >= 0)
+			break;
+	}
+
+	if (afe_priv->mtkaif_chosen_phase[0] < 0)
+		chosen_phase_1 = 0;
+	else
+		chosen_phase_1 = afe_priv->mtkaif_chosen_phase[0];
+
+	if (afe_priv->mtkaif_chosen_phase[1] < 0)
+		chosen_phase_2 = 0;
+	else
+		chosen_phase_2 = afe_priv->mtkaif_chosen_phase[1];
+
+	if (afe_priv->mtkaif_chosen_phase[2] < 0)
+		chosen_phase_3 = 0;
+	else
+		chosen_phase_3 = afe_priv->mtkaif_chosen_phase[2];
+
+	mt6359_set_mtkaif_calibration_phase(cmpnt_codec,
+					    chosen_phase_1,
+					    chosen_phase_2,
+					    chosen_phase_3);
+
+	/* disable rx fifo */
+	regmap_update_bits(afe->regmap, AFE_AUD_PAD_TOP, 0xff, 0x38);
+
+	mt6359_mtkaif_calibration_disable(cmpnt_codec);
+
+	mt8192_afe_gpio_request(afe->dev, false, MT8192_DAI_ADDA_CH34, 0);
+err_disable_adda_ch34_1:
+	mt8192_afe_gpio_request(afe->dev, false, MT8192_DAI_ADDA_CH34, 1);
+err_disable_adda_0:
+	mt8192_afe_gpio_request(afe->dev, false, MT8192_DAI_ADDA, 0);
+err_disable_adda_1:
+	mt8192_afe_gpio_request(afe->dev, false, MT8192_DAI_ADDA, 1);
+err_pm_put:
+	pm_runtime_put(afe->dev);
+
+	dev_info(afe->dev, "%s(), mtkaif_chosen_phase[0/1/2]:%d/%d/%d\n",
+		 __func__,
+		 afe_priv->mtkaif_chosen_phase[0],
+		 afe_priv->mtkaif_chosen_phase[1],
+		 afe_priv->mtkaif_chosen_phase[2]);
+
+	return ret;
+}
+
+static int mt6893_mt6359_init(struct snd_soc_pcm_runtime *rtd)
+{
+	struct snd_soc_component *cmpnt_afe =
+		snd_soc_rtdcom_lookup(rtd, AFE_PCM_NAME);
+	struct snd_soc_component *cmpnt_codec =
+		snd_soc_rtd_to_codec(rtd, 0)->component;
+	struct mtk_base_afe *afe = snd_soc_component_get_drvdata(cmpnt_afe);
+	struct mt8192_afe_private *afe_priv = afe->platform_priv;
+
+	/* set mtkaif protocol */
+	mt6359_set_mtkaif_protocol(cmpnt_codec,
+				   MT6359_MTKAIF_PROTOCOL_2_CLK_P2);
+	afe_priv->mtkaif_protocol = MTKAIF_PROTOCOL_2_CLK_P2;
+
+	/* mtkaif calibration */
+	return mt6893_mt6359_mtkaif_calibration(rtd);
 }
 
 static int mt6893_cs35l41_i2s_hw_free(struct snd_pcm_substream *substream)
@@ -183,6 +394,16 @@ static struct snd_soc_dai_link mt6893_mt6359_dai_links[] = {
 		.ops = &mtk_soundcard_common_playback_ops,
 		SND_SOC_DAILINK_REG(playback1),
 	},
+	{
+		.name = "Capture_1",
+		.stream_name = "Capture_1",
+		.trigger = { SND_SOC_DPCM_TRIGGER_PRE,
+			     SND_SOC_DPCM_TRIGGER_PRE },
+		.dynamic = 1,
+		.capture_only = 1,
+		.ops = &mtk_soundcard_common_capture_ops,
+		SND_SOC_DAILINK_REG(capture1),
+	},
 	/* Back end: AFE I2S3 -> CS35L41 pair */
 	{
 		.name = "I2S3",
@@ -193,6 +414,15 @@ static struct snd_soc_dai_link mt6893_mt6359_dai_links[] = {
 		.playback_only = 1,
 		.ignore_suspend = 1,
 		SND_SOC_DAILINK_REG(i2s3),
+	},
+	/* Back end: AFE ADDA -> MT6359 codec AIF1 (microphone capture) */
+	{
+		.name = "Primary Codec",
+		.no_pcm = 1,
+		.capture_only = 1,
+		.ignore_suspend = 1,
+		.init = mt6893_mt6359_init,
+		SND_SOC_DAILINK_REG(primary_codec),
 	},
 };
 
@@ -206,6 +436,26 @@ static struct snd_soc_dai_link mt6893_mt6359_dai_links[] = {
 static const char * const mt6893_afe_matrix_switches[] = {
 	"I2S3_CH1 DL1_CH1",
 	"I2S3_CH2 DL1_CH2",
+	"UL1_CH1 ADDA_UL_CH1",
+	"UL1_CH2 ADDA_UL_CH2",
+};
+
+/*
+ * Default capture route: main microphone on AIN0 through the left analog
+ * front-end (AMIC), mapped to both UL1 channels.  The DMIC controls remain
+ * writable from user space so the alternate microphone path can be tested
+ * without rebuilding the kernel.
+ */
+static const struct {
+	const char *name;
+	int value;
+} mt6893_capture_mux_defaults[] = {
+	{ "ADDA_UL_Mux", 0 },	/* MTKAIF */
+	{ "UL_SRC_MUX", 0 },	/* AMIC */
+	{ "MISO0_MUX", 0 },	/* UL1_CH1 */
+	{ "MISO1_MUX", 1 },	/* UL1_CH2 */
+	{ "ADC_L_Mux", 2 },	/* Left Preamplifier */
+	{ "PGA_L_Mux", 1 },	/* AIN0 */
 };
 
 /*
@@ -244,6 +494,26 @@ static void mt6893_afe_route_work(struct work_struct *work)
 			dev_err(mt6893_afe_route_card->dev,
 				"could not enable AFE route %s: %d\n",
 				name, ret);
+	}
+
+	for (i = 0; i < ARRAY_SIZE(mt6893_capture_mux_defaults); i++) {
+		const char *name = mt6893_capture_mux_defaults[i].name;
+		int value = mt6893_capture_mux_defaults[i].value;
+
+		kctl = snd_soc_card_get_kcontrol(mt6893_afe_route_card, name);
+		if (!kctl) {
+			dev_warn(mt6893_afe_route_card->dev,
+				 "capture route %s not found\n", name);
+			continue;
+		}
+
+		memset(&ucontrol, 0, sizeof(ucontrol));
+		ucontrol.value.enumerated.item[0] = value;
+		ret = kctl->put(kctl, &ucontrol);
+		if (ret < 0)
+			dev_err(mt6893_afe_route_card->dev,
+				"could not set capture route %s=%d: %d\n",
+				name, value, ret);
 	}
 }
 
@@ -327,8 +597,13 @@ static int mt6893_mt6359_soc_card_probe(struct mtk_soc_card_data *soc_card_data,
 
 static const unsigned int mt6893_pcm_playback_channels[] = { 1, 2 };
 static const unsigned int mt6893_pcm_playback_rates[] = { 44100, 48000 };
+static const unsigned int mt6893_pcm_capture_channels[] = { 1, 2 };
+static const unsigned int mt6893_pcm_capture_rates[] = {
+	8000, 16000, 32000, 48000
+};
 
-static const struct mtk_pcm_constraints_data mt6893_pcm_constraints[] = {
+static const struct mtk_pcm_constraints_data
+mt6893_pcm_constraints[MTK_CONSTRAINT_CAPTURE + 1] = {
 	[MTK_CONSTRAINT_PLAYBACK] = {
 		.channels = &(const struct snd_pcm_hw_constraint_list) {
 			.list = mt6893_pcm_playback_channels,
@@ -337,6 +612,16 @@ static const struct mtk_pcm_constraints_data mt6893_pcm_constraints[] = {
 		.rates = &(const struct snd_pcm_hw_constraint_list) {
 			.list = mt6893_pcm_playback_rates,
 			.count = ARRAY_SIZE(mt6893_pcm_playback_rates),
+		},
+	},
+	[MTK_CONSTRAINT_CAPTURE] = {
+		.channels = &(const struct snd_pcm_hw_constraint_list) {
+			.list = mt6893_pcm_capture_channels,
+			.count = ARRAY_SIZE(mt6893_pcm_capture_channels),
+		},
+		.rates = &(const struct snd_pcm_hw_constraint_list) {
+			.list = mt6893_pcm_capture_rates,
+			.count = ARRAY_SIZE(mt6893_pcm_capture_rates),
 		},
 	},
 };
