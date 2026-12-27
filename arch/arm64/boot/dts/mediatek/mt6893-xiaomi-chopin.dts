@@ -2411,15 +2411,16 @@
 
 /*
  * The MT6359 codec driver needs its board configuration below the PMIC
- * node.  Both built-in microphones are wired as analog electret inputs in
- * the default configuration (AIN0 and AIN2, MICBIAS0 and MICBIAS2).
+ * node.  The board microphones are analog MEMS parts wired with direct
+ * coupling (DCC), matching the vendor audio HAL's default phone/headset
+ * microphone mode.
  */
 &main_pmic {
 	audio-codec {
 		compatible = "mediatek,mt6359-codec";
-		mediatek,mic-type-0 = <1>;
-		mediatek,mic-type-1 = <1>;
-		mediatek,mic-type-2 = <1>;
+		mediatek,mic-type-0 = <3>;
+		mediatek,mic-type-1 = <3>;
+		mediatek,mic-type-2 = <3>;
 	};
 };
 

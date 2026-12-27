@@ -1368,9 +1368,6 @@ static int mt_mic_bias_0_event(struct snd_soc_dapm_widget *w,
 			break;
 		}
 
-		/* DMIC enable */
-		regmap_write(priv->regmap,
-			     MT6359_AUDENC_ANA_CON14, 0x0004);
 		/* MISBIAS0 = 1P9V */
 		regmap_update_bits(priv->regmap, MT6359_AUDENC_ANA_CON15,
 				   RG_AUDMICBIAS0VREF_MASK_SFT,
