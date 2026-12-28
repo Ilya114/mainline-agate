@@ -30,7 +30,7 @@
 | 👆 Touch               |                                                 | ✅            |
 | 🔌 Charge              | Slow charging, status may be inaccurate         | ⚠️            |
 | 📳 Vibration motor     |                                                 | ✅            |
-| 🔦 Flashlight          |                                                 | ❌            |
+| 🔦 Flashlight          |                                                 | ✅            |
 | 📸 Camera Flash        |                                                 | ❌            |
 | 🏷️ NFC                 |                                                 | ❌            |
 | 📸 Camera              |                                                 | ❌            |
