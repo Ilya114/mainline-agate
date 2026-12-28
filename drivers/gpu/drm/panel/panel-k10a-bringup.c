@@ -1485,6 +1485,17 @@ static int lcm_probe(struct mipi_dsi_device *dsi)
 	 */
 	ctx->prepared = true;
 	ctx->enabled = true;
+	/*
+	 * DRM core tracks the panel state separately (struct drm_panel.prepared /
+	 * enabled).  They stay false until drm_panel_prepare()/enable() is called,
+	 * while the panel is already running (adopted from LK).  Without syncing
+	 * them the first screen-off skips lcm_disable()/lcm_unprepare() with
+	 * "Skipping disable/unprepare of already ..." and stops DSI while the
+	 * backlight/bias are still on, producing a DSI buffer underrun and a
+	 * garbled screen until the next power cycle.
+	 */
+	ctx->panel.prepared = true;
+	ctx->panel.enabled = true;
 	ctx->hbm_enabled = false;
 	ctx->panel_info = panel_name;
 	ctx->dynamic_fps = 60;
