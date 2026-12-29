@@ -7,7 +7,7 @@
 > **This port has been written with Claude Opus 5.6. So, trash code, some bugs, some problems and etc could be present. This repository is only experimental to show, what agate can do.**
 
 > [!WARNING]
-> **This port including very much of AI-patches with different quality, I tested nearly all of components, but could lost some sort of bugs.**
+> **This port is including very much of AI-patches with different quality, I tested nearly all of components, but could lost some sort of bugs.**
 
 ### Status of port (probably, this one doesn't show all sort of bugs)
 | Feature                | Notes                                           | Status         |
@@ -40,4 +40,12 @@
 
 WIP
 
-### Very thanks to
+### Build the custom kernel
+
+WIP
+
+### Credits
+
+- github.com/MiCode/Xiaomi_Kernel_OpenSource/tree/agate-u-oss
+- https://github.com/MT6891-Mainline/linux/tree/7.3.4-mt6893-xiaomi-chopin
+- github.com/mt6889-mainline/linux 
