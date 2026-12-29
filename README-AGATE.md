@@ -13,24 +13,26 @@
 | Feature                | Notes                                           | Status         |
 |------------------------|-------------------------------------------------|----------------|
 | ⌨️ Side buttons        |                                                 | ✅            |
-| 📞 Cellular Calls      | WIP                                             | ⚠️            |
-| 📶 Cellular Data       | WIP                                             | ⚠️            |
-| 💬 SMS                 | WIP                                             | ⚠️            |
+| 📶 Cellular Data       | ModemManager is WIP                             | ✅            |
+| 💬 SMS                 | ModemManager is WIP                             | ✅            |
 | 📱 Display             | 60/120 Hz switcher works in Phosh, no IOMMU     | ✅            |
 | 🛜 WiFi                | MediaTek driver, not pure mainline              | ✅            |
 | 📦 UFS                 |                                                 | ✅            |
 | 🔵 Bluetooth           | MediaTek driver, not pure mainline              | ✅            |
 | 🎆 GPU                 | Only panfrost (not PanVK), spoofed as G57-MC9   | ✅            |
 | 🔋 Battery             | Fuel gauge                                      | ✅            |
-| 🛰️ GPS                 |                                                 | ❌            |
 | 🪵 USB                 | OTG                                             | ✅            |
 | 🔊 Audio               |                                                 | ✅            |
-| 🎙️ Microphones         | Only internal bottom                            | ⚠️            |
-| 🧭 Sensors             |                                                 | ❌            |
 | 👆 Touch               |                                                 | ✅            |
-| 🔌 Charge              | Slow charging, status may be inaccurate         | ⚠️            |
 | 📳 Vibration motor     |                                                 | ✅            |
 | 🔦 Flashlight          |                                                 | ✅            |
+| 💤 Suspend             | s2idle, 18% battery drain overnight             | ✅            |
+| 🌡️ Thermal zones       | Some workarounds still present                  | ✅            |
+| 📞 Cellular Calls      | WIP                                             | ⚠️            |
+| 🎙️ Microphones         | Only internal bottom                            | ⚠️            |
+| 🔌 Charge              | Slow charging, status may be inaccurate         | ⚠️            |
+| 🛰️ GPS                 |                                                 | ❌            |
+| 🧭 Sensors             |                                                 | ❌            |
 | 📸 Camera Flash        |                                                 | ❌            |
 | 🏷️ NFC                 |                                                 | ❌            |
 | 📸 Camera              |                                                 | ❌            |
@@ -45,7 +47,7 @@ WIP
 WIP
 
 ### Credits
-
-- github.com/MiCode/Xiaomi_Kernel_OpenSource/tree/agate-u-oss
-- https://github.com/MT6891-Mainline/linux/tree/7.3.4-mt6893-xiaomi-chopin
-- github.com/mt6889-mainline/linux 
+- [Twaik Yont](https://github.com/twaik)
+- [Xiaomi 11T downstream kernel](github.com/MiCode/Xiaomi_Kernel_OpenSource/tree/agate-u-oss)
+- [Xiaomi POCO X3 GT mainline kernel](https://github.com/MT6891-Mainline/linux/tree/7.3.4-mt6893-xiaomi-chopin)
+- [OPPO Reno 5 Pro mainline kernel](github.com/mt6889-mainline/linux)
