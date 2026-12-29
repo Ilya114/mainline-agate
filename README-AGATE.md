@@ -9,7 +9,7 @@
 > [!WARNING]
 > **This port is including very much of AI-patches with different quality, I tested nearly all of components, but could lost some sort of bugs.**
 
-### Status of port (probably, this one doesn't show all sort of bugs)
+### Status of port (probably doesn't list every bug)
 | Feature                | Notes                                           | Status         |
 |------------------------|-------------------------------------------------|----------------|
 | ⌨️ Side buttons        |                                                 | ✅            |
@@ -20,7 +20,7 @@
 | 🛜 WiFi                | MediaTek driver, not pure mainline              | ✅            |
 | 📦 UFS                 |                                                 | ✅            |
 | 🔵 Bluetooth           | MediaTek driver, not pure mainline              | ✅            |
-| 🎆 GPU                 | Only panfrost (not PanVK), spoofed on G57-MC9   | ✅            |
+| 🎆 GPU                 | Only panfrost (not PanVK), spoofed as G57-MC9   | ✅            |
 | 🔋 Battery             | Fuel gauge                                      | ✅            |
 | 🛰️ GPS                 |                                                 | ❌            |
 | 🪵 USB                 | OTG                                             | ✅            |
