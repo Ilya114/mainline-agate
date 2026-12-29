@@ -23,7 +23,7 @@
 | 🎆 GPU                 | Only panfrost (not PanVK), spoofed on G57-MC9   | ✅            |
 | 🔋 Battery             | Fuel gauge                                      | ✅            |
 | 🛰️ GPS                 |                                                 | ❌            |
-| 🪵 USB                 | OTG wasn't tested                               | ⚠️            |
+| 🪵 USB                 | OTG                                             | ✅            |
 | 🔊 Audio               |                                                 | ✅            |
 | 🎙️ Microphones         | Only internal bottom                            | ⚠️            |
 | 🧭 Sensors             |                                                 | ❌            |
