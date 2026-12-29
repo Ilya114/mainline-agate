@@ -9,6 +9,9 @@
 > [!WARNING]
 > **This port is including very much of AI-patches with different quality, I tested nearly all of components, but could lost some sort of bugs.**
 
+<img width="216" height="479.8" alt="screenshot-2026-12-29-100620" src="https://github.com/user-attachments/assets/9e49f879-13f5-49d3-bc60-6c82c6e86730" />
+<img width="216" height="479.8" alt="screenshot-2026-12-29-100610" src="https://github.com/user-attachments/assets/b2c8973a-0f96-448c-895a-5d27cb0062b9" />
+
 ### Status of port (probably doesn't list every bug)
 | Feature                | Notes                                           | Status         |
 |------------------------|-------------------------------------------------|----------------|
