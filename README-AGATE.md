@@ -13,9 +13,9 @@
 | Feature                | Notes                                           | Status         |
 |------------------------|-------------------------------------------------|----------------|
 | ⌨️ Side buttons        |                                                 | ✅            |
-| 📞 Cellular Calls      |                                                 | ❌            |
-| 📶 Cellular Data       |                                                 | ❌            |
-| 💬 SMS                 |                                                 | ❌            |
+| 📞 Cellular Calls      | WIP                                             | ⚠️            |
+| 📶 Cellular Data       | WIP                                             | ⚠️            |
+| 💬 SMS                 | WIP                                             | ⚠️            |
 | 📱 Display             | 60/120 Hz switcher works in Phosh, no IOMMU     | ✅            |
 | 🛜 WiFi                | MediaTek driver, not pure mainline              | ✅            |
 | 📦 UFS                 |                                                 | ✅            |
