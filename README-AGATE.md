@@ -31,11 +31,11 @@
 | 🔦 Flashlight          |                                                 | ✅            |
 | 💤 Suspend             | s2idle, 18% battery drain overnight             | ✅            |
 | 🌡️ Thermal zones       | Some workarounds still present                  | ✅            |
+| 🧭 Sensors             |                                                 | ✅            |
+| 🔌 Charge              | Limited to 18W, WIP                             | ⚠️            |
 | 📞 Cellular Calls      | WIP                                             | ⚠️            |
 | 🎙️ Microphones         | Only internal bottom                            | ⚠️            |
-| 🔌 Charge              | Slow charging, status may be inaccurate         | ⚠️            |
 | 🛰️ GPS                 |                                                 | ❌            |
-| 🧭 Sensors             |                                                 | ❌            |
 | 📸 Camera Flash        |                                                 | ❌            |
 | 🏷️ NFC                 |                                                 | ❌            |
 | 📸 Camera              |                                                 | ❌            |
