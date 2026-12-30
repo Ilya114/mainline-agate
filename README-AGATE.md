@@ -16,8 +16,8 @@
 | Feature                | Notes                                           | Status         |
 |------------------------|-------------------------------------------------|----------------|
 | ⌨️ Side buttons        |                                                 | ✅            |
-| 📶 Cellular Data       | ModemManager is WIP                             | ✅            |
-| 💬 SMS                 | ModemManager is WIP                             | ✅            |
+| 📶 Cellular Data       |                                                 | ✅            |
+| 💬 SMS                 |                                                 | ✅            |
 | 📱 Display             | 60/120 Hz switcher works in Phosh, no IOMMU     | ✅            |
 | 🛜 WiFi                | MediaTek driver, not pure mainline              | ✅            |
 | 📦 UFS                 |                                                 | ✅            |
