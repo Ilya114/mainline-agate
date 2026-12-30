@@ -31,9 +31,9 @@
 | 🔦 Flashlight          |                                                 | ✅            |
 | 💤 Suspend             | s2idle, 18% battery drain overnight             | ✅            |
 | 🌡️ Thermal zones       | Some workarounds still present                  | ✅            |
-| 🧭 Sensors             |                                                 | ✅            |
+| 🧭 Sensors             | Except proximity (virtual ultrasonic sensor)    | ✅            |
+| 📞 Cellular Calls      | Including sound and microphone in calls         | ✅            |
 | 🔌 Charge              | Limited to 18W, WIP                             | ⚠️            |
-| 📞 Cellular Calls      | WIP                                             | ⚠️            |
 | 🎙️ Microphones         | Only internal bottom                            | ⚠️            |
 | 🛰️ GPS                 |                                                 | ❌            |
 | 📸 Camera Flash        |                                                 | ❌            |
