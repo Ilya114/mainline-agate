@@ -31,12 +31,12 @@
 | 🔦 Flashlight          |                                                 | ✅            |
 | 💤 Suspend             | s2idle, 15-18% battery drain overnight          | ✅            |
 | 🌡️ Thermal zones       | Some workarounds still present                  | ✅            |
-| 🧭 Sensors             | Except proximity (virtual ultrasonic sensor)    | ✅            |
+| 🧭 Sensors             | Except proximity (virtual ultrasonic sensor), compass requires calibration  | ✅            |
 | 📞 Cellular Calls      | Including sound and microphone in calls         | ✅            |
 | 🔌 Charge              | LN8000, limited to 18W, offline also works      | ✅            |
 | 🛰️ GPS                 | L5 not yet finished, so weak signal             | ✅            |
 | 🎙️ Microphones         | All three mic works                             | ✅            |
-| 📸 Camera Flash        | WIP                                             | ✅            |
+| 📸 Camera Flash        |                                                 | ✅            |
 | 📸 Camera              | Main camera works (12 MP), with autofocus (forked libcamera) | ⚠️            |
 | 🏷️ NFC                 |                                                 | ❌            |
 | 🧬 Fingerprint scanner |                                                 | ❌            |
