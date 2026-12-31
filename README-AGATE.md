@@ -16,8 +16,8 @@
 | Feature                | Notes                                           | Status         |
 |------------------------|-------------------------------------------------|----------------|
 | ⌨️ Side buttons        |                                                 | ✅            |
-| 📶 Cellular Data       | Via ModemManager                                | ✅            |
-| 💬 SMS                 | Via ModemManager                                | ✅            |
+| 📶 Cellular Data       | Via ModemManager, SIM 2 enables via terminal    | ✅            |
+| 💬 SMS                 | Via ModemManager, SIM 2 enables via terminal    | ✅            |
 | 📱 Display             | 60/120 Hz switcher works in Phosh               | ✅            |
 | 🛜 WiFi                | MediaTek driver, not pure mainline              | ✅            |
 | 📦 UFS                 |                                                 | ✅            |
@@ -35,7 +35,7 @@
 | 📞 Cellular Calls      | Including sound and microphone in calls         | ✅            |
 | 🔌 Charge              | LN8000, limited to 18W, offline also works      | ✅            |
 | 🛰️ GPS                 | L5 not yet finished, so weak signal             | ✅            |
-| 🎙️ Microphones         | Only internal bottom                            | ⚠️            |
+| 🎙️ Microphones         | All three mic works                             | ✅            |
 | 📸 Camera Flash        |                                                 | ❌            |
 | 🏷️ NFC                 |                                                 | ❌            |
 | 📸 Camera              |                                                 | ❌            |
