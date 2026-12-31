@@ -37,7 +37,7 @@
 | 🛰️ GPS                 | L5 not yet finished, so weak signal             | ✅            |
 | 🎙️ Microphones         | All three mic works                             | ✅            |
 | 📸 Camera Flash        | WIP                                             | ✅            |
-| 📸 Camera              | Main camera works, with autofocus (forked libcamera) | ⚠️            |
+| 📸 Camera              | Main camera works (12 MP), with autofocus (forked libcamera) | ⚠️            |
 | 🏷️ NFC                 |                                                 | ❌            |
 | 🧬 Fingerprint scanner |                                                 | ❌            |
 
