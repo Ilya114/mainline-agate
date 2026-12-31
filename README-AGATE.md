@@ -16,8 +16,8 @@
 | Feature                | Notes                                           | Status         |
 |------------------------|-------------------------------------------------|----------------|
 | ⌨️ Side buttons        |                                                 | ✅            |
-| 📶 Cellular Data       |                                                 | ✅            |
-| 💬 SMS                 |                                                 | ✅            |
+| 📶 Cellular Data       | Via ModemManager                                | ✅            |
+| 💬 SMS                 | Via ModemManager                                | ✅            |
 | 📱 Display             | 60/120 Hz switcher works in Phosh, no IOMMU     | ✅            |
 | 🛜 WiFi                | MediaTek driver, not pure mainline              | ✅            |
 | 📦 UFS                 |                                                 | ✅            |
@@ -33,7 +33,7 @@
 | 🌡️ Thermal zones       | Some workarounds still present                  | ✅            |
 | 🧭 Sensors             | Except proximity (virtual ultrasonic sensor)    | ✅            |
 | 📞 Cellular Calls      | Including sound and microphone in calls         | ✅            |
-| 🔌 Charge              | Limited to 18W, WIP                             | ⚠️            |
+| 🔌 Charge              | LN8000, limited to 18W                          | ✅            |
 | 🎙️ Microphones         | Only internal bottom                            | ⚠️            |
 | 🛰️ GPS                 |                                                 | ❌            |
 | 📸 Camera Flash        |                                                 | ❌            |
