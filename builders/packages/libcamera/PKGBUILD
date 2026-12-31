@@ -6,7 +6,7 @@ _tag=v0.7.2
 _commit=191e202178f02430b5942397c70d215cdd2056fa
 pkgname=libcamera-agate
 pkgver=0.7.2
-pkgrel=2
+pkgrel=3
 pkgdesc='Camera support library, with autofocus for the Xiaomi 11T'
 arch=(aarch64)
 url='https://libcamera.org/'
@@ -34,4 +34,6 @@ build() {
 
 package() {
   meson install -C build --destdir "$pkgdir" --no-rebuild
+  # it is in libcamera-tools of Arch as well
+  rm "$pkgdir/usr/bin/libcamera-bug-report"
 }

@@ -7,6 +7,7 @@
 #   bash builders/build-arch.sh src                  only clone and patch the packages
 #   bash builders/build-arch.sh packages             only build the packages
 #   bash builders/build-arch.sh --no-packages        without the patched packages
+#   bash builders/build-arch.sh --qemu               with the compilers of the ARM system, slow
 #   bash builders/build-arch.sh --apn internet       access point, asked for when not given
 #   bash builders/build-arch.sh --no-modem           do not set up the modem at the first start
 #   bash builders/build-arch.sh --no-gps             the same for the GPS
@@ -16,9 +17,10 @@
 #
 # Each folder in builders/packages is a package: its PKGBUILD says which commit to clone,
 # the patches come from the folder of the same name in patches/.  It is compiled in an
-# Arch Linux ARM system in build/arch/root, through QEMU, and only when something in it
-# has changed.  A package that you built on the phone saves that time: put the
-# .pkg.tar.xz into build/arch/packages before the first run, it is taken as it is.
+# Arch Linux ARM system in build/arch/root, and only when something in it has changed.
+# The compilers are clang and Rust of this PC, everything else in there runs through QEMU.
+# A package that you built on the phone is taken as it is: put the .pkg.tar.xz into
+# build/arch/packages before the first run.
 #
 # No root needed.  Nothing is flashed.
 set -euo pipefail
@@ -35,11 +37,12 @@ MKARCH=$BUILD/linux/tools/agate/mkarch.py
 
 die() { echo "ERROR: $*" >&2; exit 1; }
 
-what=all packages=1 modem=1 apn= mirror=() args=()
+what=all packages=1 native=1 modem=1 apn= mirror=() args=()
 while [ $# -gt 0 ]; do
 	case $1 in
 	src | packages) what=$1 ;;
 	--no-packages) packages=0 ;;
+	--qemu) native=0 ;;
 	--no-modem) modem=0; args+=("$1") ;;
 	--no-gps) args+=("$1") ;;
 	--apn) [ $# -ge 2 ] || die "$1 needs a value"; apn=$2; shift ;;
@@ -65,7 +68,7 @@ fi
 mkdir -p "$PKGS" "$CACHE" "$WORK/src"
 if [ $what != src ]; then
 	free=$(df --output=avail -B1G "$BUILD" | tail -1)
-	[ "$free" -ge 25 ] || die "$free GiB of free space, about 25 are needed"
+	[ "$free" -ge 12 ] || die "$free GiB of free space, 12 or more are needed"
 fi
 
 # ----------------------------------------------------- patched packages
@@ -116,11 +119,12 @@ prepare() {
 }
 
 # inside COMMAND...: run it in the ARM system
+binds=()
 inside() {
 	bwrap --unshare-all --share-net --die-with-parent --uid 1000 --gid 1000 \
 		--bind "$ROOT" / --proc /proc --dev /dev --bind "$WORK/work" /work \
-		--ro-bind /etc/resolv.conf /etc/resolv.conf --chdir /work \
-		--clearenv --setenv PATH /usr/bin --setenv HOME /work/home --setenv USER builder \
+		--ro-bind /etc/resolv.conf /etc/resolv.conf "${binds[@]}" --chdir /work \
+		--clearenv --setenv PATH /cross/bin:/usr/bin --setenv HOME /work/home --setenv USER builder \
 		--setenv LANG C.UTF-8 --setenv TERM "${TERM:-dumb}" -- "$@"
 }
 
@@ -143,7 +147,193 @@ Afterwards:    sudo systemctl restart systemd-binfmt
 Or build the packages on the phone, or leave them out with --no-packages."
 }
 
-drop_root() { rm -rf "${WORK:?}/root" "${WORK:?}/work"; }
+# ------------------------------------------- the compilers of this PC
+#
+# They run inside the ARM system without QEMU.  /usr of this PC is at /native/usr there,
+# /cross/bin has cc, c++, cargo and others that start them with the right arguments.
+# Headers and libraries are those of the ARM system.
+
+ARM=aarch64-unknown-linux-gnu
+rust=0 rust_home= rust_bin= host= libs=
+
+HINT="Arch:          sudo pacman -S --needed base-devel clang lld rust rust-aarch64-gnu
+Fedora:        sudo dnf install gcc clang lld rust cargo rust-std-static-aarch64-unknown-linux-gnu
+Debian/Ubuntu: sudo apt install build-essential clang lld rustup
+               rustup default stable; rustup target add $ARM
+With rustup:   rustup target add $ARM
+Or compile everything through QEMU, which takes hours: --qemu"
+
+# find_compilers PACKAGE...
+find_compilers() {
+	local p t d
+	[ $native = 1 ] || return 0
+	if [ "$(uname -m)" != x86_64 ]; then native=0; return 0; fi
+	for p in "$@"; do
+		if var "$p" makedepends | grep -x rust >/dev/null; then rust=1; fi
+	done
+	for t in clang clang++ ld.lld; do
+		[ -x "/usr/bin/$t" ] || die "/usr/bin/$t is missing
+$HINT"
+	done
+	t=("$(readlink -f /usr/bin/clang)" "$(readlink -f /usr/bin/ld.lld)")
+	if [ $rust = 1 ]; then
+		command -v rustc >/dev/null && command -v cargo >/dev/null || die "Rust is missing
+$HINT"
+		# with rustup the real programs are in the home folder
+		rust_home=$(rustc --print sysroot)
+		host=$(rustc -vV | sed -n 's/^host: //p')
+		d=$(rustc -V | cut -d' ' -f2)
+		[ "$(printf '%s\n' 1.92 "$d" | sort -V | head -1)" = 1.92 ] || die "Rust $d is too old, Snapshot needs 1.92.  With rustup: rustup update
+$HINT"
+		[ -d "$rust_home/lib/rustlib/$ARM/lib" ] || die "Rust of this PC cannot compile for $ARM
+$HINT"
+		if [ "$rust_home" = /usr ]; then rust_bin=/native/usr/bin; else rust_bin=/native/rust/bin; fi
+		t+=("$rust_home/bin/rustc" "$rust_home/bin/cargo")
+	fi
+	# where their libraries are
+	while read -r d; do
+		# Rust of rustup finds its own
+		case $d in /usr/*) ;; *) continue ;; esac
+		libs+=${libs:+:}/native$d
+	done < <(ldd "${t[@]}" | sed -n 's/.*=> \(\/[^ ]*\) .*/\1/p' | while read -r d; do
+		dirname "$(readlink -f "$d")"
+	done | sort -u)
+	[[ $libs == */usr/* ]] || die "could not find the libraries of clang on this PC, try --qemu"
+}
+
+script() { cat >"$ROOT/cross/bin/$1"; chmod 755 "$ROOT/cross/bin/$1"; }
+
+setup_compilers() {
+	local gcc t d
+	[ $native = 1 ] || return 0
+	mkdir -p "$ROOT"/cross/bin "$ROOT"/native/usr
+	# clang must not take the folders of this PC for those of the ARM system
+	ln -s . "$ROOT/arm"
+	[ -e "$ROOT/lib64" ] || ln -s usr/lib "$ROOT/lib64"
+	for d in lib lib64; do
+		[ ! -L "/$d" ] || ln -s "$(readlink "/$d" | sed 's,^/,,')" "$ROOT/native/$d"
+	done
+	binds=(--ro-bind /usr /native/usr
+		--ro-bind "$(readlink -f /lib64/ld-linux-x86-64.so.2)" /lib64/ld-linux-x86-64.so.2)
+	[ $rust = 0 ] || [ "$rust_home" = /usr ] || binds+=(--ro-bind "$rust_home" /native/rust)
+
+	gcc=("$ROOT"/usr/lib/gcc/$ARM/*/crtbegin.o)
+	[ ${#gcc[@]} -eq 1 ] || die "no GCC in the ARM system"
+	gcc=${gcc[0]%/crtbegin.o}
+	gcc=/arm${gcc#"$ROOT"}
+	for t in clang clang++; do
+		# link-time optimisation would need the ar of LLVM as well
+		script $t <<-EOF
+			#!/bin/bash
+			a=()
+			for x; do case \$x in -flto* | -ffat-lto-objects | -fno-fat-lto-objects) ;; *) a+=("\$x") ;; esac; done
+			export LD_LIBRARY_PATH=$libs
+			exec /native/usr/bin/$t --no-default-config --target=$ARM --sysroot=/arm \\
+				--start-no-unused-arguments --gcc-install-dir=$gcc --ld-path=/native/usr/bin/ld.lld \\
+				--end-no-unused-arguments "\${a[@]}"
+		EOF
+	done
+	for t in cc gcc; do ln -s clang "$ROOT/cross/bin/$t"; done
+	for t in c++ g++; do ln -s clang++ "$ROOT/cross/bin/$t"; done
+	[ $rust = 1 ] || return 0
+
+	# programs that run while something is compiled: for this PC
+	script hostcc <<-EOF
+		#!/bin/bash
+		a=()
+		for x; do case \$x in -march=* | -mbranch-protection=* | -flto*) ;; *) a+=("\$x") ;; esac; done
+		export LD_LIBRARY_PATH=$libs
+		exec /native/usr/bin/clang --no-default-config --target=$host --sysroot=/native \\
+			--start-no-unused-arguments --ld-path=/native/usr/bin/ld.lld -Wl,-rpath,$libs \\
+			--end-no-unused-arguments "\${a[@]}"
+	EOF
+	script cargo <<-EOF
+		#!/bin/bash
+		# With another target cargo puts the programs one folder deeper than the packages
+		# expect them, so they are copied.
+		set -e
+		export LD_LIBRARY_PATH=$libs PATH=/cross/bin:/usr/bin
+		export RUSTC=$rust_bin/rustc RUSTDOC=$rust_bin/rustdoc
+		export CARGO_BUILD_TARGET=$ARM PKG_CONFIG_ALLOW_CROSS=1
+		export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=/cross/bin/cc
+		export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=/cross/bin/hostcc
+		export CC_aarch64_unknown_linux_gnu=/cross/bin/cc AR_aarch64_unknown_linux_gnu=/usr/bin/ar
+		export CC_x86_64_unknown_linux_gnu=/cross/bin/hostcc AR_x86_64_unknown_linux_gnu=/usr/bin/ar
+		$rust_bin/cargo "\$@"
+		[ "\$1" = build ] || exit 0
+		top=\$PWD
+		while [ \$# -gt 0 ]; do
+			case \$1 in
+			--manifest-path) top=\$(dirname "\$2") ;;
+			--manifest-path=*) top=\$(dirname "\${1#*=}") ;;
+			esac
+			shift
+		done
+		top=\${CARGO_TARGET_DIR:-\$top/target}
+		for d in release debug; do
+			for f in "\$top/$ARM/\$d"/*; do
+				[ -f "\$f" ] && [ -x "\$f" ] || continue
+				mkdir -p "\$top/\$d"
+				cp -p "\$f" "\$top/\$d/"
+			done
+		done
+	EOF
+}
+
+# a small program in each language, before an hour is spent on the real ones
+try_compilers() {
+	local t=$WORK/work/try
+	[ $native = 1 ] || return 0
+	mkdir -p "$t/src"
+	cat >"$t/a.cpp" <<-'EOF'
+		#include <algorithm>
+		#include <chrono>
+		#include <functional>
+		#include <iostream>
+		#include <map>
+		#include <memory>
+		#include <optional>
+		#include <string>
+		#include <thread>
+		#include <variant>
+		#include <vector>
+		int main() {
+			std::vector<std::string> v{"C++"};
+			try { v.at(1); } catch (const std::exception &) { std::cout << v[0] << " works\n"; }
+		}
+	EOF
+	cat >"$t/Cargo.toml" <<-'EOF'
+		[package]
+		name = "try"
+		version = "0.1.0"
+		edition = "2021"
+	EOF
+	cat >"$t/build.rs" <<-'EOF'
+		// pkg-config is a program of the ARM system, this one is not
+		fn main() {
+			let s = std::process::Command::new("pkg-config").arg("--version").status().unwrap();
+			assert!(s.success());
+			println!("cargo:rustc-env=BUILT=yes");
+		}
+	EOF
+	echo 'fn main() { println!("Rust works, {} {}", std::env::consts::ARCH, env!("BUILT")); }' >"$t/src/main.rs"
+	echo "== Trying the compilers of this PC"
+	inside /usr/bin/bash -ec 'cd try; c++ -std=c++20 -O2 -o a a.cpp; ./a' ||
+		die "clang of this PC does not work with the ARM system, see above. Without it: --qemu"
+	[ $rust = 1 ] || return 0
+	inside /usr/bin/bash -ec 'cd try; cargo build -q --release --offline; target/release/try' ||
+		die "Rust of this PC does not work with the ARM system, see above. Without it: --qemu"
+}
+
+drop_root() {
+	local d
+	for d in "${WORK:?}/root" "${WORK:?}/work"; do
+		[ -d "$d" ] || continue
+		# some folders in there are read-only, those of the certificates for example
+		find "$d" -type d ! -perm -u=rwx -exec chmod u+rwx {} \;
+		rm -rf "${d:?}"
+	done
+}
 
 make_root() {
 	local p d add=()
@@ -158,6 +348,8 @@ make_root() {
 	inside /usr/bin/true || die "the ARM system does not start, see above"
 	# what pacman would have done: the certificates are for the downloads of cargo
 	inside /usr/bin/bash -c 'ldconfig 2>/dev/null; update-ca-trust' || die "could not set up the ARM system"
+	setup_compilers
+	try_compilers
 }
 
 build_package() {
@@ -198,6 +390,7 @@ if [ $packages = 1 ]; then
 	[ $what != src ] || { echo "== Sources: $WORK/src"; exit 0; }
 	if [ ${#todo[@]} -gt 0 ]; then
 		check_emulation
+		find_compilers "${todo[@]}"
 		for p in "${todo[@]}"; do prepare "$p"; done
 		make_root "${todo[@]}"
 		for p in "${todo[@]}"; do build_package "$p"; done
@@ -239,7 +432,7 @@ python3 "$MKARCH" "$BOOT" "$OUT" --cache "$CACHE" --user "$user" --password-hash
 cat <<EOF
 
 To flash it. WARNING: the second command erases all data on the phone for good.
-  fastboot flash boot_a build/boot-agate.img
-  fastboot flash userdata build/userdata-agate.img
+  fastboot flash boot_a "$BOOT"
+  fastboot flash userdata "$OUT"
   fastboot reboot
 EOF

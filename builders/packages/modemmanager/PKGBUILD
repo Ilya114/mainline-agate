@@ -15,7 +15,7 @@ arch=(aarch64)
 url='https://www.freedesktop.org/wiki/Software/ModemManager/'
 license=(GPL-2.0-or-later LGPL-2.1-or-later)
 depends=(dbus glib2 glibc libgudev mobile-broadband-provider-info polkit systemd-libs)
-makedepends=(gettext glib2-devel meson systemd)
+makedepends=(gettext glib2-devel libxslt meson systemd)
 provides=("modemmanager=$pkgver" "libmm-glib=$pkgver" libmm-glib.so=0-64)
 conflicts=(modemmanager libmm-glib)
 options=(!debug)

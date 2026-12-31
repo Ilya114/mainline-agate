@@ -1020,7 +1020,7 @@ index 000000000..ac7dc8263
 +}
 diff --git a/tools/agate/mkarch.py b/tools/agate/mkarch.py
 new file mode 100644
-index 000000000..0b98abbc3
+index 000000000..ac2cc9166
 --- /dev/null
 +++ b/tools/agate/mkarch.py
 @@ -0,0 +1,712 @@
@@ -1117,11 +1117,11 @@ index 000000000..0b98abbc3
 +                    data += chunk
 +                    active[name] = len(data)
 +            if len(data) < size:
-+                raise OSError('связь оборвалась')
++                raise OSError('the connection was lost')
 +            break
 +        except (OSError, http.client.HTTPException) as e:
 +            if n == tries - 1 or getattr(e, 'code', 0) == 404:
-+                sys.exit(f'\nНе скачалось: {url}\n{e}')
++                sys.exit(f'\nCould not download {url}\n{e}')
 +            time.sleep(n + 1)
 +        finally:
 +            active.pop(name, None)
@@ -1148,7 +1148,7 @@ index 000000000..0b98abbc3
 +def database(mirror):
 +    packages = {}
 +    for repo in REPOS:
-+        print(f'   список пакетов: {repo}')
++        print(f'   package list: {repo}')
 +        data = fetch(f'{mirror}/{repo}/{repo}.db')
 +        with tarfile.open(fileobj=io.BytesIO(data)) as tar:
 +            entries = {}
@@ -1161,7 +1161,7 @@ index 000000000..0b98abbc3
 +            d['repo'] = repo
 +            packages.setdefault(d['NAME'][0], d)	# an earlier repository wins
 +    if not any(d.get('DEPENDS') for d in packages.values()):
-+        sys.exit('В списках пакетов нет зависимостей: их формат изменился, пришли мне этот вывод')
++        sys.exit('The package lists have no dependencies: their format has changed, please report this')
 +    return packages
 +
 +
@@ -1187,7 +1187,7 @@ index 000000000..0b98abbc3
 +            'NAME': [name], 'VERSION': info['pkgver'], 'CSIZE': ['0'], 'DEPENDS': info.get('depend', []),
 +            'PROVIDES': info.get('provides', []), 'CONFLICTS': info.get('conflict', []), 'path': path}
 +        names.append(name)
-+        print(f'   свой пакет: {name} {info["pkgver"][0]}')
++        print(f'   own package: {name} {info["pkgver"][0]}')
 +    return names
 +
 +
@@ -1199,8 +1199,8 @@ index 000000000..0b98abbc3
 +            for dep in d.get('DEPENDS', []):
 +                lib, _, version = dep.partition('=')
 +                if version and have.get(lib, version) != version:
-+                    sys.exit(f'Пакету {other} нужна {dep}, а в {name} {lib}={have[lib]}: '
-+                             f'Arch обновил эту библиотеку, {name} надо перенести на новую версию')
++                    sys.exit(f'{other} needs {dep}, but {name} has {lib}={have[lib]}: '
++                             f'Arch has updated this library, {name} has to move to the new version')
 +
 +
 +def bare(dep):
@@ -1231,7 +1231,7 @@ index 000000000..0b98abbc3
 +        options = [p for p in provides.get(dep, []) if p in asked]
 +        options += [dep] if dep in packages else sorted(provides.get(dep, []), key=lambda n: (len(n), n))
 +        if not options:
-+            missing.append(f'{dep} (нужен для {why})')
++            missing.append(f'{dep} (needed by {why})')
 +            continue
 +        name = options[0]
 +        chosen[name] = packages[name]
@@ -1242,7 +1242,7 @@ index 000000000..0b98abbc3
 +        for c in d.get('CONFLICTS', []):
 +            other = [n for n in chosen if n != name and (n == bare(c) and bare(c) == c)]
 +            if other:
-+                sys.exit(f'Пакеты {name} и {other[0]} не уживаются вместе, пришли мне этот вывод')
++                sys.exit(f'The packages {name} and {other[0]} conflict, please report this')
 +    return chosen, []
 +
 +
@@ -1250,7 +1250,7 @@ index 000000000..0b98abbc3
 +    """The packages to install.  An extra whose dependencies are incomplete is left out."""
 +    chosen, missing = resolve(packages, want, [])
 +    if missing:
-+        sys.exit('В репозитории нет: ' + ', '.join(missing))
++        sys.exit('Not in the repositories: ' + ', '.join(missing))
 +    nice = [n for n in nice if n in packages and not resolve(packages, want + [n], [])[1]]
 +    return resolve(packages, want, nice)[0]
 +
@@ -1278,7 +1278,7 @@ index 000000000..0b98abbc3
 +    if not path.endswith('.zst'):
 +        return tarfile.open(path)
 +    if not shutil.which('zstd'):
-+        sys.exit('Нужна программа zstd: установи её и запусти ещё раз')
++        sys.exit('zstd is missing: install it and run this again')
 +    data = subprocess.run(['zstd', '-dcq', path], check=True, stdout=subprocess.PIPE).stdout
 +    return tarfile.open(fileobj=io.BytesIO(data))
 +
@@ -1297,7 +1297,7 @@ index 000000000..0b98abbc3
 +        return path
 +
 +    total = sum(int(d['CSIZE'][0]) for d in chosen.values())
-+    print(f'== Пакеты: {len(chosen)}, {total / 2**20:.0f} МиБ')
++    print(f'== Packages: {len(chosen)}, {total / 2**20:.0f} MiB')
 +    with concurrent.futures.ThreadPoolExecutor(6) as pool:
 +        jobs = {pool.submit(one, d): n for n, d in chosen.items()}
 +        left, tty = set(jobs), sys.stdout.isatty()
@@ -1306,8 +1306,8 @@ index 000000000..0b98abbc3
 +            for job in done:
 +                chosen[jobs[job]]['path'] = job.result()
 +            if tty:
-+                now = ', '.join(f'{n[:30]} {b / 2**20:.1f} МиБ' for n, b in list(active.items())[:2])
-+                print(f'\r\033[K   скачано {len(jobs) - len(left)}/{len(jobs)}  {now}', end='', flush=True)
++                now = ', '.join(f'{n[:30]} {b / 2**20:.1f} MiB' for n, b in list(active.items())[:2])
++                print(f'\r\033[K   downloaded {len(jobs) - len(left)}/{len(jobs)}  {now}', end='', flush=True)
 +    print()
 +
 +
@@ -1328,8 +1328,8 @@ index 000000000..0b98abbc3
 +            if r.returncode or not good or good[0][-1] != KEY:
 +                for f in (d['path'], d['path'] + '.sig'):
 +                    os.remove(f)
-+                sys.exit(f'Подпись пакета {name} не сошлась, удалил его из кэша. Запусти ещё раз.\n{r.stderr}')
-+    print(f'   подписи верны: {len(chosen) - len(local)}')
++                sys.exit(f'The signature of {name} is wrong, it was removed from the cache. Run this again.\n{r.stderr}')
++    print(f'   good signatures: {len(chosen) - len(local)}')
 +
 +
 +# ------------------------------------------------------------ file system
@@ -1362,12 +1362,12 @@ index 000000000..0b98abbc3
 +        if m.isdir():
 +            if path in self.seen:
 +                if self.seen[path] is not True:
-+                    sys.exit(f'Папка там, где уже есть файл: {path}')
++                    sys.exit(f'A folder where there is a file already: {path}')
 +                return
 +            os.mkdir(full)
 +            self.seen[path], kind, self.blocks = True, 0o40000, self.blocks + 1
 +        elif path in self.seen:
-+            sys.exit(f'Файл есть в двух пакетах: {path}')
++            sys.exit(f'\nTwo packages have the same file: {path}')
 +        elif m.issym():
 +            os.symlink(m.linkname, full)
 +            self.seen[path], kind, mode = m.linkname, 0o120000, 0o777
@@ -1381,7 +1381,7 @@ index 000000000..0b98abbc3
 +            self.seen[path], kind = False, 0o100000
 +            self.blocks += (len(data) + BLOCK - 1) // BLOCK
 +        else:
-+            sys.exit(f'Необычный файл в пакете: {path}')
++            sys.exit(f'\nUnusual file in a package: {path}')
 +        os.utime(full, (int(m.mtime), int(m.mtime)), follow_symlinks=False)
 +        self.fix.append((path, kind | mode, m.uid, m.gid))
 +        cap = m.pax_headers.get('SCHILY.xattr.security.capability')
@@ -1536,7 +1536,7 @@ index 000000000..0b98abbc3
 +                                 'FILENAME' in chosen[name]))
 +    print()
 +    if edits:
-+        sys.exit('В пакетах нет ' + ', '.join(edits) + ': пришли мне этот вывод')
++        sys.exit('The packages do not have ' + ', '.join(edits) + ': please report this')
 +    root.file('var/lib/pacman/local/ALPM_DB_VERSION', b'9\n')
 +    root.file('var/lib/agate/order', '\n'.join(order).encode() + b'\n')
 +    for name, data in ours.items():
@@ -1577,7 +1577,7 @@ index 000000000..0b98abbc3
 +                 'usr/bin/phosh-session', 'usr/bin/phoc', 'usr/bin/greetd', 'etc/pam.d/greetd', 'usr/bin/chvt',
 +                 'etc/pam.d/login', 'bin', 'lib'):
 +        if need not in root.seen:
-+            sys.exit(f'В собранной системе нет {need}: пакеты изменились, пришли мне этот вывод')
++            sys.exit(f'The finished system has no {need}: the packages have changed, please report this')
 +
 +
 +def unpack(root, chosen, asked):
@@ -1597,7 +1597,7 @@ index 000000000..0b98abbc3
 +
 +def program(name):
 +    path = shutil.which(name) or shutil.which(name, path='/usr/sbin:/sbin:/usr/local/sbin')
-+    return path or sys.exit(f'Нужна программа {name}, она в пакете e2fsprogs')
++    return path or sys.exit(f'{name} is missing, it is in the package e2fsprogs')
 +
 +
 +def make_image(root, output, tmp):
@@ -1632,7 +1632,7 @@ index 000000000..0b98abbc3
 +        sys.exit('debugfs: ' + '\n'.join(bad[:10]))
 +    r = subprocess.run([program('e2fsck'), '-fn', output], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
 +    if r.returncode:
-+        sys.exit('Образ не прошёл проверку e2fsck:\n' + r.stdout[-2000:])
++        sys.exit('The image did not pass e2fsck:\n' + r.stdout[-2000:])
 +    return size
 +
 +
@@ -1651,8 +1651,8 @@ index 000000000..0b98abbc3
 +    with concurrent.futures.ThreadPoolExecutor(len(MIRRORS)) as pool:
 +        speed, url = max(pool.map(rate, MIRRORS))
 +    if not speed:
-+        sys.exit('Ни одно зеркало не отвечает: проверь интернет')
-+    print(f'   зеркало: {url}, {speed / 2**20:.1f} МиБ/с')
++        sys.exit('No mirror answers: check the internet connection')
++    print(f'   mirror: {url}, {speed / 2**20:.1f} MiB/s')
 +    return url
 +
 +
@@ -1663,7 +1663,7 @@ index 000000000..0b98abbc3
 +    chosen = choose(database(mirror), ['filesystem', 'archlinuxarm-keyring'] + a.add, [])
 +    download(chosen, mirror, a.cache)
 +    verify(chosen)
-+    print(f'== Распаковываю в {a.unpack}')
++    print(f'== Unpacking into {a.unpack}')
 +    os.mkdir(a.unpack)
 +    os.chmod(a.unpack, 0o755)
 +    unpack(Root(a.unpack), chosen, set(a.add))
@@ -1694,19 +1694,19 @@ index 000000000..0b98abbc3
 +    if not a.boot or not a.output:
 +        ap.error('BOOT_IMAGE and OUTPUT are needed')
 +    if not re.fullmatch(r'[a-z_][a-z0-9_-]{0,30}', a.user) or a.user == 'root':
-+        sys.exit(f'Имя {a.user} не подходит: нужны маленькие латинские буквы и цифры')
++        sys.exit(f'The name {a.user} is not possible: use small Latin letters and digits')
 +    if not re.fullmatch(r'[A-Za-z0-9._-]{1,99}', a.apn):
-+        sys.exit('В APN бывают только латинские буквы, цифры, точки и дефисы')
++        sys.exit('An APN has only Latin letters, digits, dots and hyphens')
 +    if not re.fullmatch(r'\$6\$[./\w$=]+', a.password_hash):
-+        sys.exit('Нет пароля')
++        sys.exit('No password')
 +    if not shutil.which('gpg'):
-+        sys.exit('Нужна программа gpg: без неё не проверить подписи пакетов')
++        sys.exit('gpg is missing: the signatures of the packages cannot be checked without it')
 +    for p in ('mke2fs', 'debugfs', 'e2fsck'):
 +        program(p)
 +    os.makedirs(a.cache, exist_ok=True)
 +    base = read_cpio(gzip.decompress(parse(open(a.boot, 'rb').read())[1][1]))
 +    if 'usr/share/agate/install/agate-firstboot' not in base:
-+        sys.exit(f'{a.boot}: слишком старый образ, нужен v37.2 или новее')
++        sys.exit(f'{a.boot}: this image is too old, v37.2 or newer is needed')
 +
 +    print('== Arch Linux ARM')
 +    mirror = a.mirror or fastest()
@@ -1717,21 +1717,21 @@ index 000000000..0b98abbc3
 +    check_libraries(chosen, local)
 +    skipped = [n for n in NICE if n not in chosen]
 +    if skipped:
-+        print('   нет в репозитории, обойдёмся:', ' '.join(skipped))
++        print('   not in the repositories, left out:', ' '.join(skipped))
 +    download(chosen, mirror, a.cache)
 +    verify(chosen)
 +
-+    print('== Собираю систему')
++    print('== Putting the system together')
 +    with tempfile.TemporaryDirectory(dir=os.path.dirname(os.path.abspath(a.output))) as tmp:
 +        top = os.path.join(tmp, 'root')
 +        os.mkdir(top)
 +        os.chmod(top, 0o755)
 +        root = Root(top)
 +        make_root(root, chosen, set(want) | set(NICE), base, a)
-+        print(f'   {len(root.seen)} файлов, {root.blocks * BLOCK / 2**30:.1f} ГиБ. Записываю в образ...')
++        print(f'   {len(root.seen)} files, {root.blocks * BLOCK / 2**30:.1f} GiB. Writing the image...')
 +        size = make_image(root, a.output + '.part', tmp)
 +    os.replace(a.output + '.part', a.output)
-+    print(f'== Готово: {a.output}, {size / 2**30:.1f} ГиБ')
++    print(f'== Done: {a.output}, {size / 2**30:.1f} GiB')
 +
 +
 +if __name__ == '__main__':
