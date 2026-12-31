@@ -18,7 +18,7 @@
 | ⌨️ Side buttons        |                                                 | ✅            |
 | 📶 Cellular Data       | Via ModemManager                                | ✅            |
 | 💬 SMS                 | Via ModemManager                                | ✅            |
-| 📱 Display             | 60/120 Hz switcher works in Phosh, no IOMMU     | ✅            |
+| 📱 Display             | 60/120 Hz switcher works in Phosh               | ✅            |
 | 🛜 WiFi                | MediaTek driver, not pure mainline              | ✅            |
 | 📦 UFS                 |                                                 | ✅            |
 | 🔵 Bluetooth           | MediaTek driver, not pure mainline              | ✅            |
@@ -29,11 +29,11 @@
 | 👆 Touch               |                                                 | ✅            |
 | 📳 Vibration motor     |                                                 | ✅            |
 | 🔦 Flashlight          |                                                 | ✅            |
-| 💤 Suspend             | s2idle, 18% battery drain overnight             | ✅            |
+| 💤 Suspend             | s2idle, 15-18% battery drain overnight          | ✅            |
 | 🌡️ Thermal zones       | Some workarounds still present                  | ✅            |
 | 🧭 Sensors             | Except proximity (virtual ultrasonic sensor)    | ✅            |
 | 📞 Cellular Calls      | Including sound and microphone in calls         | ✅            |
-| 🔌 Charge              | LN8000, limited to 18W                          | ✅            |
+| 🔌 Charge              | LN8000, limited to 18W, offline also works      | ✅            |
 | 🎙️ Microphones         | Only internal bottom                            | ⚠️            |
 | 🛰️ GPS                 |                                                 | ❌            |
 | 📸 Camera Flash        |                                                 | ❌            |
