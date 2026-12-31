@@ -36,9 +36,9 @@
 | 🔌 Charge              | LN8000, limited to 18W, offline also works      | ✅            |
 | 🛰️ GPS                 | L5 not yet finished, so weak signal             | ✅            |
 | 🎙️ Microphones         | All three mic works                             | ✅            |
-| 📸 Camera Flash        |                                                 | ❌            |
+| 📸 Camera              | WIP                                             | ⚠️            |
+| 📸 Camera Flash        | WIP                                             | ⚠️            |
 | 🏷️ NFC                 |                                                 | ❌            |
-| 📸 Camera              |                                                 | ❌            |
 | 🧬 Fingerprint scanner |                                                 | ❌            |
 
 ### Installation
