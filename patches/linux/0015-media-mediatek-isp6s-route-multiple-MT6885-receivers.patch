@@ -1,0 +1,123 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: miyoubiix <dayesofficial@gmail.com>
+Date: Sun, 27 Dec 2026 22:15:57 +0800
+Subject: [PATCH] media: mediatek: isp6s: route multiple MT6885 receivers to
+ CAMSV
+
+Create switchable links from each receiver to the common capture pad
+regardless of sensor probe order. Reject a second active source and
+clear the sink reference when its subdevice goes away.
+
+Assisted-by: OpenAI Codex
+---
+ .../platform/mediatek/isp6s/camsv/mtk_camsv.c |  4 +-
+ .../mediatek/isp6s/seninf/mtk_seninf.c        | 38 +++++++++++++++++++
+ .../mediatek/isp6s/seninf/mtk_seninf.h        |  1 +
+ 3 files changed, 42 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/media/platform/mediatek/isp6s/camsv/mtk_camsv.c b/drivers/media/platform/mediatek/isp6s/camsv/mtk_camsv.c
+index 15df2bd57..ee7b21fd9 100644
+--- a/drivers/media/platform/mediatek/isp6s/camsv/mtk_camsv.c
++++ b/drivers/media/platform/mediatek/isp6s/camsv/mtk_camsv.c
+@@ -333,13 +333,15 @@ static int camsv_link_setup(struct media_entity *entity,
+ 		return -EINVAL;
+ 
+ 	if (flags & MEDIA_LNK_FL_ENABLED) {
++		if (cam->seninf_sd && &cam->seninf_sd->entity != remote->entity)
++			return -EBUSY;
+ 		cam->seninf_sd = media_entity_to_v4l2_subdev(remote->entity);
+ 		dev_dbg(cam->dev, "%s: link setup: %s -> %s seninf_pad_idx: %d\n",
+ 			__func__,
+ 			sd->entity.name,
+ 			cam->seninf_sd->entity.name,
+ 			remote->index);
+-	} else {
++	} else if (cam->seninf_sd && &cam->seninf_sd->entity == remote->entity) {
+ 		cam->seninf_sd = NULL;
+ 	}
+ 
+diff --git a/drivers/media/platform/mediatek/isp6s/seninf/mtk_seninf.c b/drivers/media/platform/mediatek/isp6s/seninf/mtk_seninf.c
+index 401b495f0..46f056de8 100644
+--- a/drivers/media/platform/mediatek/isp6s/seninf/mtk_seninf.c
++++ b/drivers/media/platform/mediatek/isp6s/seninf/mtk_seninf.c
+@@ -1509,6 +1509,22 @@ static const struct media_entity_operations seninf_media_ops = {
+ 	.link_validate = v4l2_subdev_link_validate,
+ };
+ 
++/* The MT6885 crossbar can send any receiver to a single CAMSV. The
++ * output is described once and each sensor binds independently. Both
++ * notifier callbacks run under the V4L2 async lock, in either order.
++ */
++static int seninf_link_shared_sink(struct seninf_ctx *ctx)
++{
++	struct media_pad *sink = ctx->core->shared_sink;
++	struct media_pad *src = &ctx->pads[PAD_SRC_GENERAL0];
++
++	if (!sink || !ctx->subdev.v4l2_dev || media_entity_find_link(src, sink))
++		return 0;
++
++	return media_create_pad_link(src->entity, src->index, sink->entity,
++				     sink->index, 0);
++}
++
+ static int seninf_notifier_bound(struct v4l2_async_notifier *notifier,
+ 				 struct v4l2_subdev *sd,
+ 				 struct v4l2_async_connection *asd)
+@@ -1532,6 +1548,21 @@ static int seninf_notifier_bound(struct v4l2_async_notifier *notifier,
+ 			return -EINVAL;
+ 		}
+ 
++		if (of_device_is_compatible(ctx->core->dev->of_node,
++					    "mediatek,mt6885-seninf-core")) {
++			struct seninf_ctx *rx;
++
++			ctx->core->shared_sink = &sd_entity->pads[i];
++			list_for_each_entry(rx, &ctx->core->list, list) {
++				ret = seninf_link_shared_sink(rx);
++				if (ret) {
++					ctx->core->shared_sink = NULL;
++					return ret;
++				}
++			}
++			return v4l2_device_register_subdev_nodes(notifier->v4l2_dev);
++		}
++
+ 		for (j = PAD_SRC_GENERAL0; j < PAD_MAXCNT; j++) {
+ 			ret = media_create_pad_link(&ctx->subdev.entity, j,
+ 						    sd_entity, i, 0);
+@@ -1560,6 +1591,10 @@ static int seninf_notifier_bound(struct v4l2_async_notifier *notifier,
+ 			return -EINVAL;
+ 		}
+ 
++		ret = seninf_link_shared_sink(ctx);
++		if (ret)
++			return ret;
++
+ 		ret = media_create_pad_link(sd_entity, i,
+ 					&ctx->subdev.entity, 0, 0);
+ 		if (ret) {
+@@ -1587,6 +1622,9 @@ static void seninf_notifier_unbind(struct v4l2_async_notifier *notifier,
+ {
+ 	struct seninf_ctx *ctx = notifier_to_ctx(notifier);
+ 
++	if (ctx->core->shared_sink && ctx->core->shared_sink->entity == &sd->entity)
++		ctx->core->shared_sink = NULL;
++
+ 	dev_dbg(ctx->dev, "%s is unbounded\n", sd->entity.name);
+ }
+ 
+diff --git a/drivers/media/platform/mediatek/isp6s/seninf/mtk_seninf.h b/drivers/media/platform/mediatek/isp6s/seninf/mtk_seninf.h
+index 207976f96..ebe950e55 100644
+--- a/drivers/media/platform/mediatek/isp6s/seninf/mtk_seninf.h
++++ b/drivers/media/platform/mediatek/isp6s/seninf/mtk_seninf.h
+@@ -276,6 +276,7 @@ struct mtk_seninf_work {
+ struct seninf_core {
+ 	struct media_device media_dev;
+ 	struct v4l2_device v4l2_dev;
++	struct media_pad *shared_sink;
+ 	struct device *dev;
+ 	int pm_domain_cnt;
+ 	struct device **pm_domain_devs;
+-- 
+2.43.0
+

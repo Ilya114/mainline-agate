@@ -1,0 +1,133 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 31 Dec 2026 18:45:23 +0200
+Subject: [PATCH] phy: mediatek: mipi-csi-2-1: second half in C-PHY mode,
+ choice of the port
+
+The equalizer of the second half was never set: the first one was written twice.  A node over all
+receivers allows another port to be selected, for finding out how a board is wired.
+---
+ drivers/phy/mediatek/phy-mtk-mipi-csi-2-1.c | 46 +++++++++++++++++----
+ include/linux/phy/phy-mtk-mipi-csi-2-1.h    |  3 ++
+ 2 files changed, 41 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/phy/mediatek/phy-mtk-mipi-csi-2-1.c b/drivers/phy/mediatek/phy-mtk-mipi-csi-2-1.c
+index 457b6f914..f6886f957 100644
+--- a/drivers/phy/mediatek/phy-mtk-mipi-csi-2-1.c
++++ b/drivers/phy/mediatek/phy-mtk-mipi-csi-2-1.c
+@@ -19,6 +19,9 @@
+ #include <linux/phy/phy-mtk-mipi-csi-2-1.h>
+ #include "phy-mtk-mipi-csi-2-1-rx-reg.h"
+ 
++#define CSI_BANKS 4
++#define CSI_BANK_SIZE 0x4000
++
+ #define MTK_PHY_CPHY_SETTLE_DELAY_DT 0x10
+ #define MTK_PHY_DPHY_SETTLE_DELAY_DT 0x46
+ #define MTK_PHY_SETTLE_DELAY_CK 0x11
+@@ -544,19 +547,19 @@ static int csirx_phyA_setting(struct mtk_mipi_cdphy_port *port_ctx)
+ 			MTK_PHY_BITS(baseA, CDPHY_RX_ANA_5,
+ 				     RG_CSI0_CDPHY_EQ_SR1, 0x0);
+ 
+-			MTK_PHY_BITS(baseA, CDPHY_RX_ANA_5,
++			MTK_PHY_BITS(baseB, CDPHY_RX_ANA_5,
+ 				     RG_CSI0_CDPHY_EQ_BW, 0x3);
+-			MTK_PHY_BITS(baseA, CDPHY_RX_ANA_5,
++			MTK_PHY_BITS(baseB, CDPHY_RX_ANA_5,
+ 				     RG_CSI0_CDPHY_EQ_IS, 0x1);
+-			MTK_PHY_BITS(baseA, CDPHY_RX_ANA_5,
++			MTK_PHY_BITS(baseB, CDPHY_RX_ANA_5,
+ 				     RG_CSI0_CDPHY_EQ_LATCH_EN, 0x1);
+-			MTK_PHY_BITS(baseA, CDPHY_RX_ANA_5,
++			MTK_PHY_BITS(baseB, CDPHY_RX_ANA_5,
+ 				     RG_CSI0_CDPHY_EQ_DG0_EN, 0x1);
+-			MTK_PHY_BITS(baseA, CDPHY_RX_ANA_5,
++			MTK_PHY_BITS(baseB, CDPHY_RX_ANA_5,
+ 				     RG_CSI0_CDPHY_EQ_DG1_EN, 0x0);
+-			MTK_PHY_BITS(baseA, CDPHY_RX_ANA_5,
++			MTK_PHY_BITS(baseB, CDPHY_RX_ANA_5,
+ 				     RG_CSI0_CDPHY_EQ_SR0, 0x3);
+-			MTK_PHY_BITS(baseA, CDPHY_RX_ANA_5,
++			MTK_PHY_BITS(baseB, CDPHY_RX_ANA_5,
+ 				     RG_CSI0_CDPHY_EQ_SR1, 0x0);
+ 		} else {
+ 			MTK_PHY_BITS(base, CDPHY_RX_ANA_0,
+@@ -763,6 +766,26 @@ static const struct phy_ops mtk_cdphy_ops = {
+ 	.owner		= THIS_MODULE,
+ };
+ 
++/**
++ * mtk_mipi_cdphy_select - use another full-width receiver
++ * @phy: PHY whose node covers all receivers; must be off
++ * @port: number of the receiver, 0 to 3
++ *
++ * For finding out which receiver a sensor is wired to.
++ */
++int mtk_mipi_cdphy_select(struct phy *phy, u32 port)
++{
++	struct mtk_mipi_cdphy_port *port_ctx = phy_get_drvdata(phy);
++
++	if (port >= CSI_BANKS || !port_ctx->all_banks || !port_ctx->is_4d1c)
++		return -EINVAL;
++
++	port_ctx->base = port_ctx->all_banks + port * CSI_BANK_SIZE;
++	port_ctx->port_num = port;
++	return 0;
++}
++EXPORT_SYMBOL_GPL(mtk_mipi_cdphy_select);
++
+ static int get_csi_port(struct device *dev, int *port)
+ {
+ 	int i, ret;
+@@ -817,6 +840,7 @@ static int mtk_mipi_cdphy_probe(struct platform_device *pdev)
+ 	struct phy_provider *phy_provider;
+ 	struct mtk_mipi_cdphy_port *port_ctx;
+ 	struct phy *phy;
++	struct resource *res;
+ 	int ret;
+ 	u32 phy_type, cells;
+ 	u32 port;
+@@ -830,7 +854,7 @@ static int mtk_mipi_cdphy_probe(struct platform_device *pdev)
+ 
+ 	port_ctx->dev = dev;
+ 
+-	port_ctx->base = devm_platform_ioremap_resource(pdev, 0);
++	port_ctx->base = devm_platform_get_and_ioremap_resource(pdev, 0, &res);
+ 	if (IS_ERR(port_ctx->base))
+ 		return PTR_ERR(port_ctx->base);
+ 
+@@ -850,6 +874,12 @@ static int mtk_mipi_cdphy_probe(struct platform_device *pdev)
+ 
+ 	mtk_mipi_init_port(port_ctx, port);
+ 
++	/* A node over all receivers lets the port be chosen later, see mtk_mipi_cdphy_select(). */
++	if (resource_size(res) >= CSI_BANK_SIZE * CSI_BANKS) {
++		port_ctx->all_banks = port_ctx->base;
++		port_ctx->base += port_ctx->port_num * CSI_BANK_SIZE;
++	}
++
+ 	/* mipi platform properties */
+ 	port_ctx->cphy_settle_delay_dt = MTK_PHY_CPHY_SETTLE_DELAY_DT;
+ 	port_ctx->dphy_settle_delay_dt = MTK_PHY_DPHY_SETTLE_DELAY_DT;
+diff --git a/include/linux/phy/phy-mtk-mipi-csi-2-1.h b/include/linux/phy/phy-mtk-mipi-csi-2-1.h
+index 8e8448597..12ad7027c 100644
+--- a/include/linux/phy/phy-mtk-mipi-csi-2-1.h
++++ b/include/linux/phy/phy-mtk-mipi-csi-2-1.h
+@@ -31,6 +31,7 @@ enum CSI_PORT {
+ struct mtk_mipi_cdphy_port {
+ 	struct device *dev;
+ 	void __iomem *base;
++	void __iomem *all_banks;
+ 	struct phy *phy;
+ 	struct phy *phy_b;
+ 	u32 type;
+@@ -59,4 +60,6 @@ struct mtk_mipi_cdphy_port {
+ 	u32 hs_trail_parameter;
+ };
+ 
++int mtk_mipi_cdphy_select(struct phy *phy, u32 port);
++
+ #endif
+-- 
+2.43.0
+

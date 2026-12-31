@@ -1,0 +1,586 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 31 Dec 2026 18:45:22 +0200
+Subject: [PATCH] ASoC: mediatek: mt6893-mt6359: the Xiaomi 11T
+
+Two CS35L41 at I2S3, three microphones, headphones behind the switch at the USB port and both lines of
+the modem.  The gain of the speakers is limited; the full one of 18 is only allowed while the speaker
+protection runs in the amplifiers.
+---
+ sound/soc/mediatek/mt8192/mt6893-mt6359.c | 463 +++++++++++++++++++++-
+ 1 file changed, 461 insertions(+), 2 deletions(-)
+
+diff --git a/sound/soc/mediatek/mt8192/mt6893-mt6359.c b/sound/soc/mediatek/mt8192/mt6893-mt6359.c
+index 3b9fe8e7a..d29588c86 100644
+--- a/sound/soc/mediatek/mt8192/mt6893-mt6359.c
++++ b/sound/soc/mediatek/mt8192/mt6893-mt6359.c
+@@ -12,6 +12,7 @@
+  * the MTK plumbing and on mt8189's cs35l41 link for the codec side.
+  */
+ 
++#include <linux/extcon.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/clk.h>
+@@ -19,10 +20,12 @@
+ #include <linux/platform_device.h>
+ #include <linux/regmap.h>
+ 
++#include <sound/jack.h>
+ #include <sound/pcm_params.h>
+ #include <sound/soc.h>
+ 
+ #include "../../codecs/cs35l41.h"
++#include "../../codecs/mt6359.h"
+ #include "../common/mtk-soc-card.h"
+ #include "../common/mtk-afe-platform-driver.h"
+ #include "../common/mtk-base-afe.h"
+@@ -47,8 +50,40 @@ SND_SOC_DAILINK_DEFS(i2s3,
+ 		     DAILINK_COMP_ARRAY(COMP_EMPTY()),
+ 		     DAILINK_COMP_ARRAY(COMP_EMPTY()));
+ 
++/* FE of the microphones, AFE UL1; BE is the MT6359 with its ADCs and the headphones */
++SND_SOC_DAILINK_DEFS(capture1,
++		     DAILINK_COMP_ARRAY(COMP_CPU("UL1")),
++		     DAILINK_COMP_ARRAY(COMP_DUMMY()),
++		     DAILINK_COMP_ARRAY(COMP_EMPTY()));
++
++SND_SOC_DAILINK_DEFS(primary_codec,
++		     DAILINK_COMP_ARRAY(COMP_CPU("ADDA")),
++		     DAILINK_COMP_ARRAY(COMP_CODEC("mt6359-sound",
++						   "mt6359-snd-codec-aif1")),
++		     DAILINK_COMP_ARRAY(COMP_EMPTY()));
++
++/* Voice calls: the front end without samples, and the modem as back ends */
++SND_SOC_DAILINK_DEFS(hostless_speech,
++		     DAILINK_COMP_ARRAY(COMP_CPU("Hostless Speech DAI")),
++		     DAILINK_COMP_ARRAY(COMP_DUMMY()),
++		     DAILINK_COMP_ARRAY(COMP_EMPTY()));
++
++SND_SOC_DAILINK_DEFS(pcm1,
++		     DAILINK_COMP_ARRAY(COMP_CPU("PCM 1")),
++		     DAILINK_COMP_ARRAY(COMP_DUMMY()),
++		     DAILINK_COMP_ARRAY(COMP_EMPTY()));
++
++SND_SOC_DAILINK_DEFS(pcm2,
++		     DAILINK_COMP_ARRAY(COMP_CPU("PCM 2")),
++		     DAILINK_COMP_ARRAY(COMP_DUMMY()),
++		     DAILINK_COMP_ARRAY(COMP_EMPTY()));
++
++#define MT6893_LINKS_SPEAKERS	2	/* without the microphones */
++
+ static struct device *mt6893_afe_dev;
+ 
++static void agate_limit_gain(struct cs35l41_private *amp);
++
+ static struct mtk_base_afe *mt6893_afe_from_rtd(struct snd_soc_pcm_runtime *rtd)
+ {
+ 	struct snd_soc_component *cmpnt = snd_soc_rtdcom_lookup(rtd, AFE_PCM_NAME);
+@@ -87,14 +122,17 @@ static int mt6893_cs35l41_i2s_hw_params(struct snd_pcm_substream *substream,
+ 	 */
+ 	int clk_freq = rate * 64;
+ 	/*
+-	 * The amps share one I2S data line: slot 0 carries the right speaker
+-	 * (amp at 0x40), slot 1 the left one (amp at 0x42).
++	 * The amps share one I2S data line: each takes the slot of its place in
++	 * the speaker-codecs node.
+ 	 */
+ 	int rx_slot[] = { 0, 1 };
+ 	struct mtk_base_afe *afe;
+ 	int i, ret;
+ 
+ 	for_each_rtd_codec_dais(rtd, i, codec_dai) {
++		if (of_machine_is_compatible("xiaomi,agate"))
++			agate_limit_gain(snd_soc_component_get_drvdata(codec_dai->component));
++
+ 		ret = snd_soc_component_set_sysclk(codec_dai->component,
+ 						   CS35L41_CLKID_SCLK, 0,
+ 						   clk_freq, SND_SOC_CLOCK_IN);
+@@ -127,6 +165,11 @@ static int mt6893_cs35l41_i2s_hw_params(struct snd_pcm_substream *substream,
+ 
+ 	afe = mt6893_afe_from_rtd(rtd);
+ 	if (afe) {
++		/* parameters again without hw_free in between: let go of the first */
++		if (mt6893_afe_dev) {
++			mt8192_mck_disable(afe, MT8192_I2S3_MCK);
++			pm_runtime_put_autosuspend(mt6893_afe_dev);
++		}
+ 		mt6893_afe_dev = afe->dev;
+ 		pm_runtime_resume_and_get(afe->dev);
+ 
+@@ -171,6 +214,184 @@ static int mt6893_i2s_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
+ 	return 0;
+ }
+ 
++/* As in mt8192-mt6359-rt1015-rt5682.c: the link between the PMIC and the SoC. */
++static int mt6893_mt6359_mtkaif_calibration(struct snd_soc_pcm_runtime *rtd)
++{
++	struct snd_soc_component *cmpnt_afe =
++		snd_soc_rtdcom_lookup(rtd, AFE_PCM_NAME);
++	struct snd_soc_component *cmpnt_codec =
++		snd_soc_rtd_to_codec(rtd, 0)->component;
++	struct mtk_base_afe *afe = snd_soc_component_get_drvdata(cmpnt_afe);
++	struct mt8192_afe_private *afe_priv = afe->platform_priv;
++	int phase;
++	unsigned int monitor;
++	int test_done_1, test_done_2, test_done_3;
++	int cycle_1, cycle_2, cycle_3;
++	int prev_cycle_1, prev_cycle_2, prev_cycle_3;
++	int chosen_phase_1, chosen_phase_2, chosen_phase_3;
++	int counter;
++	int mtkaif_calib_ok;
++
++	pm_runtime_get_sync(afe->dev);
++	mt8192_afe_gpio_request(afe->dev, true, MT8192_DAI_ADDA, 1);
++	mt8192_afe_gpio_request(afe->dev, true, MT8192_DAI_ADDA, 0);
++	mt8192_afe_gpio_request(afe->dev, true, MT8192_DAI_ADDA_CH34, 1);
++	mt8192_afe_gpio_request(afe->dev, true, MT8192_DAI_ADDA_CH34, 0);
++
++	mt6359_mtkaif_calibration_enable(cmpnt_codec);
++
++	/* set clock protocol 2 */
++	regmap_update_bits(afe->regmap, AFE_AUD_PAD_TOP, 0xff, 0x38);
++	regmap_update_bits(afe->regmap, AFE_AUD_PAD_TOP, 0xff, 0x39);
++
++	/* set test type to synchronizer pulse */
++	regmap_update_bits(afe_priv->topckgen,
++			   CKSYS_AUD_TOP_CFG, 0xffff, 0x4);
++
++	mtkaif_calib_ok = true;
++	afe_priv->mtkaif_calibration_num_phase = 42;	/* mt6359: 0 ~ 42 */
++	afe_priv->mtkaif_chosen_phase[0] = -1;
++	afe_priv->mtkaif_chosen_phase[1] = -1;
++	afe_priv->mtkaif_chosen_phase[2] = -1;
++
++	for (phase = 0;
++	     phase <= afe_priv->mtkaif_calibration_num_phase &&
++	     mtkaif_calib_ok;
++	     phase++) {
++		mt6359_set_mtkaif_calibration_phase(cmpnt_codec,
++						    phase, phase, phase);
++
++		regmap_update_bits(afe_priv->topckgen,
++				   CKSYS_AUD_TOP_CFG, 0x1, 0x1);
++
++		test_done_1 = 0;
++		test_done_2 = 0;
++		test_done_3 = 0;
++		cycle_1 = -1;
++		cycle_2 = -1;
++		cycle_3 = -1;
++		counter = 0;
++		while (test_done_1 == 0 ||
++		       test_done_2 == 0 ||
++		       test_done_3 == 0) {
++			regmap_read(afe_priv->topckgen,
++				    CKSYS_AUD_TOP_MON, &monitor);
++
++			test_done_1 = (monitor >> 28) & 0x1;
++			test_done_2 = (monitor >> 29) & 0x1;
++			test_done_3 = (monitor >> 30) & 0x1;
++			if (test_done_1 == 1)
++				cycle_1 = monitor & 0xf;
++
++			if (test_done_2 == 1)
++				cycle_2 = (monitor >> 4) & 0xf;
++
++			if (test_done_3 == 1)
++				cycle_3 = (monitor >> 8) & 0xf;
++
++			/* handle if never test done */
++			if (++counter > 10000) {
++				dev_err(afe->dev, "%s(), test fail, cycle_1 %d, cycle_2 %d, cycle_3 %d, monitor 0x%x\n",
++					__func__,
++					cycle_1, cycle_2, cycle_3, monitor);
++				mtkaif_calib_ok = false;
++				break;
++			}
++		}
++
++		if (phase == 0) {
++			prev_cycle_1 = cycle_1;
++			prev_cycle_2 = cycle_2;
++			prev_cycle_3 = cycle_3;
++		}
++
++		if (cycle_1 != prev_cycle_1 &&
++		    afe_priv->mtkaif_chosen_phase[0] < 0) {
++			afe_priv->mtkaif_chosen_phase[0] = phase - 1;
++			afe_priv->mtkaif_phase_cycle[0] = prev_cycle_1;
++		}
++
++		if (cycle_2 != prev_cycle_2 &&
++		    afe_priv->mtkaif_chosen_phase[1] < 0) {
++			afe_priv->mtkaif_chosen_phase[1] = phase - 1;
++			afe_priv->mtkaif_phase_cycle[1] = prev_cycle_2;
++		}
++
++		if (cycle_3 != prev_cycle_3 &&
++		    afe_priv->mtkaif_chosen_phase[2] < 0) {
++			afe_priv->mtkaif_chosen_phase[2] = phase - 1;
++			afe_priv->mtkaif_phase_cycle[2] = prev_cycle_3;
++		}
++
++		regmap_update_bits(afe_priv->topckgen,
++				   CKSYS_AUD_TOP_CFG, 0x1, 0x0);
++
++		if (afe_priv->mtkaif_chosen_phase[0] >= 0 &&
++		    afe_priv->mtkaif_chosen_phase[1] >= 0 &&
++		    afe_priv->mtkaif_chosen_phase[2] >= 0)
++			break;
++	}
++
++	if (afe_priv->mtkaif_chosen_phase[0] < 0)
++		chosen_phase_1 = 0;
++	else
++		chosen_phase_1 = afe_priv->mtkaif_chosen_phase[0];
++
++	if (afe_priv->mtkaif_chosen_phase[1] < 0)
++		chosen_phase_2 = 0;
++	else
++		chosen_phase_2 = afe_priv->mtkaif_chosen_phase[1];
++
++	if (afe_priv->mtkaif_chosen_phase[2] < 0)
++		chosen_phase_3 = 0;
++	else
++		chosen_phase_3 = afe_priv->mtkaif_chosen_phase[2];
++
++	mt6359_set_mtkaif_calibration_phase(cmpnt_codec,
++					    chosen_phase_1,
++					    chosen_phase_2,
++					    chosen_phase_3);
++
++	/* disable rx fifo */
++	regmap_update_bits(afe->regmap, AFE_AUD_PAD_TOP, 0xff, 0x38);
++
++	mt6359_mtkaif_calibration_disable(cmpnt_codec);
++
++	mt8192_afe_gpio_request(afe->dev, false, MT8192_DAI_ADDA, 1);
++	mt8192_afe_gpio_request(afe->dev, false, MT8192_DAI_ADDA, 0);
++	mt8192_afe_gpio_request(afe->dev, false, MT8192_DAI_ADDA_CH34, 1);
++	mt8192_afe_gpio_request(afe->dev, false, MT8192_DAI_ADDA_CH34, 0);
++	pm_runtime_put(afe->dev);
++
++	dev_dbg(afe->dev, "%s(), mtkaif_chosen_phase[0/1/2]:%d/%d/%d\n",
++		__func__,
++		afe_priv->mtkaif_chosen_phase[0],
++		afe_priv->mtkaif_chosen_phase[1],
++		afe_priv->mtkaif_chosen_phase[2]);
++
++	return 0;
++}
++
++static int mt6893_mt6359_init(struct snd_soc_pcm_runtime *rtd)
++{
++	struct snd_soc_component *cmpnt_afe =
++		snd_soc_rtdcom_lookup(rtd, AFE_PCM_NAME);
++	struct snd_soc_component *cmpnt_codec =
++		snd_soc_rtd_to_codec(rtd, 0)->component;
++	struct mtk_base_afe *afe = snd_soc_component_get_drvdata(cmpnt_afe);
++	struct mt8192_afe_private *afe_priv = afe->platform_priv;
++
++	/* set mtkaif protocol */
++	mt6359_set_mtkaif_protocol(cmpnt_codec,
++				   MT6359_MTKAIF_PROTOCOL_2_CLK_P2);
++	afe_priv->mtkaif_protocol = MTKAIF_PROTOCOL_2_CLK_P2;
++
++	/* mtkaif calibration */
++	mt6893_mt6359_mtkaif_calibration(rtd);
++
++	return 0;
++}
++
+ static struct snd_soc_dai_link mt6893_mt6359_dai_links[] = {
+ 	/* Front end */
+ 	{
+@@ -194,6 +415,46 @@ static struct snd_soc_dai_link mt6893_mt6359_dai_links[] = {
+ 		.ignore_suspend = 1,
+ 		SND_SOC_DAILINK_REG(i2s3),
+ 	},
++	/* Microphones: front end, then back end */
++	{
++		.name = "Capture_1",
++		.stream_name = "Capture_1",
++		.trigger = { SND_SOC_DPCM_TRIGGER_PRE,
++			     SND_SOC_DPCM_TRIGGER_PRE },
++		.dynamic = 1,
++		.capture_only = 1,
++		.ops = &mtk_soundcard_common_capture_ops,
++		SND_SOC_DAILINK_REG(capture1),
++	},
++	{
++		.name = "Primary Codec",
++		.no_pcm = 1,
++		.ignore_suspend = 1,
++		.init = mt6893_mt6359_init,
++		SND_SOC_DAILINK_REG(primary_codec),
++	},
++	/* Voice calls */
++	{
++		.name = "Hostless_Speech",
++		.stream_name = "Hostless_Speech",
++		.trigger = { SND_SOC_DPCM_TRIGGER_PRE,
++			     SND_SOC_DPCM_TRIGGER_PRE },
++		.dynamic = 1,
++		.ignore_suspend = 1,
++		SND_SOC_DAILINK_REG(hostless_speech),
++	},
++	{
++		.name = "PCM 1",
++		.no_pcm = 1,
++		.ignore_suspend = 1,
++		SND_SOC_DAILINK_REG(pcm1),
++	},
++	{
++		.name = "PCM 2",
++		.no_pcm = 1,
++		.ignore_suspend = 1,
++		SND_SOC_DAILINK_REG(pcm2),
++	},
+ };
+ 
+ /*
+@@ -218,6 +479,129 @@ static void mt6893_afe_route_work(struct work_struct *work);
+ static DECLARE_DELAYED_WORK(mt6893_afe_route_dw, mt6893_afe_route_work);
+ static struct snd_soc_card *mt6893_afe_route_card;
+ 
++/*
++ * The speakers of the Xiaomi 11T count on the protection firmware of the
++ * amplifiers, which watches their heat and excursion.  The vendor plays at an
++ * analog gain of 18.  Without the firmware the output stays at a level that the
++ * speakers always survive, whatever user space asks for.
++ */
++#define AGATE_GAIN_PROTECTED	18
++#define AGATE_GAIN_ALONE	4
++#define AGATE_DIGITAL_0DB	817
++#define AGATE_PCM_SRC_DSP	0x32
++#define AGATE_VPBR_EN		BIT(12)
++
++static int (*agate_pcm_source_put)(struct snd_kcontrol *kctl,
++				   struct snd_ctl_elem_value *ucontrol);
++
++static bool agate_protected(struct cs35l41_private *amp)
++{
++	unsigned int src;
++
++	return amp->dsp.cs_dsp.booted &&
++	       !regmap_read(amp->regmap, CS35L41_DAC_PCM1_SRC, &src) &&
++	       (src & CS35L41_ASP_SOURCE_MASK) == AGATE_PCM_SRC_DSP;
++}
++
++static void agate_limit_gain(struct cs35l41_private *amp)
++{
++	unsigned int val, gain;
++
++	if (agate_protected(amp) || regmap_read(amp->regmap, CS35L41_AMP_GAIN_CTRL, &val))
++		return;
++
++	gain = (val & CS35L41_AMP_GAIN_PCM_MASK) >> CS35L41_AMP_GAIN_PCM_SHIFT;
++	if (gain > AGATE_GAIN_ALONE)
++		regmap_update_bits(amp->regmap, CS35L41_AMP_GAIN_CTRL, CS35L41_AMP_GAIN_PCM_MASK,
++				   AGATE_GAIN_ALONE << CS35L41_AMP_GAIN_PCM_SHIFT);
++}
++
++static int agate_analog_put(struct snd_kcontrol *kctl, struct snd_ctl_elem_value *ucontrol)
++{
++	struct snd_soc_component *component = snd_kcontrol_chip(kctl);
++	struct cs35l41_private *amp = snd_soc_component_get_drvdata(component);
++	long max = agate_protected(amp) ? AGATE_GAIN_PROTECTED : AGATE_GAIN_ALONE;
++
++	ucontrol->value.integer.value[0] = min(ucontrol->value.integer.value[0], max);
++	return snd_soc_put_volsw(kctl, ucontrol);
++}
++
++static int agate_digital_put(struct snd_kcontrol *kctl, struct snd_ctl_elem_value *ucontrol)
++{
++	ucontrol->value.integer.value[0] = min(ucontrol->value.integer.value[0],
++					       (long)AGATE_DIGITAL_0DB);
++	return snd_soc_put_volsw_sx(kctl, ucontrol);
++}
++
++/* Around the protection: lower the gain before the source changes. */
++static int agate_source_put(struct snd_kcontrol *kctl, struct snd_ctl_elem_value *ucontrol)
++{
++	struct snd_soc_component *component = snd_soc_dapm_kcontrol_to_component(kctl);
++	struct cs35l41_private *amp = snd_soc_component_get_drvdata(component);
++
++	if (ucontrol->value.enumerated.item[0] == 0)	/* "ASP" */
++		regmap_update_bits(amp->regmap, CS35L41_AMP_GAIN_CTRL, CS35L41_AMP_GAIN_PCM_MASK, 0);
++
++	return agate_pcm_source_put(kctl, ucontrol);
++}
++
++/* The switch of the source exists later than the rest, see the work above. */
++static void agate_watch_source(struct snd_soc_card *card)
++{
++	static const char * const names[] = { "Left PCM Source", "Right PCM Source" };
++	struct snd_kcontrol *kctl;
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(names); i++) {
++		kctl = snd_soc_card_get_kcontrol(card, names[i]);
++		if (!kctl) {
++			dev_warn(card->dev, "%s not found\n", names[i]);
++			continue;
++		}
++		if (kctl->put == agate_source_put)
++			continue;
++		agate_pcm_source_put = kctl->put;
++		kctl->put = agate_source_put;
++	}
++}
++
++static int agate_init_speakers(struct snd_soc_card *card)
++{
++	static const char * const sides[] = { "Left", "Right" };
++	struct snd_soc_component *component;
++	struct snd_kcontrol *kctl;
++	char name[SNDRV_CTL_ELEM_ID_NAME_MAXLEN];
++	int i, ret;
++
++	for (i = 0; i < ARRAY_SIZE(sides); i++) {
++		struct cs35l41_private *amp;
++
++		snprintf(name, sizeof(name), "%s Analog PCM Volume", sides[i]);
++		ret = snd_soc_limit_volume(card, name, AGATE_GAIN_PROTECTED);
++		if (ret)
++			return dev_err_probe(card->dev, ret, "cannot limit the volume\n");
++		kctl = snd_soc_card_get_kcontrol(card, name);
++		kctl->put = agate_analog_put;
++		component = snd_kcontrol_chip(kctl);
++		amp = snd_soc_component_get_drvdata(component);
++
++		snprintf(name, sizeof(name), "%s Digital PCM Volume", sides[i]);
++		kctl = snd_soc_card_get_kcontrol(card, name);
++		if (!kctl)
++			return dev_err_probe(card->dev, -ENOENT, "no %s\n", name);
++		kctl->put = agate_digital_put;
++
++		/*
++		 * Of the vendor: up to 3 dB less when the battery voltage dips below
++		 * about 3 V.
++		 */
++		regmap_write(amp->regmap, CS35L41_VPBR_CFG, i ? 0x02005308 : 0x02005309);
++		regmap_update_bits(amp->regmap, CS35L41_PWR_CTRL3, AGATE_VPBR_EN, AGATE_VPBR_EN);
++	}
++
++	return 0;
++}
++
+ static void mt6893_afe_route_work(struct work_struct *work)
+ {
+ 	struct snd_ctl_elem_value ucontrol = {};
+@@ -245,13 +629,63 @@ static void mt6893_afe_route_work(struct work_struct *work)
+ 				"could not enable AFE route %s: %d\n",
+ 				name, ret);
+ 	}
++
++	if (of_machine_is_compatible("xiaomi,agate"))
++		agate_watch_source(mt6893_afe_route_card);
++}
++
++/*
++ * Headphones at the USB port, through an adapter without electronics: the switch at the
++ * port sees them and says so through extcon.
++ */
++static struct extcon_dev *mt6893_jack_edev;
++static struct snd_soc_jack mt6893_headphone_jack, mt6893_headset_mic_jack;
++
++static int mt6893_jack_event(struct notifier_block *nb, unsigned long event, void *ptr)
++{
++	bool phones = extcon_get_state(mt6893_jack_edev, EXTCON_JACK_HEADPHONE) > 0;
++	bool mic = phones && extcon_get_state(mt6893_jack_edev, EXTCON_JACK_MICROPHONE) > 0;
++
++	snd_soc_jack_report(&mt6893_headset_mic_jack, mic ? SND_JACK_MICROPHONE : 0,
++			    SND_JACK_MICROPHONE);
++	snd_soc_jack_report(&mt6893_headphone_jack, phones ? SND_JACK_HEADPHONE : 0,
++			    SND_JACK_HEADPHONE);
++	return NOTIFY_OK;
++}
++
++static struct notifier_block mt6893_jack_nb = {
++	.notifier_call = mt6893_jack_event,
++};
++
++static int mt6893_init_jacks(struct snd_soc_card *card)
++{
++	int ret;
++
++	ret = snd_soc_card_jack_new(card, "Headphone Jack", SND_JACK_HEADPHONE,
++				    &mt6893_headphone_jack);
++	if (!ret)
++		ret = snd_soc_card_jack_new(card, "Headset Mic Jack", SND_JACK_MICROPHONE,
++					    &mt6893_headset_mic_jack);
++	if (!ret)
++		ret = devm_extcon_register_notifier(card->dev, mt6893_jack_edev,
++						    EXTCON_JACK_HEADPHONE, &mt6893_jack_nb);
++	if (ret)
++		return dev_err_probe(card->dev, ret, "no headphone jack\n");
++	mt6893_jack_event(&mt6893_jack_nb, 0, NULL);
++	return 0;
+ }
+ 
+ static int mt6893_mt6359_late_probe(struct snd_soc_card *card)
+ {
+ 	struct snd_ctl_elem_value ucontrol = {};
+ 	struct snd_kcontrol *kctl;
++	int ret;
+ 
++	if (mt6893_jack_edev) {
++		ret = mt6893_init_jacks(card);
++		if (ret)
++			return ret;
++	}
+ 
+ 	mt6893_afe_route_card = card;
+ 	schedule_delayed_work(&mt6893_afe_route_dw, msecs_to_jiffies(1000));
+@@ -268,6 +702,9 @@ static int mt6893_mt6359_late_probe(struct snd_soc_card *card)
+ 		kctl->put(kctl, &ucontrol);
+ 	}
+ 
++	if (of_machine_is_compatible("xiaomi,agate"))
++		return agate_init_speakers(card);
++
+ 	return 0;
+ }
+ 
+@@ -296,6 +733,16 @@ static int mt6893_mt6359_soc_card_probe(struct mtk_soc_card_data *soc_card_data,
+ 	if (!legacy)
+ 		return 0;
+ 
++	if (of_property_present(dev->of_node, "extcon")) {
++		mt6893_jack_edev = extcon_get_edev_by_phandle(dev, 0);
++		if (IS_ERR(mt6893_jack_edev))
++			return dev_err_probe(dev, PTR_ERR(mt6893_jack_edev), "no jack\n");
++	}
++
++	/* A board without a description of its microphones has only speakers. */
++	if (!of_property_read_bool(dev->of_node, "mediatek,audio-codec"))
++		card->num_links = MT6893_LINKS_SPEAKERS;
++
+ 	speaker_codec = of_get_child_by_name(dev->of_node, "speaker-codecs");
+ 	if (!speaker_codec)
+ 		return dev_err_probe(dev, -EINVAL,
+@@ -328,7 +775,19 @@ static int mt6893_mt6359_soc_card_probe(struct mtk_soc_card_data *soc_card_data,
+ static const unsigned int mt6893_pcm_playback_channels[] = { 1, 2 };
+ static const unsigned int mt6893_pcm_playback_rates[] = { 44100, 48000 };
+ 
++static const unsigned int mt6893_pcm_capture_rates[] = { 16000, 32000, 48000 };
++
+ static const struct mtk_pcm_constraints_data mt6893_pcm_constraints[] = {
++	[MTK_CONSTRAINT_CAPTURE] = {
++		.channels = &(const struct snd_pcm_hw_constraint_list) {
++			.list = mt6893_pcm_playback_channels,
++			.count = ARRAY_SIZE(mt6893_pcm_playback_channels),
++		},
++		.rates = &(const struct snd_pcm_hw_constraint_list) {
++			.list = mt6893_pcm_capture_rates,
++			.count = ARRAY_SIZE(mt6893_pcm_capture_rates),
++		},
++	},
+ 	[MTK_CONSTRAINT_PLAYBACK] = {
+ 		.channels = &(const struct snd_pcm_hw_constraint_list) {
+ 			.list = mt6893_pcm_playback_channels,
+-- 
+2.43.0
+

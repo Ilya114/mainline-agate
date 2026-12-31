@@ -1,0 +1,479 @@
+From 34d7e5e9a3cb95852f958640c7e70dfb799f8c52 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 31 Dec 2026 18:35:54 +0200
+Subject: [PATCH] xiaomi,agate: the phone, its MT6893 and NMEA for GeoClue
+
+The program of the signal processor is another one (MT6893_E1), the folder is /run/opengps-agate, and --nmea serves GeoClue through a socket of systemd.
+---
+ src/gpsdl.rs    |  12 ++---
+ src/lib.rs      |   1 +
+ src/main.rs     |  67 +++++++++++++++++++++++----
+ src/nmea.rs     | 120 ++++++++++++++++++++++++++++++++++++++++++++++++
+ src/protocol.rs |  92 +++++++++++++++++++++++++++----------
+ 5 files changed, 254 insertions(+), 38 deletions(-)
+ create mode 100644 src/nmea.rs
+
+diff --git a/src/gpsdl.rs b/src/gpsdl.rs
+index af8b701..b7cd3cf 100644
+--- a/src/gpsdl.rs
++++ b/src/gpsdl.rs
+@@ -92,12 +92,10 @@ pub struct Link {
+ impl Link {
+     pub fn open(dual: bool) -> io::Result<(Self, Option<Self>)> {
+         let dt = fs::read("/proc/device-tree/compatible")?;
+-        for name in [b"oppo,cph2201".as_slice(), b"mediatek,mt6885"] {
+-            if !dt.split(|&b| b == 0).any(|c| c == name) {
+-                return Err(invalid("unsupported board RF configuration"));
+-            }
++        if !dt.split(|&b| b == 0).any(|c| c == b"xiaomi,agate") {
++            return Err(invalid("unsupported board RF configuration"));
+         }
+-        let dir = "/run/opengps-mt6885";
++        let dir = "/run/opengps-agate";
+         fs::create_dir_all(dir)?;
+         let lock = OpenOptions::new()
+             .read(true)
+@@ -130,7 +128,9 @@ impl Link {
+             use std::os::fd::FromRawFd;
+             Ok(unsafe { File::from_raw_fd(fd) })
+         })?;
+-        if unsafe { libc::ioctl(device.as_raw_fd(), 11, 0) } != 0x21 {
++        let clock = unsafe { libc::ioctl(device.as_raw_fd(), 11, 0) };
++        if clock != 0x21 {
++            eprintln!("GPS co-clock {clock:#x}");
+             return Err(invalid("unexpected GPS co-clock"));
+         }
+         Ok(Self {
+diff --git a/src/lib.rs b/src/lib.rs
+index e340267..0037a74 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -3,5 +3,6 @@
+ pub mod engine;
+ pub mod gpsdl;
+ pub mod nav;
++pub mod nmea;
+ pub mod protocol;
+ pub mod solve;
+diff --git a/src/main.rs b/src/main.rs
+index c250f6c..b847257 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -1,5 +1,5 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+-use opengps_mt6885::{engine, gpsdl, nav, protocol};
++use opengps_mt6885::{engine, gpsdl, nav, nmea, protocol};
+ use protocol::{Band, Transport, invalid};
+ use std::{
+     env,
+@@ -12,14 +12,39 @@ use std::{
+     },
+     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+ };
+-const L5_IMAGE: &str = "/var/lib/opengps-mt6885/mt6885-l5-e1.bin";
+-const IMAGE: &str = "/var/lib/opengps-mt6885/mt6885-l1-e1.bin";
++const L5_IMAGE: &str = "/var/lib/opengps-agate/l5.bin";
++const IMAGE: &str = "/var/lib/opengps-agate/l1.bin";
+ 
+ struct Client {
+     stream: UnixStream,
+     extended: bool,
++    nmea: bool,
+ }
+ impl Client {
++    /// GeoClue: it only listens, and closes the socket when no program wants to know the
++    /// place any more. The receiver has to stop then, also when there is no fix to write.
++    fn geoclue(stream: UnixStream) -> io::Result<Self> {
++        stream.set_write_timeout(Some(Duration::from_millis(250)))?;
++        Ok(Self {
++            stream,
++            extended: false,
++            nmea: true,
++        })
++    }
++    fn send_nmea(&mut self, packet: &[u8; engine::V2_SIZE]) -> io::Result<()> {
++        self.stream.set_nonblocking(true)?;
++        let heard = self.stream.read(&mut [0; 64]);
++        self.stream.set_nonblocking(false)?;
++        match heard {
++            Ok(0) => return Err(ErrorKind::BrokenPipe.into()),
++            Err(e) if e.kind() != ErrorKind::WouldBlock => return Err(e),
++            _ => (),
++        }
++        match nmea::sentences(packet) {
++            Some(text) => self.stream.write_all(text.as_bytes()),
++            None => Ok(()),
++        }
++    }
+     fn negotiate(mut stream: UnixStream) -> io::Result<Self> {
+         stream.set_write_timeout(Some(Duration::from_millis(250)))?;
+         stream.set_read_timeout(Some(Duration::from_millis(100)))?;
+@@ -31,9 +56,16 @@ impl Client {
+             Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => false,
+             Err(e) => return Err(e),
+         };
+-        Ok(Self { stream, extended })
++        Ok(Self {
++            stream,
++            extended,
++            nmea: false,
++        })
+     }
+     fn send(&mut self, mut packet: [u8; engine::V2_SIZE]) -> io::Result<()> {
++        if self.nmea {
++            return self.send_nmea(&packet);
++        }
+         if self.extended {
+             return self.stream.write_all(&packet);
+         }
+@@ -41,7 +73,7 @@ impl Client {
+         self.stream.write_all(&packet[..engine::V1_SIZE])
+     }
+ }
+-fn accept() -> io::Result<Client> {
++fn accept(nmea: bool) -> io::Result<Client> {
+     if env::var("LISTEN_FDS").as_deref() != Ok("1")
+         || env::var("LISTEN_PID").ok() != Some(std::process::id().to_string())
+         || unsafe { libc::fcntl(3, libc::F_GETFD) } < 0
+@@ -51,6 +83,9 @@ fn accept() -> io::Result<Client> {
+     // systemd assigns the first listening descriptor to fd 3.
+     let listener = unsafe { UnixListener::from_raw_fd(3) };
+     let (stream, _) = listener.accept()?;
++    if nmea {
++        return Client::geoclue(stream);
++    }
+     Client::negotiate(stream)
+ }
+ fn gps_time() -> io::Result<f64> {
+@@ -155,8 +190,8 @@ fn run(mut client: Option<Client>, duration: Option<Duration>, dual: bool) -> io
+ fn main() -> io::Result<()> {
+     let args: Vec<_> = env::args().skip(1).collect();
+     match args.as_slice() {
+-        [cmd] if cmd == "--socket" => run(
+-            Some(accept()?),
++        [cmd] if cmd == "--socket" || cmd == "--nmea" => run(
++            Some(accept(cmd == "--nmea")?),
+             None,
+             std::path::Path::new(L5_IMAGE).exists(),
+         ),
+@@ -188,7 +223,7 @@ fn main() -> io::Result<()> {
+                 .write_all(image)
+         }
+         _ => Err(invalid(
+-            "expected --socket, --test[-dual] SECONDS or --extract[-l5] LIBRARY OUTPUT",
++            "expected --socket, --nmea, --test[-dual] SECONDS or --extract[-l5] LIBRARY OUTPUT",
+         )),
+     }
+ }
+@@ -197,6 +232,22 @@ fn main() -> io::Result<()> {
+ mod tests {
+     use super::*;
+     #[test]
++    fn nmea_client() {
++        let (rx, mut tx) = UnixStream::pair().unwrap();
++        let mut client = Client::geoclue(rx).unwrap();
++        let mut packet = [0u8; engine::V2_SIZE];
++        client.send(packet).unwrap();
++        packet[4..12].copy_from_slice(&1000i64.to_le_bytes());
++        client.send(packet).unwrap();
++        let mut data = [0; 256];
++        let n = tx.read(&mut data).unwrap();
++        assert!(data[..n].starts_with(b"$GPRMC,000001.000,A,0000.00000,N,"));
++        drop(tx);
++        packet[4..12].fill(0);
++        let gone = client.send(packet).unwrap_err();
++        assert_eq!(gone.kind(), ErrorKind::BrokenPipe);
++    }
++    #[test]
+     fn old_and_new_clients() {
+         for extended in [false, true] {
+             let (rx, mut tx) = UnixStream::pair().unwrap();
+diff --git a/src/nmea.rs b/src/nmea.rs
+new file mode 100644
+index 0000000..089028f
+--- /dev/null
++++ b/src/nmea.rs
+@@ -0,0 +1,120 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++//! A report as the two NMEA sentences that GeoClue reads. Nothing without a fix.
++use crate::engine::V2_SIZE;
++
++fn sentence(body: String) -> String {
++    let sum = body.bytes().fold(0, |s, b| s ^ b);
++    format!("${body}*{sum:02X}\r\n")
++}
++
++/// Degrees as (d)ddmm.mmmmm and the letter of the hemisphere.
++fn angle(value: f64, width: usize, letters: [char; 2]) -> String {
++    // round first, or 59.999999 minutes become 60
++    let units = (value.abs() * 60. * 1e5).round() as u64;
++    let (degrees, rest) = (units / 6_000_000, units % 6_000_000);
++    format!(
++        "{degrees:0width$}{:02}.{:05},{}",
++        rest / 100_000,
++        rest % 100_000,
++        letters[usize::from(value < 0.)]
++    )
++}
++
++/// Year, month and day of a count of days since 1970.
++fn date(days: i64) -> (i64, i64, i64) {
++    // years begin in March here, so that the leap day is the last one
++    let z = days + 719_468;
++    let era = z.div_euclid(146_097);
++    let doe = z.rem_euclid(146_097);
++    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
++    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
++    let mp = (5 * doy + 2) / 153;
++    let month = if mp < 10 { mp + 3 } else { mp - 9 };
++    (
++        yoe + era * 400 + i64::from(month <= 2),
++        month,
++        doy - (153 * mp + 2) / 5 + 1,
++    )
++}
++
++pub fn sentences(packet: &[u8; V2_SIZE]) -> Option<String> {
++    let field = |at: usize| packet[at..at + 8].try_into().unwrap();
++    let ms = i64::from_le_bytes(field(4));
++    if ms <= 0 {
++        return None;
++    }
++    let [lat, lon, hdop] = [12, 20, 36].map(|at| f64::from_le_bytes(field(at)));
++    if !(lat.abs() <= 90. && lon.abs() <= 180. && hdop.is_finite()) {
++        return None;
++    }
++    let used = (0..32).filter(|i| packet[45 + 2 * i] & 2 != 0).count();
++    let (day, rest) = (ms.div_euclid(86_400_000), ms.rem_euclid(86_400_000));
++    let s = rest / 1000;
++    let time = format!(
++        "{:02}{:02}{:02}.{:03}",
++        s / 3600,
++        s / 60 % 60,
++        s % 60,
++        rest % 1000
++    );
++    let (y, m, d) = date(day);
++    let place = format!(
++        "{},{}",
++        angle(lat, 2, ['N', 'S']),
++        angle(lon, 3, ['E', 'W'])
++    );
++    // The height is above the ellipsoid, NMEA wants it above the sea: leave it out.
++    // Speed and course are not measured.
++    Some(
++        sentence(format!(
++            "GPRMC,{time},A,{place},,,{d:02}{m:02}{:02},,,A",
++            y.rem_euclid(100)
++        )) + &sentence(format!("GPGGA,{time},{place},1,{used:02},{hdop:.1},,,,,,")),
++    )
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    fn packet(ms: i64, lat: f64, lon: f64) -> [u8; V2_SIZE] {
++        let mut p = [0; V2_SIZE];
++        p[4..12].copy_from_slice(&ms.to_le_bytes());
++        for (at, v) in [(12, lat), (20, lon), (28, 100.), (36, 1.25)] {
++            p[at..at + 8].copy_from_slice(&v.to_le_bytes());
++        }
++        for i in [0, 4, 9, 31] {
++            p[45 + 2 * i] = 7;
++        }
++        p
++    }
++    #[test]
++    fn two_sentences() {
++        assert_eq!(sentences(&packet(0, 1., 1.)), None);
++        assert_eq!(sentences(&packet(1, f64::NAN, 1.)), None);
++        // 2024-02-29 23:59:58.250 UTC
++        let s = sentences(&packet(1_709_251_198_250, 51.4779, -0.0015)).unwrap();
++        let lines: Vec<_> = s.split_terminator("\r\n").collect();
++        assert_eq!(lines.len(), 2);
++        assert!(
++            lines[0].starts_with("$GPRMC,235958.250,A,5128.67400,N,00000.09000,W,,,290224,,,A*")
++        );
++        assert!(
++            lines[1].starts_with("$GPGGA,235958.250,5128.67400,N,00000.09000,W,1,04,1.2,,,,,,*")
++        );
++        for line in lines {
++            let (body, sum) = line[1..].split_once('*').unwrap();
++            assert_eq!(
++                body.bytes().fold(0, |s, b| s ^ b),
++                u8::from_str_radix(sum, 16).unwrap()
++            );
++        }
++    }
++    #[test]
++    fn edges() {
++        assert_eq!(angle(-0.999_999_999, 2, ['N', 'S']), "0100.00000,S");
++        assert_eq!(angle(179.5, 3, ['E', 'W']), "17930.00000,E");
++        assert_eq!(date(0), (1970, 1, 1));
++        assert_eq!(date(11_016), (2000, 2, 29));
++        assert_eq!(date(20_818), (2026, 12, 31));
++    }
++}
+diff --git a/src/protocol.rs b/src/protocol.rs
+index 864d8a2..fe0c1bf 100644
+--- a/src/protocol.rs
++++ b/src/protocol.rs
+@@ -1,5 +1,9 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ //! MT6885 L1 and L5 E1 framing and ROM download. The stock library is never executed.
++//!
++//! Xiaomi 11T: the MT6893 has the same receiver. For this chip the stock library picks two
++//! other images out of the same set, and puts its number into the configuration; everything
++//! else in there only depends on the 26 MHz reference.
+ use sha2::{Digest, Sha256};
+ use std::{
+     collections::VecDeque,
+@@ -13,28 +17,39 @@ pub enum Band {
+ }
+ 
+ impl Band {
+-    fn header(self) -> [u16; 4] {
++    /// Length in words, where it goes, where it starts, version.
++    fn header(self, length: u16) -> [u16; 4] {
+         match self {
+-            Self::L1 => [34835, 0x7400, 0x7404, 0x007b],
+-            Self::L5 => [18312, 0x6000, 0x6004, 0x007b],
++            Self::L1 => [length, 0x7400, 0x7404, 0x007b],
++            Self::L5 => [length, 0x6000, 0x6004, 0x007b],
++        }
++    }
++    /// Length and the beginning of the digest: every release of MIUI has its own build.
++    fn known(self) -> &'static [(u16, &'static str)] {
++        match self {
++            Self::L1 => &[
++                (34904, "ec252e49c9e5e33870ddc40c2365fa8105f126028ce6aef4223fdea93005f164"),
++                (34948, "b649114cf1692e43"),
++            ],
++            Self::L5 => &[(
++                18320,
++                "aea14622ffebc90f77c63992add23a3fbff5e1a2cff26e190b8fa15a82be7ace",
++            )],
+         }
+     }
+     pub fn firmware(self, bytes: &[u8]) -> io::Result<&[u8]> {
+-        let words16 = self.header();
+-        let size = 8 + 2 * usize::from(words16[0]);
+-        let header = words(&words16);
+-        let hash = match self {
+-            Self::L1 => "a0ff4e95e3004c859814d7f676aa1ecb72d3e70d885967fa06f130d6193279de",
+-            Self::L5 => "6a02b245b45d5665e1be6baaa965f277cb7c26f48824bd0332693c3c95796ffa",
+-        };
+-        for (i, _) in bytes.windows(8).enumerate().filter(|(_, b)| *b == header) {
+-            if let Some(image) = bytes.get(i..i + size)
+-                && digest(image) == hash
+-            {
+-                return Ok(image);
++        for &(length, hash) in self.known() {
++            let size = 8 + 2 * usize::from(length);
++            let header = words(&self.header(length));
++            for (i, _) in bytes.windows(8).enumerate().filter(|(_, b)| *b == header) {
++                if let Some(image) = bytes.get(i..i + size)
++                    && digest(image).starts_with(hash)
++                {
++                    return Ok(image);
++                }
+             }
+         }
+-        Err(invalid("no verified MT6885 E1 image for this band"))
++        Err(invalid("no verified MT6893 E1 image for this band"))
+     }
+ }
+ 
+@@ -55,13 +70,13 @@ pub fn words(data: &[u16]) -> Vec<u8> {
+ 
+ // The board uses the 26 MHz reference on co-clock buffer 2.
+ // Keep the calibration words in the order used by the E1 ROM.
+-fn config(band: Band, dual: bool, n: u16) -> Vec<u8> {
++fn config(band: Band, dual: bool, n: u16, length: u16) -> Vec<u8> {
+     let mut fields = vec![26, 0, 0, 451, 677, 0, 0];
+-    fields.extend(band.header());
++    fields.extend(band.header(length));
+     let mask = if dual { 3 } else { 1 };
+     fields.extend([
+         n, 0, 0, 5, 157, 15471, 35208, 1186, 2, 220, 193, 40, 19036, 30, 14277, 40, 19036, 25999,
+-        7, 1, 40, 255, 128, 71, 100, 80, 216, 80, 187, 3, 60, 111, 137, 136, 2, 251, 1, 0x6885,
++        7, 1, 40, 255, 128, 71, 100, 80, 216, 80, 187, 3, 60, 111, 137, 136, 2, 251, 1, 0x6893,
+         0x0a00, 0, mask, 0x4f4e,
+     ]);
+     words(&fields)
+@@ -97,13 +112,18 @@ pub fn configure(
+     if !(1..=254).contains(&blocks.len()) {
+         return Err(invalid("bad firmware length"));
+     }
+-    link.send(0xfe08, &config(band, dual, blocks.len() as u16))
++    let length = u16::try_from(payload.len() / 2).map_err(|_| invalid("bad firmware length"))?;
++    link.send(0xfe08, &config(band, dual, blocks.len() as u16, length))
+ }
+ 
+ pub fn boot(link: &mut impl Transport, payload: &[u8]) -> io::Result<()> {
+     let blocks = chunks(payload);
+     let (kind, ack) = link.receive()?;
+-    if kind != 0xfe31 || ack != [0, 0, 0x13, 0x19, 0, 0, 0, 0, 0, 0] {
++    // The MT6885 says 00 00 13 19 and six zeros; the ROM of another chip may differ.
++    if ack != [0, 0, 0x13, 0x19, 0, 0, 0, 0, 0, 0] {
++        eprintln!("GPS ROM response {kind:#06x} {ack:02x?}");
++    }
++    if kind != 0xfe31 || ack.len() != 10 {
+         return Err(invalid("unexpected GPS ROM response"));
+     }
+     for (i, block) in blocks.iter().enumerate() {
+@@ -214,10 +234,18 @@ impl Decoder {
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++    // The digests are of the configurations that work on the MT6885: put back what differs.
++    fn mt6885(band: Band, dual: bool, n: u16) -> Vec<u8> {
++        let length = if band == Band::L1 { 34835 } else { 18312 };
++        let mut c = config(band, dual, n, length);
++        assert_eq!(c[96..98], 0x6893u16.to_le_bytes());
++        c[96..98].copy_from_slice(&0x6885u16.to_le_bytes());
++        c
++    }
+     #[test]
+     fn configuration_and_split() {
+         assert_eq!(
+-            digest(&config(Band::L1, false, 50)),
++            digest(&mt6885(Band::L1, false, 50)),
+             "9b739f2b765b1e354827de8341c3a98ba22c139189ff4fa7eee2990782eb6eeb"
+         );
+         let mut buf = vec![0u8; 2800];
+@@ -231,13 +259,29 @@ mod tests {
+         assert!(Band::L5.firmware(&buf).is_err());
+     }
+     #[test]
++    fn length_of_the_image() {
++        struct Sent(Vec<u8>);
++        impl Transport for Sent {
++            fn send(&mut self, _: u16, payload: &[u8]) -> io::Result<()> {
++                self.0 = payload.to_vec();
++                Ok(())
++            }
++            fn receive(&mut self) -> io::Result<(u16, Vec<u8>)> {
++                Err(invalid("nothing"))
++            }
++        }
++        let mut link = Sent(Vec::new());
++        configure(&mut link, Band::L1, false, &[0; 2 * 34948]).unwrap();
++        assert_eq!(link.0[14..16], 34948u16.to_le_bytes());
++    }
++    #[test]
+     fn dual_profiles() {
+         assert_eq!(
+-            digest(&config(Band::L1, true, 50)),
++            digest(&mt6885(Band::L1, true, 50)),
+             "ebe232ecc0e5b0bc4b8d6c7578372ebbea1c2ac50c068497d0ad6b34be1ddd1c"
+         );
+         assert_eq!(
+-            digest(&config(Band::L5, true, 28)),
++            digest(&mt6885(Band::L5, true, 28)),
+             "17b870dd6fd78b7a925e6f854150ed1825199eef05d7c26de679d77eeca77451"
+         );
+     }
+-- 
+2.43.0
+

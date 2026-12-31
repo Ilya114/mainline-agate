@@ -1,0 +1,20 @@
+# Runs while GeoClue is connected, that is, while a program wants to know the place.
+[Unit]
+Description=GPS receiver
+Requires=opengps-agate.socket
+After=opengps-agate.socket agate-wireless.service
+
+[Service]
+ExecStart=/usr/lib/opengps-agate/opengps --nmea
+LimitCORE=0
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectHome=yes
+RestrictAddressFamilies=AF_UNIX
+DevicePolicy=closed
+DeviceAllow=/dev/gpsdl0 rw
+DeviceAllow=/dev/gpsdl1 rw

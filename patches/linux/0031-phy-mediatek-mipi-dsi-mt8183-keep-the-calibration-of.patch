@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 31 Dec 2026 18:45:14 +0200
+Subject: [PATCH] phy: mediatek: mipi-dsi-mt8183: keep the calibration of the
+ bootloader
+
+Without a calibration cell the driver used the middle value for each lane.
+---
+ drivers/phy/mediatek/phy-mtk-mipi-dsi-mt8183.c | 16 ++++++++++++++++
+ 1 file changed, 16 insertions(+)
+
+diff --git a/drivers/phy/mediatek/phy-mtk-mipi-dsi-mt8183.c b/drivers/phy/mediatek/phy-mtk-mipi-dsi-mt8183.c
+index a54d44ef7..c3c48fdfa 100644
+--- a/drivers/phy/mediatek/phy-mtk-mipi-dsi-mt8183.c
++++ b/drivers/phy/mediatek/phy-mtk-mipi-dsi-mt8183.c
+@@ -113,10 +113,26 @@ static const struct clk_ops mtk_mipi_tx_pll_ops = {
+ 	.recalc_rate = mtk_mipi_tx_pll_recalc_rate,
+ };
+ 
++/* Without a calibration cell the bootloader's trimming is better than the default. */
++static void mtk_mipi_tx_keep_calibration_data(struct mtk_mipi_tx *mipi_tx)
++{
++	int i, j;
++
++	for (i = 0; i < 5; i++) {
++		if (mipi_tx->rt_code[i])
++			continue;
++		for (j = 0; j < 10; j++)
++			mipi_tx->rt_code[i] |= (readl(mipi_tx->regs +
++				MIPITX_D2P_RTCODE * (i + 1) + j * 4) & 1) << j;
++	}
++}
++
+ static void mtk_mipi_tx_config_calibration_data(struct mtk_mipi_tx *mipi_tx)
+ {
+ 	int i, j;
+ 
++	mtk_mipi_tx_keep_calibration_data(mipi_tx);
++
+ 	for (i = 0; i < 5; i++) {
+ 		if ((mipi_tx->rt_code[i] & 0x1f) == 0)
+ 			mipi_tx->rt_code[i] |= 0x10;
+-- 
+2.43.0
+

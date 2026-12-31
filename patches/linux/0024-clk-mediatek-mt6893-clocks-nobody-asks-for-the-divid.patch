@@ -1,0 +1,372 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 31 Dec 2026 18:45:11 +0200
+Subject: [PATCH] clk: mediatek: mt6893: clocks nobody asks for, the dividers
+ of the GPU, a clock per CPU group
+
+Allows clk_ignore_unused to go away:
+- the bus of the display and its reference clocks stay on, nothing describes their user;
+- the GPU clock is divided the way of the vendor.
+The PLL of a group of cores changes below running cores.  Its clock is divided by 4 until the
+PLL has settled; tested on the Xiaomi 11T at all speeds.
+---
+ drivers/clk/mediatek/Kconfig                  |   6 -
+ drivers/clk/mediatek/clk-mt6893-apmixedsys.c  |  27 +++-
+ drivers/clk/mediatek/clk-mt6893-mcucfg.c      | 152 ++++++++++++++++++
+ drivers/clk/mediatek/clk-mt6893-mm.c          |  25 ++-
+ drivers/clk/mediatek/clk-mt6893-topckgen.c    |  10 +-
+ .../dt-bindings/clock/mediatek,mt6893-clk.h   |   8 +-
+ 6 files changed, 209 insertions(+), 19 deletions(-)
+
+diff --git a/drivers/clk/mediatek/Kconfig b/drivers/clk/mediatek/Kconfig
+index e77d23f2c..6df1cadc3 100644
+--- a/drivers/clk/mediatek/Kconfig
++++ b/drivers/clk/mediatek/Kconfig
+@@ -1232,9 +1232,3 @@ config COMMON_CLK_MT8516_AUDSYS
+ 	  This driver supports MediaTek MT8516 audsys clocks.
+ 
+ endmenu
+-
+-config COMMON_CLK_MT6893_PG
+-	bool "Clock driver for MT6893 MFG MTCMOS"
+-	depends on COMMON_CLK_MT6893
+-	help
+-	  Minimal MTCMOS clock provider for the MT6893 MFG (GPU) islands.
+diff --git a/drivers/clk/mediatek/clk-mt6893-apmixedsys.c b/drivers/clk/mediatek/clk-mt6893-apmixedsys.c
+index 276b49141..445348b1f 100644
+--- a/drivers/clk/mediatek/clk-mt6893-apmixedsys.c
++++ b/drivers/clk/mediatek/clk-mt6893-apmixedsys.c
+@@ -17,9 +17,10 @@
+ #define MT6893_PLL_FMIN		(1500UL * MHZ)
+ #define MT6893_INTEGER_BITS	(8)
+ 
+-#define PLL(_id, _name, _reg, _pwr_reg, _en_mask, _flags,		\
++#define PLL_B(_id, _name, _reg, _pwr_reg, _en_mask, _flags,		\
+ 	     _rst_bar_mask, _pcwbits, _pd_reg,				\
+-	     _tuner_reg, _tuner_en_reg, _tuner_en_bit, _pcw_reg) {	\
++	     _tuner_reg, _tuner_en_reg, _tuner_en_bit, _pcw_reg,	\
++	     _div_table) {						\
+ 		.id = _id,						\
+ 		.name = _name,						\
+ 		.reg = _reg,						\
+@@ -41,8 +42,26 @@
+ 		.pcw_chg_reg = 0,					\
+ 		.en_reg = 0,						\
+ 		.pll_en_bit = 0,					\
++		.div_table = _div_table,				\
+ 	}
+ 
++#define PLL(_id, _name, _reg, _pwr_reg, _en_mask, _flags,		\
++	    _rst_bar_mask, _pcwbits, _pd_reg,				\
++	    _tuner_reg, _tuner_en_reg, _tuner_en_bit, _pcw_reg)		\
++	PLL_B(_id, _name, _reg, _pwr_reg, _en_mask, _flags,		\
++	      _rst_bar_mask, _pcwbits, _pd_reg,				\
++	      _tuner_reg, _tuner_en_reg, _tuner_en_bit, _pcw_reg, NULL)
++
++/* The vendor only divides the GPU clock by 4 or 8, and by 8 up to 370 MHz. */
++static const struct mtk_pll_div_table mfgpll_div_table[] = {
++	{ .div = 0, .freq = MT6893_PLL_FMAX },
++	{ .div = 1, .freq = 1900 * MHZ },
++	{ .div = 2, .freq = 950 * MHZ },
++	{ .div = 3, .freq = 380 * MHZ },
++	{ .div = 4, .freq = 187500000 },
++	{ /* sentinel */ }
++};
++
+ static const struct mtk_pll_data plls[] = {
+ 	/*
+ 	 * armpll_ll/armpll_bl(x)/ccipll are main clock source of AP MCU,
+@@ -70,8 +89,8 @@ static const struct mtk_pll_data plls[] = {
+ 	    HAVE_RST_BAR, BIT(23), 22, 0x364, 0, 0, 0, 0x364),
+ 	PLL(CLK_APMIXED_ADSPPLL, "adsppll", 0x370, 0x37c, 0,
+ 	    0, BIT(0), 22, 0x374, 0, 0, 0, 0x374),
+-	PLL(CLK_APMIXED_MFGPLL, "mfgpll", 0x268, 0x274, 0,
+-	    0, BIT(0), 22, 0x26c, 0, 0, 0, 0x26c),
++	PLL_B(CLK_APMIXED_MFGPLL, "mfgpll", 0x268, 0x274, 0,
++	      0, BIT(0), 22, 0x26c, 0, 0, 0, 0x26c, mfgpll_div_table),
+ 	PLL(CLK_APMIXED_TVDPLL, "tvdpll", 0x380, 0x38c, 0,
+ 	    0, BIT(0), 22, 0x384, 0, 0, 0, 0x384),
+ 	PLL(CLK_APMIXED_APLL1, "apll1", 0x318, 0x328, 0,
+diff --git a/drivers/clk/mediatek/clk-mt6893-mcucfg.c b/drivers/clk/mediatek/clk-mt6893-mcucfg.c
+index 3caa73238..187386522 100644
+--- a/drivers/clk/mediatek/clk-mt6893-mcucfg.c
++++ b/drivers/clk/mediatek/clk-mt6893-mcucfg.c
+@@ -13,6 +13,7 @@
+ #include <linux/clk.h>
+ #include <linux/clk-provider.h>
+ #include <linux/delay.h>
++#include <linux/irqflags.h>
+ #include <linux/math64.h>
+ #include <linux/mfd/syscon.h>
+ #include <linux/module.h>
+@@ -86,6 +87,25 @@ struct mt6893_mcu_mux {
+ 	unsigned int num_regs;
+ };
+ 
++/*
++ * The Dimensity 1200 is sorted into three groups of cores with a speed of their own:
++ * four Cortex-A55, three Cortex-A78 and one faster Cortex-A78.  Which PLL drives which
++ * core was measured on a Xiaomi 11T: 0x21c is cpu7, the next three are cpu4 to cpu6.
++ */
++struct mt6893_cpu_pll {
++	struct clk_hw hw;
++	struct regmap *apmixed;
++	const u32 *con1;
++	unsigned int num;
++};
++
++static const u32 cpu_little_pll[] = { 0x20c };
++static const u32 cpu_mid_pll[] = { ARMPLL_BL1_CON1, ARMPLL_BL2_CON1, ARMPLL_BL3_CON1 };
++static const u32 cpu_prime_pll[] = { ARMPLL_BL0_CON1 };
++
++static const u32 cpu_mid_mux[] = { CPU_PLLDIV_CFG2, CPU_PLLDIV_CFG3, CPU_PLLDIV_CFG4 };
++static const u32 cpu_prime_mux[] = { CPU_PLLDIV_CFG1 };
++
+ static inline struct mt6893_bl_gang *to_mt6893_bl_gang(struct clk_hw *hw)
+ {
+ 	return container_of(hw, struct mt6893_bl_gang, hw);
+@@ -211,6 +231,70 @@ static const struct clk_ops mt6893_bl_gang_ops = {
+ 	.set_rate = mt6893_bl_gang_set_rate,
+ };
+ 
++static inline struct mt6893_cpu_pll *to_mt6893_cpu_pll(struct clk_hw *hw)
++{
++	return container_of(hw, struct mt6893_cpu_pll, hw);
++}
++
++static unsigned long mt6893_cpu_pll_recalc_rate(struct clk_hw *hw, unsigned long parent_rate)
++{
++	struct mt6893_cpu_pll *pll = to_mt6893_cpu_pll(hw);
++	u32 val = 0;
++
++	regmap_read(pll->apmixed, pll->con1[0], &val);
++	return mt6893_bl_pll_recalc(parent_rate, FIELD_GET(ARMPLL_CON1_PCW_MASK, val),
++				    1U << FIELD_GET(ARMPLL_CON1_POSDIV_MASK, val));
++}
++
++static void mt6893_cpu_pll_write(struct mt6893_cpu_pll *pll, u32 mask, u32 set)
++{
++	unsigned int i;
++	u32 val;
++
++	for (i = 0; i < pll->num; i++) {
++		regmap_read(pll->apmixed, pll->con1[i], &val);
++		val &= ~(mask | ARMPLL_CON1_PCW_CHG);
++		regmap_write(pll->apmixed, pll->con1[i], val | set);
++	}
++	regmap_read(pll->apmixed, pll->con1[0], &val);
++}
++
++/*
++ * The cores run from this PLL while it changes.  Divided by 4 they get at most 950 MHz
++ * until it has settled, which is less than before or after for every step that needs a
++ * higher voltage, and there is no detour over a slow clock.
++ */
++static int mt6893_cpu_pll_set_rate(struct clk_hw *hw, unsigned long rate,
++				   unsigned long parent_rate)
++{
++	struct mt6893_cpu_pll *pll = to_mt6893_cpu_pll(hw);
++	unsigned long flags;
++	u32 pcw, postdiv;
++
++	if (!parent_rate)
++		return -EINVAL;
++	mt6893_bl_pll_calc(rate, parent_rate, &pcw, &postdiv);
++
++	local_irq_save(flags);
++	mt6893_cpu_pll_write(pll, ARMPLL_CON1_POSDIV_MASK,
++			     FIELD_PREP(ARMPLL_CON1_POSDIV_MASK, 2));
++	udelay(2);
++	mt6893_cpu_pll_write(pll, ARMPLL_CON1_PCW_MASK, pcw | ARMPLL_CON1_PCW_CHG);
++	udelay(30);
++	mt6893_cpu_pll_write(pll, ARMPLL_CON1_POSDIV_MASK,
++			     FIELD_PREP(ARMPLL_CON1_POSDIV_MASK, ffs(postdiv) - 1));
++	udelay(2);
++	local_irq_restore(flags);
++
++	return 0;
++}
++
++static const struct clk_ops mt6893_cpu_pll_ops = {
++	.recalc_rate = mt6893_cpu_pll_recalc_rate,
++	.determine_rate = mt6893_bl_gang_determine_rate,
++	.set_rate = mt6893_cpu_pll_set_rate,
++};
++
+ static u8 mt6893_mcu_mux_get_parent(struct clk_hw *hw)
+ {
+ 	struct mt6893_mcu_mux *mux = to_mt6893_mcu_mux(hw);
+@@ -296,6 +380,52 @@ static const struct clk_parent_data mcu_armpll_bus_parents[] = {
+ 	{ .fw_name = "univpll", .name = "univpll" },
+ };
+ 
++/* One group of cores: its PLL, and the switch in front of the cores that selects it */
++static int mt6893_register_cpu_group(struct device *dev, struct regmap *mcusys,
++				     struct regmap *apmixed, struct clk_hw_onecell_data *data,
++				     const char *pll_name, const u32 *con1, unsigned int num_pll,
++				     unsigned int pll_id, const char *mux_name,
++				     const u32 *mux, unsigned int num_mux, unsigned int mux_id)
++{
++	struct clk_parent_data parents[4] = {
++		{ .fw_name = "clk26m", .name = "clk26m" },
++		{ },
++		{ .fw_name = "mainpll", .name = "mainpll" },
++		{ .fw_name = "univpll", .name = "univpll" },
++	};
++	struct clk_init_data init = {
++		.name = pll_name,
++		.ops = &mt6893_cpu_pll_ops,
++		.parent_data = bl_gang_parents,
++		.num_parents = ARRAY_SIZE(bl_gang_parents),
++		.flags = CLK_IS_CRITICAL | CLK_GET_RATE_NOCACHE,
++	};
++	struct mt6893_cpu_pll *pll;
++	struct clk_hw *hw;
++	int ret;
++
++	pll = devm_kzalloc(dev, sizeof(*pll), GFP_KERNEL);
++	if (!pll)
++		return -ENOMEM;
++	pll->apmixed = apmixed;
++	pll->con1 = con1;
++	pll->num = num_pll;
++	pll->hw.init = &init;
++	ret = devm_clk_hw_register(dev, &pll->hw);
++	if (ret)
++		return ret;
++	data->hws[pll_id] = &pll->hw;
++
++	parents[1].hw = &pll->hw;
++	hw = mt6893_register_mcu_mux(dev, mcusys, mux_name, parents, ARRAY_SIZE(parents),
++				     mux, num_mux);
++	if (IS_ERR(hw))
++		return PTR_ERR(hw);
++	data->hws[mux_id] = hw;
++
++	return 0;
++}
++
+ static const char * const mt6893_mcucfg_req_clks[] = {
+ 	"clk26m",
+ 	"armpll_ll",
+@@ -392,6 +522,28 @@ static int clk_mt6893_mcucfg_probe(struct platform_device *pdev)
+ 		return PTR_ERR(hw);
+ 	clk_data->hws[CLK_MCU_ARMPLL_BUS_SEL] = hw;
+ 
++	ret = mt6893_register_cpu_group(dev, mcusys, apmixed, clk_data,
++					"cpu_little_pll", cpu_little_pll,
++					ARRAY_SIZE(cpu_little_pll), CLK_MCU_CPU_LITTLE_PLL,
++					"cpu_little_sel", cpu_ll_mux_regs,
++					ARRAY_SIZE(cpu_ll_mux_regs), CLK_MCU_CPU_LITTLE_SEL);
++	if (ret)
++		return ret;
++	ret = mt6893_register_cpu_group(dev, mcusys, apmixed, clk_data,
++					"cpu_mid_pll", cpu_mid_pll,
++					ARRAY_SIZE(cpu_mid_pll), CLK_MCU_CPU_MID_PLL,
++					"cpu_mid_sel", cpu_mid_mux,
++					ARRAY_SIZE(cpu_mid_mux), CLK_MCU_CPU_MID_SEL);
++	if (ret)
++		return ret;
++	ret = mt6893_register_cpu_group(dev, mcusys, apmixed, clk_data,
++					"cpu_prime_pll", cpu_prime_pll,
++					ARRAY_SIZE(cpu_prime_pll), CLK_MCU_CPU_PRIME_PLL,
++					"cpu_prime_sel", cpu_prime_mux,
++					ARRAY_SIZE(cpu_prime_mux), CLK_MCU_CPU_PRIME_SEL);
++	if (ret)
++		return ret;
++
+ 	return devm_of_clk_add_hw_provider(dev, of_clk_hw_onecell_get, clk_data);
+ }
+ 
+diff --git a/drivers/clk/mediatek/clk-mt6893-mm.c b/drivers/clk/mediatek/clk-mt6893-mm.c
+index b41dde6f3..1ec091282 100644
+--- a/drivers/clk/mediatek/clk-mt6893-mm.c
++++ b/drivers/clk/mediatek/clk-mt6893-mm.c
+@@ -37,9 +37,22 @@ static const struct mtk_gate_regs mm2_cg_regs = {
+ #define GATE_MM1(_id, _name, _parent, _shift)	\
+ 	GATE_MTK(_id, _name, _parent, &mm1_cg_regs, _shift, &mtk_clk_gate_ops_setclr)
+ 
++/*
++ * The way of the display to the memory.  Nothing describes it as a user of these
++ * clocks, and without them the registers of the whole display are out of reach.
++ */
++#define GATE_MM1_CRITICAL(_id, _name, _parent, _shift)	\
++	GATE_MTK_FLAGS(_id, _name, _parent, &mm1_cg_regs, _shift, \
++		       &mtk_clk_gate_ops_setclr, CLK_IS_CRITICAL)
++
+ #define GATE_MM2(_id, _name, _parent, _shift)	\
+ 	GATE_MTK(_id, _name, _parent, &mm2_cg_regs, _shift, &mtk_clk_gate_ops_setclr)
+ 
++/* Reference clocks of the display: the vendor tree keeps them on together with it. */
++#define GATE_MM2_CRITICAL(_id, _name, _parent, _shift)	\
++	GATE_MTK_FLAGS(_id, _name, _parent, &mm2_cg_regs, _shift, \
++		       &mtk_clk_gate_ops_setclr, CLK_IS_CRITICAL)
++
+ static const struct mtk_gate mm_clks[] = {
+ 	/* MM0 */
+ 	GATE_MM0(CLK_MM_DISP_RSZ0, "mm_disp_rsz0", "disp_sel", 0),
+@@ -91,16 +104,16 @@ static const struct mtk_gate mm_clks[] = {
+ 	GATE_MM1(CLK_MM_DP_INTF_MM_CLK, "mm_dp_intf_mm_clk", "disp_sel", 13),
+ 	GATE_MM1(CLK_MM_DISP_MERGE0, "mm_disp_merge0", "disp_sel", 14),
+ 	GATE_MM1(CLK_MM_DISP_MERGE1, "mm_disp_merge1", "disp_sel", 15),
+-	GATE_MM1(CLK_MM_SMI_COMMON, "mm_smi_common", "disp_sel", 19),
+-	GATE_MM1(CLK_MM_SMI_GALS, "mm_smi_gals", "disp_sel", 23),
+-	GATE_MM1(CLK_MM_SMI_INFRA, "mm_smi_infra", "disp_sel", 27),
+-	GATE_MM1(CLK_MM_SMI_IOMMU, "mm_smi_iommu", "disp_sel", 31),
++	GATE_MM1_CRITICAL(CLK_MM_SMI_COMMON, "mm_smi_common", "disp_sel", 19),
++	GATE_MM1_CRITICAL(CLK_MM_SMI_GALS, "mm_smi_gals", "disp_sel", 23),
++	GATE_MM1_CRITICAL(CLK_MM_SMI_INFRA, "mm_smi_infra", "disp_sel", 27),
++	GATE_MM1_CRITICAL(CLK_MM_SMI_IOMMU, "mm_smi_iommu", "disp_sel", 31),
+ 	/* MM2 */
+ 	GATE_MM2(CLK_MM_DSI0_INTF_CLK, "mm_dsi0_intf_clk", "disp_sel", 0),
+ 	GATE_MM2(CLK_MM_DSI1_INTF_CLK, "mm_dsi1_intf_clk", "disp_sel", 8),
+ 	GATE_MM2(CLK_MM_DP_INTF_INTF_CLK, "mm_dp_intf_intf_clk", "dp_sel", 16),
+-	GATE_MM2(CLK_MM_CK_26_MHZ, "mm_26_mhz", "clk26m", 24),
+-	GATE_MM2(CLK_MM_CK_32_KHZ, "mm_32_khz", "clk32k", 25),
++	GATE_MM2_CRITICAL(CLK_MM_CK_26_MHZ, "mm_26_mhz", "clk26m", 24),
++	GATE_MM2_CRITICAL(CLK_MM_CK_32_KHZ, "mm_32_khz", "clk32k", 25),
+ };
+ 
+ static const struct mtk_clk_desc mm_desc = {
+diff --git a/drivers/clk/mediatek/clk-mt6893-topckgen.c b/drivers/clk/mediatek/clk-mt6893-topckgen.c
+index 2dad5da93..801772bef 100644
+--- a/drivers/clk/mediatek/clk-mt6893-topckgen.c
++++ b/drivers/clk/mediatek/clk-mt6893-topckgen.c
+@@ -670,8 +670,14 @@ static const struct mtk_mux top_mtk_muxes[] = {
+ 	/* CLK_CFG_5 */
+ 	MUX_GATE_CLR_SET_UPD(CLK_TOP_IPU_IF_SEL, "ipu_if_sel",
+ 			     ipu_if_parents, 0x060, 0x064, 0x068, 0, 4, 7, 0x04, 20),
+-	MUX_GATE_CLR_SET_UPD(CLK_TOP_MFG_SEL, "mfg_sel",
+-			     mfg_parents, 0x060, 0x064, 0x068, 8, 2, 15, 0x04, 21),
++	/*
++	 * Only the PLL of the GPU may follow the speed of the GPU.  Without NO_REPARENT the
++	 * clock core also tries the dividers of univpll and mainpll, and retunes those when
++	 * that comes a few Hz closer: they feed most of the chip, which hangs.
++	 */
++	MUX_GATE_CLR_SET_UPD_FLAGS(CLK_TOP_MFG_SEL, "mfg_sel",
++				   mfg_parents, 0x060, 0x064, 0x068, 8, 2, 15, 0x04, 21,
++				   CLK_SET_RATE_PARENT | CLK_SET_RATE_NO_REPARENT),
+ 	MUX_GATE_CLR_SET_UPD(CLK_TOP_CAMTG_SEL, "camtg_sel",
+ 			     camtg_parents, 0x060, 0x064, 0x068, 16, 3, 23, 0x04, 22),
+ 	MUX_GATE_CLR_SET_UPD(CLK_TOP_CAMTG2_SEL, "camtg2_sel",
+diff --git a/include/dt-bindings/clock/mediatek,mt6893-clk.h b/include/dt-bindings/clock/mediatek,mt6893-clk.h
+index a1c8650f5..9255595cf 100644
+--- a/include/dt-bindings/clock/mediatek,mt6893-clk.h
++++ b/include/dt-bindings/clock/mediatek,mt6893-clk.h
+@@ -492,6 +492,12 @@
+ #define CLK_MCU_ARMPLL_BL_SEL		1
+ #define CLK_MCU_ARMPLL_BUS_SEL		2
+ #define CLK_MCU_ARMPLL_BL_GANG		3
+-#define CLK_MCU_NR_CLK			4
++#define CLK_MCU_CPU_LITTLE_SEL		4
++#define CLK_MCU_CPU_MID_SEL		5
++#define CLK_MCU_CPU_PRIME_SEL		6
++#define CLK_MCU_CPU_LITTLE_PLL		7
++#define CLK_MCU_CPU_MID_PLL		8
++#define CLK_MCU_CPU_PRIME_PLL		9
++#define CLK_MCU_NR_CLK			10
+ 
+ #endif /* _DT_BINDINGS_CLK_MT6893_H */
+-- 
+2.43.0
+

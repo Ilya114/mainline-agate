@@ -1,0 +1,57 @@
+From af16cb15ddb473f557123dcebc3f1040822da8a5 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 30 Dec 2026 19:36:10 +0200
+Subject: [PATCH] modem-helpers: take registration reports with a reject cause
+
+The modem of the Xiaomi 11T (MT6893) reports with <n>=3 of 3GPP TS 27.007:
+
+  +CEREG: 3,1,"7533","00000000",6,0,0
+
+The two fields after <AcT>, <cause_type> and <reject_cause>, were not known, so
+a registered modem was taken for an idle one.
+---
+ src/mm-modem-helpers.c | 21 +++++++++++++++++++++
+ 1 file changed, 21 insertions(+)
+
+diff --git a/src/mm-modem-helpers.c b/src/mm-modem-helpers.c
+index abda47d..0e41477 100644
+--- a/src/mm-modem-helpers.c
++++ b/src/mm-modem-helpers.c
+@@ -898,6 +898,11 @@ static const gchar *creg_regex[] = {
+     [12] = "\\+(C5GREG):\\s*([0-9]+)\\s*,\\s*([^,\\s]*)\\s*,\\s*([^,\\s]*)\\s*,\\s*([0-9]+)\\s*,\\s*([^,\\s]*)\\s*,\\s*([^,\\s]*)",
+     /* +C5GREG: <n>,<stat>,<lac>,<ci>,<AcT>,<Allowed_NSSAI_length>,<Allowed_NSSAI> (ETSI 27.007 solicited) */
+     [13] = "\\+(C5GREG):\\s*([0-9]+)\\s*,\\s*([0-9+])\\s*,\\s*([^,\\s]*)\\s*,\\s*([^,\\s]*)\\s*,\\s*([0-9]+)\\s*,\\s*([^,\\s]*)\\s*,\\s*([^,\\s]*)",
++    /* With <n>=3 or more the reject cause follows, after a possible <rac> and with more fields yet to come:
++     * +CREG: <stat>,<lac>,<ci>,<AcT>,...,<cause_type>,<reject_cause>       (ETSI 27.007 CREG=3 unsolicited) */
++    [14] = "\\+(CREG|CGREG|CEREG):\\s*0*([0-9]+)\\s*,\\s*(\"[^\",\\s]*\"|)\\s*,\\s*(\"[^\",\\s]*\"|)\\s*,\\s*0*([0-9]+)(?:\\s*,[^,\\r\\n]*){2,}",
++    /* +CREG: <n>,<stat>,<lac>,<ci>,<AcT>,...,<cause_type>,<reject_cause>   (ETSI 27.007 CREG=3 solicited) */
++    [15] = "\\+(CREG|CGREG|CEREG):\\s*0*([0-9]),\\s*0*([0-9]+)\\s*,\\s*(\"[^\",\\s]*\"|)\\s*,\\s*(\"[^\",\\s]*\"|)\\s*,\\s*0*([0-9]+)(?:\\s*,[^,\\r\\n]*){2,}",
+ };
+ 
+ GRegex *
+@@ -2139,6 +2144,22 @@ mm_3gpp_parse_creg_response (GMatchInfo                    *info,
+         ici = n_matches - 4;
+         iact = n_matches - 3;
+         break;
++    case 81:
++        /* [14]: +CREG: <stat>,<lac>,<ci>,<AcT>,...,<cause_type>,<reject_cause> */
++        ireg = n_matches - 5;
++        istat = n_matches - 4;
++        ilac = n_matches - 3;
++        ici = n_matches - 2;
++        iact = n_matches - 1;
++        break;
++    case 87:
++        /* [15]: +CREG: <n>,<stat>,<lac>,<ci>,<AcT>,...,<cause_type>,<reject_cause> */
++        ireg = n_matches - 6;
++        istat = n_matches - 4;
++        ilac = n_matches - 3;
++        ici = n_matches - 2;
++        iact = n_matches - 1;
++        break;
+     default:
+         g_set_error_literal (error,
+                              MM_CORE_ERROR, MM_CORE_ERROR_FAILED,
+-- 
+2.43.0
+

@@ -1,0 +1,152 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 28 Dec 2026 08:27:07 +0200
+Subject: [PATCH] connectivity: mt6893: fixes from the OnePlus Nord 2 and 2T
+ ports
+
+Transmit queues, group keys, country hints and the messages of the driver.
+https://github.com/martinako/linux-oneplus-nord-2t and oneplusnord2-5g-pmos.
+
+Co-authored-by: martinako <martinako@users.noreply.github.com>
+Co-authored-by: bluelightsaber <bluelightsaber@users.noreply.github.com>
+---
+ .../mediatek/connectivity/wlan_drv_gen4m/Makefile    |  2 +-
+ .../wlan_drv_gen4m/chips/soc3_0/soc3_0.c             |  7 ++++++-
+ .../include/chips/hal_dmashdl_soc3_0.h               | 12 ++++++++----
+ .../connectivity/wlan_drv_gen4m/mgmt/privacy.c       |  9 +++++++++
+ .../wlan_drv_gen4m/os/linux/gl_cfg80211.c            | 10 ++++++++++
+ .../connectivity/wlan_drv_gen4m/os/linux/gl_init.c   |  4 ++++
+ 6 files changed, 38 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/misc/mediatek/connectivity/wlan_drv_gen4m/Makefile b/drivers/misc/mediatek/connectivity/wlan_drv_gen4m/Makefile
+index e57c65f6a..405e623ec 100644
+--- a/drivers/misc/mediatek/connectivity/wlan_drv_gen4m/Makefile
++++ b/drivers/misc/mediatek/connectivity/wlan_drv_gen4m/Makefile
+@@ -428,7 +428,7 @@ endif
+ ifneq ($(TARGET_BUILD_VARIANT),user)
+     ccflags-y += -DBUILD_QA_DBG=1
+ else
+-    ccflags-y += -DBUILD_QA_DBG=0
++    ccflags-y += -DBUILD_QA_DBG=1
+ endif
+ 
+ ifeq ($(CONFIG_MTK_COMBO_WIFI),y)
+diff --git a/drivers/misc/mediatek/connectivity/wlan_drv_gen4m/chips/soc3_0/soc3_0.c b/drivers/misc/mediatek/connectivity/wlan_drv_gen4m/chips/soc3_0/soc3_0.c
+index eeaf7c9df..6fe7e546f 100644
+--- a/drivers/misc/mediatek/connectivity/wlan_drv_gen4m/chips/soc3_0/soc3_0.c
++++ b/drivers/misc/mediatek/connectivity/wlan_drv_gen4m/chips/soc3_0/soc3_0.c
+@@ -918,7 +918,12 @@ struct BUS_INFO soc3_0_bus_info = {
+ 	.tx_ring_cmd_idx = CONNAC2X_CMD_TX_RING_IDX,
+ 	.tx_ring0_data_idx = 0,
+ 	.tx_ring1_data_idx = 1,
+-	.tx_ring2_data_idx = 2,
++	/*
++	 * No ring of its own for priority frames: on another board with this
++	 * chip its base address never got set, and the first ARP or EAPOL frame
++	 * hung the DMA engine (oneplusnord2-5g-pmos).
++	 */
++	.tx_ring2_data_idx = 0,
+ 	.fw_own_clear_addr = CONNAC2X_BN0_IRQ_STAT_ADDR,
+ 	.fw_own_clear_bit = PCIE_LPCR_FW_CLR_OWN,
+ 	.fgCheckDriverOwnInt = FALSE,
+diff --git a/drivers/misc/mediatek/connectivity/wlan_drv_gen4m/include/chips/hal_dmashdl_soc3_0.h b/drivers/misc/mediatek/connectivity/wlan_drv_gen4m/include/chips/hal_dmashdl_soc3_0.h
+index 78601f4cd..7ef052b74 100644
+--- a/drivers/misc/mediatek/connectivity/wlan_drv_gen4m/include/chips/hal_dmashdl_soc3_0.h
++++ b/drivers/misc/mediatek/connectivity/wlan_drv_gen4m/include/chips/hal_dmashdl_soc3_0.h
+@@ -83,22 +83,26 @@
+ #define MT6885_DMASHDL_GROUP_13_MIN_QUOTA              (0x0)
+ #define MT6885_DMASHDL_GROUP_14_MIN_QUOTA              (0x0)
+ #define MT6885_DMASHDL_GROUP_15_MIN_QUOTA              (0x0)
++/*
++ * AC3 goes to the group of its WMM set, not to group 2: pages charged to one
++ * group and returned to another added up until TX stopped (oneplusnord2-5g-pmos).
++ */
+ #define MT6885_DMASHDL_QUEUE_0_TO_GROUP                (0x0)   /* LMAC AC00 */
+ #define MT6885_DMASHDL_QUEUE_1_TO_GROUP                (0x0)   /* LMAC AC01 */
+ #define MT6885_DMASHDL_QUEUE_2_TO_GROUP                (0x0)   /* LMAC AC02 */
+-#define MT6885_DMASHDL_QUEUE_3_TO_GROUP                (0x2)   /* LMAC AC03 */
++#define MT6885_DMASHDL_QUEUE_3_TO_GROUP                (0x0)   /* LMAC AC03 */
+ #define MT6885_DMASHDL_QUEUE_4_TO_GROUP                (0x1)   /* LMAC AC10 */
+ #define MT6885_DMASHDL_QUEUE_5_TO_GROUP                (0x1)   /* LMAC AC11 */
+ #define MT6885_DMASHDL_QUEUE_6_TO_GROUP                (0x1)   /* LMAC AC12 */
+-#define MT6885_DMASHDL_QUEUE_7_TO_GROUP                (0x2)   /* LMAC AC13 */
++#define MT6885_DMASHDL_QUEUE_7_TO_GROUP                (0x1)   /* LMAC AC13 */
+ #define MT6885_DMASHDL_QUEUE_8_TO_GROUP                (0x0)   /* LMAC AC20 */
+ #define MT6885_DMASHDL_QUEUE_9_TO_GROUP                (0x0)   /* LMAC AC21 */
+ #define MT6885_DMASHDL_QUEUE_10_TO_GROUP               (0x0)   /* LMAC AC22 */
+-#define MT6885_DMASHDL_QUEUE_11_TO_GROUP               (0x2)   /* LMAC AC23 */
++#define MT6885_DMASHDL_QUEUE_11_TO_GROUP               (0x0)   /* LMAC AC23 */
+ #define MT6885_DMASHDL_QUEUE_12_TO_GROUP               (0x1)   /* LMAC AC30 */
+ #define MT6885_DMASHDL_QUEUE_13_TO_GROUP               (0x1)   /* LMAC AC31 */
+ #define MT6885_DMASHDL_QUEUE_14_TO_GROUP               (0x1)   /* LMAC AC32 */
+-#define MT6885_DMASHDL_QUEUE_15_TO_GROUP               (0x2)   /* LMAC AC33 */
++#define MT6885_DMASHDL_QUEUE_15_TO_GROUP               (0x1)   /* LMAC AC33 */
+ #define MT6885_DMASHDL_QUEUE_16_TO_GROUP               (0x0)   /* ALTX */
+ #define MT6885_DMASHDL_QUEUE_17_TO_GROUP               (0x0)   /* BMC */
+ #define MT6885_DMASHDL_QUEUE_18_TO_GROUP               (0x0)   /* BCN */
+diff --git a/drivers/misc/mediatek/connectivity/wlan_drv_gen4m/mgmt/privacy.c b/drivers/misc/mediatek/connectivity/wlan_drv_gen4m/mgmt/privacy.c
+index 210129950..0f936dca7 100644
+--- a/drivers/misc/mediatek/connectivity/wlan_drv_gen4m/mgmt/privacy.c
++++ b/drivers/misc/mediatek/connectivity/wlan_drv_gen4m/mgmt/privacy.c
+@@ -1102,6 +1102,15 @@ secPrivacySeekForBcEntry(IN struct ADAPTER *prAdapter,
+ 
+ 	if (ucAlg == CIPHER_SUITE_BIP) {
+ 		ucEntry = ucBssIndex;
++	} else if (fgCheckKeyId && IS_BSS_AIS(prBSSInfo) &&
++		   prBSSInfo->eCurrentOPMode == OP_MODE_INFRASTRUCTURE &&
++		   ucBssIndex < ucStartIDX) {
++		/*
++		 * The receiver looks up group-addressed frames in the entry of
++		 * the BSS.  Anywhere else the group key is not found, and all
++		 * broadcasts are lost (from oneplusnord2-5g-pmos).
++		 */
++		ucEntry = ucBssIndex;
+ 	} else {
+ 		for (i = ucStartIDX; i <= ucMaxIDX; i++) {
+ 
+diff --git a/drivers/misc/mediatek/connectivity/wlan_drv_gen4m/os/linux/gl_cfg80211.c b/drivers/misc/mediatek/connectivity/wlan_drv_gen4m/os/linux/gl_cfg80211.c
+index 41ed13795..d21d41095 100644
+--- a/drivers/misc/mediatek/connectivity/wlan_drv_gen4m/os/linux/gl_cfg80211.c
++++ b/drivers/misc/mediatek/connectivity/wlan_drv_gen4m/os/linux/gl_cfg80211.c
+@@ -5998,6 +5998,16 @@ mtk_reg_notify(IN struct wiphy *pWiphy,
+ 		return;
+ 	}
+ 
++	/*
++	 * cfg80211 calls this with the RTNL held, and it is taken again below:
++	 * a country hint from user space hangs the system.  Keep the world
++	 * domain (from linux-oneplus-nord-2t).
++	 */
++	if (pRequest && pRequest->initiator != NL80211_REGDOM_SET_BY_DRIVER) {
++		pr_info("wlan: country hint ignored, keeping the world domain\n");
++		return;
++	}
++
+ 	/*
+ 	 * Awlays use wlan0's base wiphy pointer to update reg notifier.
+ 	 * Because only one reg state machine is handled.
+diff --git a/drivers/misc/mediatek/connectivity/wlan_drv_gen4m/os/linux/gl_init.c b/drivers/misc/mediatek/connectivity/wlan_drv_gen4m/os/linux/gl_init.c
+index bfb96f8a7..1ecf4610c 100644
+--- a/drivers/misc/mediatek/connectivity/wlan_drv_gen4m/os/linux/gl_init.c
++++ b/drivers/misc/mediatek/connectivity/wlan_drv_gen4m/os/linux/gl_init.c
+@@ -70,6 +70,7 @@
+  *                    E X T E R N A L   R E F E R E N C E S
+  *******************************************************************************
+  */
++#include <linux/of.h>
+ #include "gl_os.h"
+ #include "debug.h"
+ #include "wlan_lib.h"
+@@ -2597,6 +2598,9 @@ static void wlan_nvram_deferred_poweron(struct work_struct *work)
+ 
+ static void wlan_schedule_deferred_poweron(struct device *dev)
+ {
++	/* agate: conninfra waits for user space, and so does this, see agate-wifi */
++	if (of_machine_is_compatible("xiaomi,agate"))
++		return;
+ 	wlan_nvram_dev = dev;
+ 	schedule_delayed_work(&wlan_nvram_defer_work,
+ 			      msecs_to_jiffies(CHOPIN_NVRAM_RETRY_MS));
+-- 
+2.43.0
+

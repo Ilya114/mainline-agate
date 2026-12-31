@@ -1,0 +1,60 @@
+From e88afe75aa9b4f5b8913d2413de1d02101be2c36 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 30 Dec 2026 19:47:02 +0200
+Subject: [PATCH] mtk-ccci: release a PDN that is up already
+
+After a restart of ModemManager the modem of the Xiaomi 11T (MT6893) still has
+the PDN on an interface and answers AT+EAPNACT with +CME ERROR: 5847.  Release
+it, the attach PDN too, and activate it once more.
+---
+ .../mtk-ccci/mm-broadband-bearer-mtk-ccci.c   | 20 +++++++++++++++++++
+ 1 file changed, 20 insertions(+)
+
+diff --git a/src/plugins/mtk-ccci/mm-broadband-bearer-mtk-ccci.c b/src/plugins/mtk-ccci/mm-broadband-bearer-mtk-ccci.c
+index e277599..d02d914 100644
+--- a/src/plugins/mtk-ccci/mm-broadband-bearer-mtk-ccci.c
++++ b/src/plugins/mtk-ccci/mm-broadband-bearer-mtk-ccci.c
+@@ -180,6 +180,9 @@ typedef struct {
+     /* Waiting for one after the reply */
+     guint             ifup_wait_id;
+     guint             ifup_wait_ticks;
++    /* The activation said that the PDN is up already: release it first, even
++     * the attach one */
++    gboolean          release_bound;
+     /* NR17 modems (MT6858) dropped +EDALLOW */
+     gboolean          no_edallow;
+ } ConnectContext;
+@@ -338,6 +341,15 @@ eapnact_ready (MMBaseModem  *modem,
+     mm_broadband_modem_mtk_ccci_hold_ifup (MM_BROADBAND_MODEM_MTK_CCCI (modem), FALSE);
+     response = mm_base_modem_at_command_full_finish (modem, res, &error);
+     if (!response) {
++        /* 5847: this PDN has an interface already, e.g. from before a restart
++         * of the daemon */
++        if (!ctx->release_bound && strstr (error->message, "5847")) {
++            g_error_free (error);
++            ctx->release_bound = TRUE;
++            ctx->step = CONNECT_STEP_STALE_CHECK;
++            connect_step (task);
++            return;
++        }
+         g_prefix_error (&error, "PDN activation failed: ");
+         g_task_return_error (task, error);
+         g_object_unref (task);
+@@ -495,6 +507,14 @@ stale_check_ready (MMBaseModem  *modem,
+     /* A PDN still bound from before (e.g. the daemon restarted while
+      * connected) must be released first, or the activation fails. aid 0 is
+      * the LTE attach PDN: never release it, activating its APN reuses it */
++    if (ctx->release_bound) {
++        if (ctx->stale_aid == UNKNOWN_AID)
++            ctx->stale_aid = ATTACH_AID;
++        mm_obj_msg (g_task_get_source_object (task), "releasing PDN aid %u, left active before", ctx->stale_aid);
++        ctx->step = CONNECT_STEP_STALE_DEACTIVATE;
++        connect_step (task);
++        return;
++    }
+     ctx->step = (ctx->stale_aid != UNKNOWN_AID && ctx->stale_aid != ATTACH_AID) ?
+                 CONNECT_STEP_STALE_DEACTIVATE : CONNECT_STEP_CONTEXT;
+     connect_step (task);
+-- 
+2.43.0
+

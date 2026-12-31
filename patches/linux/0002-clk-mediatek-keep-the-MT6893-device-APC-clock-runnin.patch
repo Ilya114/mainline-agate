@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: miyoubiix <dayesofficial@gmail.com>
+Date: Sat, 26 Dec 2026 07:44:23 +0800
+Subject: [PATCH] clk: mediatek: keep the MT6893 device APC clock running
+
+The access protection controller can be in use without a Linux
+consumer. Keep its interface available alongside the already critical
+synchronizer when the clock framework shuts down unused gates.
+
+Assisted-by: OpenAI Codex
+---
+ drivers/clk/mediatek/clk-mt6893-infra_ao.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/clk/mediatek/clk-mt6893-infra_ao.c b/drivers/clk/mediatek/clk-mt6893-infra_ao.c
+index 5c247bcc6..ab8890936 100644
+--- a/drivers/clk/mediatek/clk-mt6893-infra_ao.c
++++ b/drivers/clk/mediatek/clk-mt6893-infra_ao.c
+@@ -113,7 +113,8 @@ static const struct mtk_gate infra_ao_clks[] = {
+ 	GATE_INFRA_AO1(CLK_INFRA_AO_CCIF1_MD, "infra_ao_ccif1_md", "axi_sel", 13),
+ 	GATE_INFRA_AO1(CLK_INFRA_AO_MSDC1_SRC, "infra_ao_msdc1_clk", "msdc30_1_sel", 16),
+ 	GATE_INFRA_AO1(CLK_INFRA_AO_AP_DMA_PS, "infra_ao_ap_dma_ps", "axi_sel", 18),
+-	GATE_INFRA_AO1(CLK_INFRA_AO_DEVICE_APC, "infra_ao_dapc", "axi_sel", 20),
++	GATE_INFRA_AO1_FLAGS(CLK_INFRA_AO_DEVICE_APC, "infra_ao_dapc", "axi_sel", 20,
++			     CLK_IS_CRITICAL),
+ 	GATE_INFRA_AO1(CLK_INFRA_AO_CCIF_AP, "infra_ao_ccif_ap", "axi_sel", 23),
+ 	GATE_INFRA_AO1(CLK_INFRA_AO_AUDIO, "infra_ao_audio", "axi_sel", 25),
+ 	GATE_INFRA_AO1(CLK_INFRA_AO_CCIF_MD, "infra_ao_ccif_md", "axi_sel", 26),
+-- 
+2.43.0
+

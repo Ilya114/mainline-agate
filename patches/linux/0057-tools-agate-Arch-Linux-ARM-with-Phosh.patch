@@ -1,0 +1,1673 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 31 Dec 2026 18:45:28 +0200
+Subject: [PATCH] tools: agate: Arch Linux ARM with Phosh
+
+mkarch.py makes the image of userdata without root: it downloads the packages, checks their signatures
+and unpacks them; what pacman would have done, the phone does at its first start.  Packages built on the
+PC can take the place of those of Arch.  agate-update brings our files into an installed system.
+---
+ tools/agate/arch/agate-firstboot              | 134 ++++
+ tools/agate/arch/agate-setup                  |   8 +
+ tools/agate/arch/agate-update                 | 136 ++++
+ tools/agate/arch/phosh-touch.c                |  72 ++
+ tools/agate/arch/root/etc/dconf/profile/user  |   2 +
+ tools/agate/arch/root/etc/greetd/config.toml  |  14 +
+ tools/agate/arch/root/etc/hostname            |   1 +
+ .../root/etc/libcamera/configuration.yaml     |  12 +
+ tools/agate/arch/root/etc/machine-info        |   2 +
+ tools/agate/arch/root/etc/phosh/phoc.ini      |   3 +
+ tools/agate/arch/root/etc/profile.d/agate.sh  |  13 +
+ .../root/etc/ssh/sshd_config.d/agate.conf     |   5 +
+ tools/agate/arch/root/etc/sudoers.d/wheel     |   1 +
+ .../arch/root/etc/sysctl.d/90-agate.conf      |   1 +
+ .../root/etc/systemd/logind.conf.d/agate.conf |   5 +
+ .../etc/systemd/resolved.conf.d/agate.conf    |   3 +
+ .../etc/systemd/system/agate-console.service  |   9 +
+ .../systemd/system/agate-firstboot.service    |  12 +
+ .../etc/systemd/system/agate-keyboard.service |   8 +
+ .../etc/systemd/system/agate-setup.service    |  10 +
+ .../systemd/system/agate-sound-files.service  |  10 +
+ .../etc/systemd/system/agate-wireless.service |  10 +
+ .../system/greetd.service.d/50-agate.conf     |  12 +
+ .../systemd-suspend.service.d/50-agate.conf   |   4 +
+ .../root/etc/systemd/user/agate-call.service  |  13 +
+ .../mobi.phosh.Shell.service.d/50-agate.conf  |   3 +
+ .../root/etc/udev/rules.d/60-agate-wifi.rules |   2 +
+ .../root/etc/udev/rules.d/70-agate-call.rules |   2 +
+ .../etc/udev/rules.d/70-agate-haptics.rules   |   2 +
+ .../etc/udev/rules.d/72-agate-camera.rules    |   3 +
+ .../lib/NetworkManager/conf.d/50-agate.conf   |  15 +
+ .../root/usr/lib/environment.d/50-agate.conf  |   2 +
+ .../org.mobian_project.CallAudio.service      |   5 +
+ .../agate/display-panels/xiaomi,agate.json    |  12 +
+ .../alsa/ucm2/conf.d/mt6893_mt6359/HiFi.conf  | 109 +++
+ .../conf.d/mt6893_mt6359/mt6893_mt6359.conf   |   8 +
+ tools/agate/mkarch.py                         | 700 ++++++++++++++++++
+ 37 files changed, 1363 insertions(+)
+ create mode 100644 tools/agate/arch/agate-firstboot
+ create mode 100644 tools/agate/arch/agate-setup
+ create mode 100644 tools/agate/arch/agate-update
+ create mode 100644 tools/agate/arch/phosh-touch.c
+ create mode 100644 tools/agate/arch/root/etc/dconf/profile/user
+ create mode 100644 tools/agate/arch/root/etc/greetd/config.toml
+ create mode 100644 tools/agate/arch/root/etc/hostname
+ create mode 100644 tools/agate/arch/root/etc/libcamera/configuration.yaml
+ create mode 100644 tools/agate/arch/root/etc/machine-info
+ create mode 100644 tools/agate/arch/root/etc/phosh/phoc.ini
+ create mode 100644 tools/agate/arch/root/etc/profile.d/agate.sh
+ create mode 100644 tools/agate/arch/root/etc/ssh/sshd_config.d/agate.conf
+ create mode 100644 tools/agate/arch/root/etc/sudoers.d/wheel
+ create mode 100644 tools/agate/arch/root/etc/sysctl.d/90-agate.conf
+ create mode 100644 tools/agate/arch/root/etc/systemd/logind.conf.d/agate.conf
+ create mode 100644 tools/agate/arch/root/etc/systemd/resolved.conf.d/agate.conf
+ create mode 100644 tools/agate/arch/root/etc/systemd/system/agate-console.service
+ create mode 100644 tools/agate/arch/root/etc/systemd/system/agate-firstboot.service
+ create mode 100644 tools/agate/arch/root/etc/systemd/system/agate-keyboard.service
+ create mode 100644 tools/agate/arch/root/etc/systemd/system/agate-setup.service
+ create mode 100644 tools/agate/arch/root/etc/systemd/system/agate-sound-files.service
+ create mode 100644 tools/agate/arch/root/etc/systemd/system/agate-wireless.service
+ create mode 100644 tools/agate/arch/root/etc/systemd/system/greetd.service.d/50-agate.conf
+ create mode 100644 tools/agate/arch/root/etc/systemd/system/systemd-suspend.service.d/50-agate.conf
+ create mode 100644 tools/agate/arch/root/etc/systemd/user/agate-call.service
+ create mode 100644 tools/agate/arch/root/etc/systemd/user/mobi.phosh.Shell.service.d/50-agate.conf
+ create mode 100644 tools/agate/arch/root/etc/udev/rules.d/60-agate-wifi.rules
+ create mode 100644 tools/agate/arch/root/etc/udev/rules.d/70-agate-call.rules
+ create mode 100644 tools/agate/arch/root/etc/udev/rules.d/70-agate-haptics.rules
+ create mode 100644 tools/agate/arch/root/etc/udev/rules.d/72-agate-camera.rules
+ create mode 100644 tools/agate/arch/root/usr/lib/NetworkManager/conf.d/50-agate.conf
+ create mode 100644 tools/agate/arch/root/usr/lib/environment.d/50-agate.conf
+ create mode 100644 tools/agate/arch/root/usr/local/share/dbus-1/services/org.mobian_project.CallAudio.service
+ create mode 100644 tools/agate/arch/root/usr/share/agate/display-panels/xiaomi,agate.json
+ create mode 100644 tools/agate/arch/root/usr/share/alsa/ucm2/conf.d/mt6893_mt6359/HiFi.conf
+ create mode 100644 tools/agate/arch/root/usr/share/alsa/ucm2/conf.d/mt6893_mt6359/mt6893_mt6359.conf
+ create mode 100644 tools/agate/mkarch.py
+
+diff --git a/tools/agate/arch/agate-firstboot b/tools/agate/arch/agate-firstboot
+new file mode 100644
+index 000000000..9b407dcac
+--- /dev/null
++++ b/tools/agate/arch/agate-firstboot
+@@ -0,0 +1,134 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: GPL-2.0-only
++"""What pacman would have done after unpacking the packages, once, on the phone.
++
++The PC only copied the files.  This runs the scripts of the packages and the hooks
++of pacman, and gives the file system the whole partition.
++"""
++import fnmatch
++import glob
++import os
++import re
++import subprocess
++import sys
++import time
++
++DB, STATE = '/var/lib/pacman/local', '/var/lib/agate'
++start = time.time()
++tty = open('/dev/tty1', 'w') if os.path.exists('/dev/tty1') else open(os.devnull, 'w')
++
++
++def say(text, end='\n'):
++    tty.write(f'\r\033[K  {text}{end}')
++    tty.flush()
++    if end == '\n':
++        print(text, flush=True)
++
++
++def run(*cmd, stdin='', limit=300):
++    try:
++        r = subprocess.run(cmd, input=stdin, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
++                           text=True, errors='replace', timeout=limit, cwd='/')
++        out, code = r.stdout.strip(), r.returncode
++    except subprocess.TimeoutExpired:
++        out, code = 'took too long', -1
++    except OSError as e:
++        out, code = str(e), -1
++    if code:
++        print(f'!! {" ".join(cmd)[:200]}: {code}\n{out[-1500:]}', flush=True)
++    return code
++
++
++def section(path, name):
++    """%NAME% and the lines after it, in a record of pacman"""
++    m = re.search(rf'^%{name}%\n(.*?)\n(?:\n|\Z)', open(path, errors='replace').read(), re.S | re.M)
++    return m[1].split('\n') if m else []
++
++
++def hooks():
++    """[(file, [trigger], action)], in the order of pacman"""
++    found = {}
++    for folder in ('/usr/share/libalpm/hooks', '/etc/pacman.d/hooks'):
++        for path in glob.glob(folder + '/*.hook'):
++            found[os.path.basename(path)] = path
++    for name in sorted(found):
++        triggers, action, now = [], {}, None
++        for line in open(found[name], errors='replace'):
++            line = line.strip()
++            if line == '[Trigger]':
++                now = {'Operation': [], 'Target': []}
++                triggers.append(now)
++            elif line == '[Action]':
++                now = action
++            elif line and line[0] != '#' and now is not None:
++                k, _, v = (x.strip() for x in line.partition('='))
++                if k in ('Operation', 'Target'):
++                    now[k].append(v)
++                else:
++                    now[k] = v
++        yield name, triggers, action
++
++
++def matches(trigger, files, packages):
++    if 'Install' not in trigger['Operation']:
++        return []
++    pool = files if trigger.get('Type') in ('Path', 'File') else packages
++    yes = [re.compile(fnmatch.translate(t)) for t in trigger['Target'] if t[0] != '!']
++    no = [re.compile(fnmatch.translate(t[1:])) for t in trigger['Target'] if t[0] == '!']
++    return [f for f in pool if any(r.match(f) for r in yes) and not any(r.match(f) for r in no)]
++
++
++def main():
++    os.makedirs(STATE, exist_ok=True)
++    say('')
++    say('First start: finishing the installation. It takes a few minutes,')
++    say('please do not switch the phone off.')
++
++    disk = subprocess.run(['findmnt', '-no', 'SOURCE', '/'], stdout=subprocess.PIPE, text=True).stdout.strip()
++    say(f'1/4 the whole partition for {disk}')
++    run('resize2fs', disk)
++
++    order = open(STATE + '/order').read().split('\n')
++    order = [o for o in order if o and os.path.isdir(f'{DB}/{o}')]
++    files, names = [], []
++    for n, entry in enumerate(order, 1):
++        names += section(f'{DB}/{entry}/desc', 'NAME')
++        files += section(f'{DB}/{entry}/files', 'FILES')
++    say('2/4 scripts of the packages')
++    for n, entry in enumerate(order, 1):
++        script = f'{DB}/{entry}/install'
++        if os.path.exists(script):
++            say(f'    {n}/{len(order)} {entry}', end='')
++            run('/bin/bash', '-c', '. "$1"; if declare -F post_install >/dev/null; then post_install "$2"; fi',
++                'bash', script, section(f'{DB}/{entry}/desc', 'VERSION')[0], limit=90)
++
++    say('3/4 databases of icons, fonts, programs and settings')
++    for name, triggers, action in hooks():
++        if action.get('When') != 'PostTransaction' or not action.get('Exec'):
++            continue
++        targets = sorted({t for trigger in triggers for t in matches(trigger, files, names)})
++        if not targets:
++            continue
++        say(f'    {name}', end='')
++        stdin = '\n'.join(targets) + '\n' if 'NeedsTargets' in action else ''
++        run('/bin/bash', '-c', action['Exec'], stdin=stdin)
++
++    say('4/4 languages and services')
++    run('locale-gen', limit=600)
++    run('dconf', 'update')
++    user = open(STATE + '/user').read().strip()
++    have = {line.split(':')[0] for line in open('/etc/group')}
++    groups = [g for g in ('wheel', 'video', 'render', 'input', 'audio', 'network', 'storage', 'rfkill', 'feedbackd')
++              if g in have]
++    run('usermod', '-aG', ','.join(groups), user)
++    run('systemctl', 'enable', 'NetworkManager.service', 'bluetooth.service', 'fstrim.timer')
++    run('systemctl', '--global', 'enable', 'pipewire.socket', 'pipewire-pulse.socket', 'wireplumber.service')
++    run('systemctl', 'daemon-reload')
++    run('udevadm', 'control', '--reload')
++    run('udevadm', 'trigger', '--settle', limit=60)
++    open(STATE + '/firstboot-done', 'w').write(time.strftime('%F %T\n'))
++    os.sync()
++    say(f'Done in {time.time() - start:.0f} s. Starting the desktop.')
++
++
++sys.exit(main())
+diff --git a/tools/agate/arch/agate-setup b/tools/agate/arch/agate-setup
+new file mode 100644
+index 000000000..460e1d92b
+--- /dev/null
++++ b/tools/agate/arch/agate-setup
+@@ -0,0 +1,8 @@
++#!/bin/sh
++# What the installation of the packages would have done.
++command -v update-ca-trust >/dev/null && update-ca-trust
++[ -d /etc/pacman.d/gnupg ] && exit 0
++pacman-key --init && pacman-key --populate archlinuxarm || exit 1
++# new gpg ignores the old signatures that vouch for this key: trust it by itself
++pacman-key --lsign-key 68B3537F39A313B3E574D06777193F152BDBE6A6
++echo "pacman is ready"
+diff --git a/tools/agate/arch/agate-update b/tools/agate/arch/agate-update
+new file mode 100644
+index 000000000..9d8192bbd
+--- /dev/null
++++ b/tools/agate/arch/agate-update
+@@ -0,0 +1,136 @@
++#!/bin/sh
++# agate-update ROOT VERSION: a new boot image brings its own versions of our tools and
++# services into Arch.  Runs before Arch starts, once for each image.  Only the files
++# listed here are touched; a replaced one is kept in /var/lib/agate/before-update.
++root=$1 version=$2
++S=$root/var/lib/agate
++[ -d "$S" ] || exit 0
++# The desktop is started by greetd.  Older systems have agate-phosh.service, which stays
++# until greetd is installed: pacman -S greetd
++P=etc/systemd/system/agate-phosh.service
++user=$(cat "$S/user" 2>/dev/null)
++greetd=
++[ -f "$root/$P" ] && [ -x "$root/usr/bin/greetd" ] && [ -f "$root/etc/pam.d/greetd" ] &&
++	[ -f "$root/usr/lib/systemd/system/greetd.service" ] && [ -n "$user" ] && greetd=1
++[ -z "$greetd" ] && [ "$(cat "$S/files-version" 2>/dev/null)" = "$version" ] && exit 0
++mount -o remount,rw "$root" || exit 1
++bad=0 n=0
++
++put() {	# put FILE NAME MODE
++	cmp -s "$1" "$root/$2" && return
++	if [ -e "$root/$2" ] && ! [ -L "$root/$2" ]; then
++		mkdir -p "$S/before-update/${2%/*}"
++		cp -p "$root/$2" "$S/before-update/$2"
++	fi
++	mkdir -p "$root/${2%/*}"
++	if cp "$1" "$root/$2.new" && chmod "$3" "$root/$2.new" && mv -f "$root/$2.new" "$root/$2"; then
++		n=$((n + 1))
++	else
++		rm -f "$root/$2.new"
++		bad=1
++	fi
++}
++
++put /init usr/local/bin/agate-tool 755
++for f in /sbin/agate-* /sbin/bootloader /sbin/fbkeyboard; do
++	name=${f##*/}
++	[ $name = agate-update ] && continue
++	if [ -L "$f" ]; then
++		[ -L "$root/usr/local/bin/$name" ] || ln -s agate-tool "$root/usr/local/bin/$name" || bad=1
++	elif [ -f "$f" ]; then
++		put "$f" "usr/local/bin/$name" 755
++	fi
++done
++cd /usr/share/agate/root || bad=1
++enable() {	# enable UNIT WANTS: only when it is new, so that "systemctl disable" lasts
++	[ -e "$root/$1" ] && return
++	mkdir -p "$root/$2"
++	[ -L "$root/$2/${1##*/}" ] || ln -s "/$1" "$root/$2/" || bad=1
++}
++enable etc/systemd/system/agate-sound-files.service etc/systemd/system/multi-user.target.wants
++enable etc/systemd/user/agate-call.service etc/systemd/user/default.target.wants
++# what older images brought and the kernel or the desktop does by itself now
++for f in etc/systemd/system/agate-gpu.service etc/systemd/system/multi-user.target.wants/agate-gpu.service \
++	etc/systemd/system/agate-cpu.service etc/systemd/system/multi-user.target.wants/agate-cpu.service \
++	etc/systemd/system/agate-call.service etc/systemd/system/multi-user.target.wants/agate-call.service \
++	etc/systemd/user/agate-scale.service etc/systemd/user/default.target.wants/agate-scale.service \
++	usr/local/bin/agate-scale usr/local/bin/agate-hz usr/local/bin/agate-sleeptest \
++	usr/local/bin/agate-gpu usr/local/bin/agate-gpu-test usr/local/bin/agate-gputest usr/local/bin/agate-cpu \
++	usr/local/bin/agate-fps usr/local/bin/agate-dispdump usr/local/bin/agate-check usr/local/bin/agate-temp \
++	usr/local/bin/agate-paint usr/local/bin/agate-held usr/local/bin/agate-guard \
++	etc/tmpfiles.d/agate-camera.conf usr/local/bin/agate-pump usr/local/bin/agate-wifi usr/local/bin/agate-bt \
++	etc/systemd/system/agate-guard.service etc/systemd/system/multi-user.target.wants/agate-guard.service; do
++	[ -e "$root/$f" ] || [ -L "$root/$f" ] || continue
++	rm -f "$root/$f" || bad=1
++done
++# the USB cable is a serial port only
++f=etc/systemd/network/10-usb.network
++if [ -f "$root/$f" ]; then
++	mkdir -p "$S/before-update/${f%/*}"
++	mv -f "$root/$f" "$S/before-update/$f" || bad=1
++fi
++# nothing else needs networkd
++ls "$root"/etc/systemd/network/*.network >/dev/null 2>&1 ||
++	rm -f "$root/etc/systemd/system/multi-user.target.wants/systemd-networkd.service"
++# the installation: needed once
++finish() {	# finish TOOL DONE
++	if [ -e "$root/$2" ]; then
++		rm -f "$root/usr/local/bin/$1" "$root/etc/systemd/system/$1.service" \
++			"$root/etc/systemd/system/multi-user.target.wants/$1.service" || bad=1
++	else
++		put "/usr/share/agate/install/$1" "usr/local/bin/$1" 755
++		put "etc/systemd/system/$1.service" "etc/systemd/system/$1.service" 644
++	fi
++}
++finish agate-firstboot var/lib/agate/firstboot-done
++finish agate-setup etc/pacman.d/gnupg/trustdb.gpg
++for f in etc/systemd/system/agate-*.service etc/systemd/system/greetd.service.d/*.conf \
++	etc/systemd/system/systemd-suspend.service.d/*.conf etc/systemd/user/agate-*.service etc/udev/rules.d/*agate*.rules \
++	etc/systemd/user/mobi.phosh.Shell.service.d/50-agate.conf usr/local/lib/agate-phosh-touch.so etc/profile.d/agate.sh usr/lib/NetworkManager/conf.d/50-agate.conf \
++	etc/ssh/sshd_config.d/agate.conf etc/libcamera/* \
++	usr/lib/environment.d/50-agate.conf usr/share/agate/display-panels/* usr/share/alsa/ucm2/conf.d/mt6893_mt6359/* \
++	usr/local/share/dbus-1/services/*; do
++	case $f in */agate-firstboot.service | */agate-setup.service) continue ;; esac
++	[ -f "$f" ] && put "$f" "$f" 644
++done
++if [ "$greetd" ]; then
++	sed "s/@USER@/$user/" etc/greetd/config.toml > /tmp/greetd.toml
++	put /tmp/greetd.toml etc/greetd/config.toml 644
++	# the old one goes only when the new one is complete
++	if grep -q "^user = \"$user\"" "$root/etc/greetd/config.toml" &&
++	   [ -f "$root/etc/systemd/system/greetd.service.d/50-agate.conf" ] &&
++	   ln -sfn /usr/lib/systemd/system/greetd.service "$root/etc/systemd/system/display-manager.service"; then
++		mkdir -p "$S/before-update/${P%/*}"
++		mv -f "$root/$P" "$S/before-update/$P"
++		rm -f "$root/etc/systemd/system/graphical.target.wants/agate-phosh.service" "$root/usr/local/bin/agate-screen"
++		echo "<5>AGATE: greetd starts the desktop now" > /dev/kmsg
++	else
++		bad=1
++	fi
++fi
++cd /
++# Phosh hides "suspend" in its menu unless told that it works
++f=$root/etc/dconf/db/local.d/00-agate
++if [ -f "$f" ] && ! grep -q '^enable-suspend=' "$f"; then
++	printf '\n[mobi/phosh/shell]\nenable-suspend=true\n' >> "$f"
++	chroot "$root" /usr/bin/dconf update || bad=1
++fi
++# the phone goes to sleep by itself now: on battery, 15 minutes after the last touch or key
++f=$root/etc/dconf/db/local.d/00-agate
++if grep -qE "^sleep-inactive-battery-(type='nothing'|timeout=300)" "$f" 2>/dev/null; then
++	sed -i -e '/^sleep-inactive-battery-timeout=/d' \
++		-e "s/^sleep-inactive-battery-type=.*/sleep-inactive-battery-type='suspend'\nsleep-inactive-battery-timeout=900/" "$f"
++	chroot "$root" /usr/bin/dconf update || bad=1
++fi
++# with a section for the screen, phoc forgets what the settings chose for it
++f=$root/etc/phosh/phoc.ini
++if grep -q '^\[output:DSI-1\]' "$f" 2>/dev/null; then
++	mkdir -p "$S/before-update/etc/phosh"
++	cp -p "$f" "$S/before-update/etc/phosh/phoc.ini"
++	awk '/^\[/ { skip = ($0 == "[output:DSI-1]") } !skip' "$f" > "$f.new" && chmod 644 "$f.new" && mv -f "$f.new" "$f" || bad=1
++fi
++[ $bad = 0 ] && echo "$version" > "$S/files-version"
++sync
++mount -o remount,ro "$root" || bad=1
++echo "<5>AGATE: $n of our files are new" > /dev/kmsg
++exit $bad
+diff --git a/tools/agate/arch/phosh-touch.c b/tools/agate/arch/phosh-touch.c
+new file mode 100644
+index 000000000..f685315e8
+--- /dev/null
++++ b/tools/agate/arch/phosh-touch.c
+@@ -0,0 +1,72 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Phosh starts an app when the finger leaves the screen.  By then GTK 3 has forgotten
++ * the touch and asks the compositor for an activation token with the event number 0.
++ * wlroots refuses that, so the app cannot report that it has started, and Phosh covers
++ * it with its splash screen until a timeout of about 30 seconds.
++ *
++ * The number is optional in the protocol: leave it out when it is 0.  This library is
++ * loaded into Phosh alone (mobi.phosh.Shell.service.d/50-agate.conf).  Distributions
++ * for phones patch GTK 3 instead ("xdg-activation-0-serial"); once Arch does, remove it.
++ */
++#define RTLD_NEXT ((void *)-1L)
++
++extern void *dlsym(void *handle, const char *name);
++extern int strcmp(const char *a, const char *b);
++extern int unsetenv(const char *name);
++extern const char *wl_proxy_get_class(void *proxy);
++
++__attribute__((visibility("hidden"))) void *phosh_touch_real;
++
++__attribute__((constructor)) static void start(void)
++{
++	phosh_touch_real = dlsym(RTLD_NEXT, "wl_proxy_marshal_flags");
++	unsetenv("LD_PRELOAD");		/* not for the apps that Phosh starts */
++}
++
++/* Request 0 of the token is set_serial(serial, seat). */
++__attribute__((visibility("hidden"), used))
++int phosh_touch_drop(void *proxy, unsigned int serial)
++{
++	return serial == 0 && !strcmp(wl_proxy_get_class(proxy), "xdg_activation_token_v1");
++}
++
++/*
++ * struct wl_proxy *wl_proxy_marshal_flags(struct wl_proxy *proxy, uint32_t opcode,
++ *	const struct wl_interface *interface, uint32_t version, uint32_t flags, ...);
++ *
++ * The arguments differ with each request, so hand over all registers and the stack
++ * as they came.
++ */
++__asm__(
++"	.text\n"
++"	.globl	wl_proxy_marshal_flags\n"
++"	.type	wl_proxy_marshal_flags, %function\n"
++"	.p2align 4\n"
++"wl_proxy_marshal_flags:\n"
++"	hint	#34\n"			/* bti c */
++"	orr	w16, w1, w5\n"		/* any other request, or a number: nothing to do */
++"	cbnz	w16, 1f\n"
++"	stp	x29, x30, [sp, #-80]!\n"
++"	mov	x29, sp\n"
++"	stp	x0, x1, [sp, #16]\n"
++"	stp	x2, x3, [sp, #32]\n"
++"	stp	x4, x5, [sp, #48]\n"
++"	stp	x6, x7, [sp, #64]\n"
++"	mov	w1, w5\n"
++"	bl	phosh_touch_drop\n"
++"	mov	w16, w0\n"
++"	ldp	x0, x1, [sp, #16]\n"
++"	ldp	x2, x3, [sp, #32]\n"
++"	ldp	x4, x5, [sp, #48]\n"
++"	ldp	x6, x7, [sp, #64]\n"
++"	ldp	x29, x30, [sp], #80\n"
++"	cbz	w16, 1f\n"
++"	mov	x0, xzr\n"		/* it creates no object */
++"	ret\n"
++"1:	adrp	x16, phosh_touch_real\n"
++"	ldr	x16, [x16, :lo12:phosh_touch_real]\n"
++"	br	x16\n"
++"	.size	wl_proxy_marshal_flags, . - wl_proxy_marshal_flags\n"
++"	.section .note.GNU-stack,\"\",%progbits\n"
++"	.text\n");
+diff --git a/tools/agate/arch/root/etc/dconf/profile/user b/tools/agate/arch/root/etc/dconf/profile/user
+new file mode 100644
+index 000000000..aca0641f5
+--- /dev/null
++++ b/tools/agate/arch/root/etc/dconf/profile/user
+@@ -0,0 +1,2 @@
++user-db:user
++system-db:local
+diff --git a/tools/agate/arch/root/etc/greetd/config.toml b/tools/agate/arch/root/etc/greetd/config.toml
+new file mode 100644
+index 000000000..9049997cb
+--- /dev/null
++++ b/tools/agate/arch/root/etc/greetd/config.toml
+@@ -0,0 +1,14 @@
++# The desktop starts by itself, its lock screen asks for the PIN.
++# USER is filled in by mkarch.py and agate-update.
++[terminal]
++vt = 7
++
++[initial_session]
++command = "env XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=Phosh:GNOME XDG_SESSION_DESKTOP=phosh G_RESOURCE_OVERLAYS=/mobi/phosh/gmobile/devices/display-panels=/usr/share/agate/display-panels phosh-session"
++user = "@USER@"
++
++# When the desktop is gone there is no login screen: this ends at once, greetd with it,
++# and systemd starts both again, see greetd.service.d/50-agate.conf.
++[default_session]
++command = "true"
++user = "@USER@"
+diff --git a/tools/agate/arch/root/etc/hostname b/tools/agate/arch/root/etc/hostname
+new file mode 100644
+index 000000000..e80b22b54
+--- /dev/null
++++ b/tools/agate/arch/root/etc/hostname
+@@ -0,0 +1 @@
++agate
+diff --git a/tools/agate/arch/root/etc/libcamera/configuration.yaml b/tools/agate/arch/root/etc/libcamera/configuration.yaml
+new file mode 100644
+index 000000000..121fec864
+--- /dev/null
++++ b/tools/agate/arch/root/etc/libcamera/configuration.yaml
+@@ -0,0 +1,12 @@
++# The camera sends raw frames: let libcamera make pictures of them.
++# If the graphics processor makes trouble: mode: cpu
++---
++version: 1
++configuration:
++  pipelines:
++    simple:
++      supported_devices:
++        - driver: mtk-seninf
++          software_isp: true
++  software_isp:
++    mode: gpu
+diff --git a/tools/agate/arch/root/etc/machine-info b/tools/agate/arch/root/etc/machine-info
+new file mode 100644
+index 000000000..e0b88adcb
+--- /dev/null
++++ b/tools/agate/arch/root/etc/machine-info
+@@ -0,0 +1,2 @@
++PRETTY_HOSTNAME="Xiaomi 11T"
++CHASSIS=handset
+diff --git a/tools/agate/arch/root/etc/phosh/phoc.ini b/tools/agate/arch/root/etc/phosh/phoc.ini
+new file mode 100644
+index 000000000..74ca06405
+--- /dev/null
++++ b/tools/agate/arch/root/etc/phosh/phoc.ini
+@@ -0,0 +1,3 @@
++# No [output:...] here: with one, phoc forgets what the settings chose for the screen.
++[core]
++xwayland=true
+diff --git a/tools/agate/arch/root/etc/profile.d/agate.sh b/tools/agate/arch/root/etc/profile.d/agate.sh
+new file mode 100644
+index 000000000..3acead78c
+--- /dev/null
++++ b/tools/agate/arch/root/etc/profile.d/agate.sh
+@@ -0,0 +1,13 @@
++[ -n "$AGATE_MOTD" ] || [ -z "$PS1" ] || [ -n "$WAYLAND_DISPLAY" ] || cat <<'EOF'
++
++  Arch Linux ARM on Xiaomi 11T (agate), mainline Linux.
++
++  agate-modem   status, phosh     agate-battery   charge and charger
++  bootloader    into fastboot
++
++  Wi-Fi, BT:    journalctl -u agate-wireless
++  Modem:        journalctl -u agate-modem -u ModemManager
++  Desktop:      journalctl -b -t greetd -t phoc
++
++EOF
++[ -z "$PS1" ] || export AGATE_MOTD=1
+diff --git a/tools/agate/arch/root/etc/ssh/sshd_config.d/agate.conf b/tools/agate/arch/root/etc/ssh/sshd_config.d/agate.conf
+new file mode 100644
+index 000000000..03a360ee7
+--- /dev/null
++++ b/tools/agate/arch/root/etc/ssh/sshd_config.d/agate.conf
+@@ -0,0 +1,5 @@
++# The password is a short PIN, not good enough for a network: only keys work, see
++# ~/.ssh/authorized_keys.
++PermitRootLogin no
++PasswordAuthentication no
++KbdInteractiveAuthentication no
+diff --git a/tools/agate/arch/root/etc/sudoers.d/wheel b/tools/agate/arch/root/etc/sudoers.d/wheel
+new file mode 100644
+index 000000000..40695bb14
+--- /dev/null
++++ b/tools/agate/arch/root/etc/sudoers.d/wheel
+@@ -0,0 +1 @@
++%wheel ALL=(ALL:ALL) ALL
+diff --git a/tools/agate/arch/root/etc/sysctl.d/90-agate.conf b/tools/agate/arch/root/etc/sysctl.d/90-agate.conf
+new file mode 100644
+index 000000000..485888aea
+--- /dev/null
++++ b/tools/agate/arch/root/etc/sysctl.d/90-agate.conf
+@@ -0,0 +1 @@
++kernel.printk = 5 4 1 7
+diff --git a/tools/agate/arch/root/etc/systemd/logind.conf.d/agate.conf b/tools/agate/arch/root/etc/systemd/logind.conf.d/agate.conf
+new file mode 100644
+index 000000000..f4643d443
+--- /dev/null
++++ b/tools/agate/arch/root/etc/systemd/logind.conf.d/agate.conf
+@@ -0,0 +1,5 @@
++# the power button switches the screen, see fbkeyboard
++[Login]
++HandlePowerKey=ignore
++HandlePowerKeyLongPress=ignore
++IdleAction=ignore
+diff --git a/tools/agate/arch/root/etc/systemd/resolved.conf.d/agate.conf b/tools/agate/arch/root/etc/systemd/resolved.conf.d/agate.conf
+new file mode 100644
+index 000000000..5d34bf112
+--- /dev/null
++++ b/tools/agate/arch/root/etc/systemd/resolved.conf.d/agate.conf
+@@ -0,0 +1,3 @@
++# if the network names none
++[Resolve]
++FallbackDNS=1.1.1.1 8.8.8.8
+diff --git a/tools/agate/arch/root/etc/systemd/system/agate-console.service b/tools/agate/arch/root/etc/systemd/system/agate-console.service
+new file mode 100644
+index 000000000..bc1870734
+--- /dev/null
++++ b/tools/agate/arch/root/etc/systemd/system/agate-console.service
+@@ -0,0 +1,9 @@
++[Unit]
++Description=The desktop did not start: a console with a keyboard on the screen
++
++[Service]
++Type=oneshot
++# only when systemd has given up: after the other failures it tries again
++ExecCondition=/bin/sh -c 'systemctl show -p Result --value greetd agate-phosh | grep -qx start-limit-hit'
++ExecStart=/usr/bin/chvt 1
++ExecStart=/usr/bin/systemctl --no-block start getty@tty1.service agate-keyboard.service
+diff --git a/tools/agate/arch/root/etc/systemd/system/agate-firstboot.service b/tools/agate/arch/root/etc/systemd/system/agate-firstboot.service
+new file mode 100644
+index 000000000..0740e1e5d
+--- /dev/null
++++ b/tools/agate/arch/root/etc/systemd/system/agate-firstboot.service
+@@ -0,0 +1,12 @@
++[Unit]
++Description=Finish the installation of the packages, first start only
++ConditionPathExists=!/var/lib/agate/firstboot-done
++After=local-fs.target systemd-sysusers.service systemd-tmpfiles-setup.service systemd-hwdb-update.service ldconfig.service dbus.socket
++Before=getty@tty1.service greetd.service agate-wireless.service agate-setup.service NetworkManager.service bluetooth.service sshd.service
++
++[Service]
++Type=oneshot
++RemainAfterExit=yes
++TimeoutStartSec=20min
++Environment=HOME=/root LANG=C.UTF-8
++ExecStart=/usr/local/bin/agate-firstboot
+diff --git a/tools/agate/arch/root/etc/systemd/system/agate-keyboard.service b/tools/agate/arch/root/etc/systemd/system/agate-keyboard.service
+new file mode 100644
+index 000000000..eec4f24bc
+--- /dev/null
++++ b/tools/agate/arch/root/etc/systemd/system/agate-keyboard.service
+@@ -0,0 +1,8 @@
++[Unit]
++Description=On-screen keyboard
++ConditionPathExists=/dev/fb0
++
++[Service]
++ExecStart=/usr/local/bin/fbkeyboard -b 180
++Restart=always
++RestartSec=1
+diff --git a/tools/agate/arch/root/etc/systemd/system/agate-setup.service b/tools/agate/arch/root/etc/systemd/system/agate-setup.service
+new file mode 100644
+index 000000000..8690f012d
+--- /dev/null
++++ b/tools/agate/arch/root/etc/systemd/system/agate-setup.service
+@@ -0,0 +1,10 @@
++[Unit]
++Description=Keys for pacman
++ConditionPathExists=!/etc/pacman.d/gnupg/trustdb.gpg
++After=agate-firstboot.service
++
++[Service]
++Type=oneshot
++Nice=10
++Environment=HOME=/root
++ExecStart=/usr/local/bin/agate-setup
+diff --git a/tools/agate/arch/root/etc/systemd/system/agate-sound-files.service b/tools/agate/arch/root/etc/systemd/system/agate-sound-files.service
+new file mode 100644
+index 000000000..79414bdd6
+--- /dev/null
++++ b/tools/agate/arch/root/etc/systemd/system/agate-sound-files.service
+@@ -0,0 +1,10 @@
++[Unit]
++Description=Copy the speaker protection from the vendor partition, once
++ConditionPathExists=!/usr/lib/firmware/cirrus/cs35l41-dsp1-spk-prot-xiaomi-agate.wmfw
++After=agate-firstboot.service
++Before=agate-wireless.service
++
++[Service]
++Type=oneshot
++TimeoutStartSec=1min
++ExecStart=/usr/local/bin/agate-wifi-files --sound
+diff --git a/tools/agate/arch/root/etc/systemd/system/agate-wireless.service b/tools/agate/arch/root/etc/systemd/system/agate-wireless.service
+new file mode 100644
+index 000000000..fa8c664d1
+--- /dev/null
++++ b/tools/agate/arch/root/etc/systemd/system/agate-wireless.service
+@@ -0,0 +1,10 @@
++[Unit]
++Description=Start the Wi-Fi and Bluetooth chip
++After=agate-firstboot.service NetworkManager.service bluetooth.service
++
++[Service]
++Type=oneshot
++RemainAfterExit=yes
++TimeoutStartSec=6min
++Environment=HOME=/root LANG=C.UTF-8 AGATE_QUIET=1
++ExecStart=/usr/local/bin/agate-wireless
+diff --git a/tools/agate/arch/root/etc/systemd/system/greetd.service.d/50-agate.conf b/tools/agate/arch/root/etc/systemd/system/greetd.service.d/50-agate.conf
+new file mode 100644
+index 000000000..c87ca3399
+--- /dev/null
++++ b/tools/agate/arch/root/etc/systemd/system/greetd.service.d/50-agate.conf
+@@ -0,0 +1,12 @@
++[Unit]
++After=agate-firstboot.service
++# the keyboard for the console would draw over the desktop
++Conflicts=agate-keyboard.service
++# a desktop that cannot start: after four times a console instead
++StartLimitIntervalSec=90
++StartLimitBurst=4
++OnFailure=agate-console.service
++
++[Service]
++# without this file greetd takes each start for the first one and starts the desktop
++ExecStartPre=/usr/bin/rm -f /run/greetd.run
+diff --git a/tools/agate/arch/root/etc/systemd/system/systemd-suspend.service.d/50-agate.conf b/tools/agate/arch/root/etc/systemd/system/systemd-suspend.service.d/50-agate.conf
+new file mode 100644
+index 000000000..fbead4eb8
+--- /dev/null
++++ b/tools/agate/arch/root/etc/systemd/system/systemd-suspend.service.d/50-agate.conf
+@@ -0,0 +1,4 @@
++# the modem ends the sleep for its files: go on sleeping afterwards
++[Service]
++ExecStart=
++ExecStart=/usr/local/bin/agate-sleep
+diff --git a/tools/agate/arch/root/etc/systemd/user/agate-call.service b/tools/agate/arch/root/etc/systemd/user/agate-call.service
+new file mode 100644
+index 000000000..f7998c36d
+--- /dev/null
++++ b/tools/agate/arch/root/etc/systemd/user/agate-call.service
+@@ -0,0 +1,13 @@
++[Unit]
++Description=The sound of voice calls
++ConditionPathExists=/dev/ccci_aud
++After=wireplumber.service
++StartLimitIntervalSec=0
++
++[Service]
++ExecStart=/usr/local/bin/agate-call serve
++Restart=on-failure
++RestartSec=3
++
++[Install]
++WantedBy=default.target
+diff --git a/tools/agate/arch/root/etc/systemd/user/mobi.phosh.Shell.service.d/50-agate.conf b/tools/agate/arch/root/etc/systemd/user/mobi.phosh.Shell.service.d/50-agate.conf
+new file mode 100644
+index 000000000..0e9ecb4a2
+--- /dev/null
++++ b/tools/agate/arch/root/etc/systemd/user/mobi.phosh.Shell.service.d/50-agate.conf
+@@ -0,0 +1,3 @@
++# apps start without half a minute of splash screen, see tools/agate/arch/phosh-touch.c
++[Service]
++Environment=LD_PRELOAD=/usr/local/lib/agate-phosh-touch.so
+diff --git a/tools/agate/arch/root/etc/udev/rules.d/60-agate-wifi.rules b/tools/agate/arch/root/etc/udev/rules.d/60-agate-wifi.rules
+new file mode 100644
+index 000000000..fced6fd0d
+--- /dev/null
++++ b/tools/agate/arch/root/etc/udev/rules.d/60-agate-wifi.rules
+@@ -0,0 +1,2 @@
++# the driver offers more interfaces on the same chip: only wlan0 is for NetworkManager
++SUBSYSTEM=="net", KERNEL=="wlan1|ap0|p2p0", ENV{NM_UNMANAGED}="1"
+diff --git a/tools/agate/arch/root/etc/udev/rules.d/70-agate-call.rules b/tools/agate/arch/root/etc/udev/rules.d/70-agate-call.rules
+new file mode 100644
+index 000000000..a3b13e5f9
+--- /dev/null
++++ b/tools/agate/arch/root/etc/udev/rules.d/70-agate-call.rules
+@@ -0,0 +1,2 @@
++# voice calls: the user of the desktop runs agate-call
++KERNEL=="ccci_aud", TAG+="uaccess"
+diff --git a/tools/agate/arch/root/etc/udev/rules.d/70-agate-haptics.rules b/tools/agate/arch/root/etc/udev/rules.d/70-agate-haptics.rules
+new file mode 100644
+index 000000000..14794a575
+--- /dev/null
++++ b/tools/agate/arch/root/etc/udev/rules.d/70-agate-haptics.rules
+@@ -0,0 +1,2 @@
++# the vibration motor, for feedbackd
++SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="aw8697-haptics", GROUP="feedbackd", MODE="0660", TAG+="uaccess", ENV{FEEDBACKD_TYPE}="vibra"
+diff --git a/tools/agate/arch/root/etc/udev/rules.d/72-agate-camera.rules b/tools/agate/arch/root/etc/udev/rules.d/72-agate-camera.rules
+new file mode 100644
+index 000000000..3f97387a0
+--- /dev/null
++++ b/tools/agate/arch/root/etc/udev/rules.d/72-agate-camera.rules
+@@ -0,0 +1,3 @@
++# libcamera takes its buffers from here; the camera itself is in 70-uaccess.rules already
++SUBSYSTEM=="dma_heap", GROUP="video", MODE="0660", TAG+="uaccess"
++KERNEL=="udmabuf", GROUP="video", MODE="0660", TAG+="uaccess"
+diff --git a/tools/agate/arch/root/usr/lib/NetworkManager/conf.d/50-agate.conf b/tools/agate/arch/root/usr/lib/NetworkManager/conf.d/50-agate.conf
+new file mode 100644
+index 000000000..78491bca6
+--- /dev/null
++++ b/tools/agate/arch/root/usr/lib/NetworkManager/conf.d/50-agate.conf
+@@ -0,0 +1,15 @@
++# agate-wireless hands it over when the chip is ready
++[device-wlan0]
++match-device=interface-name:wlan0
++managed=0
++wifi.scan-rand-mac-address=no
++
++# the chip sends with the address it got at the start: any other one breaks WPA
++[connection-wlan0]
++match-device=interface-name:wlan0
++wifi.cloned-mac-address=preserve
++
++# the driver offers a second station on the same chip: one is enough
++[device-wlan1]
++match-device=interface-name:wlan1,interface-name:ap0,interface-name:p2p0
++managed=0
+diff --git a/tools/agate/arch/root/usr/lib/environment.d/50-agate.conf b/tools/agate/arch/root/usr/lib/environment.d/50-agate.conf
+new file mode 100644
+index 000000000..739ccade7
+--- /dev/null
++++ b/tools/agate/arch/root/usr/lib/environment.d/50-agate.conf
+@@ -0,0 +1,2 @@
++# for what systemd starts in the session, see /etc/greetd/config.toml
++G_RESOURCE_OVERLAYS=/mobi/phosh/gmobile/devices/display-panels=/usr/share/agate/display-panels
+diff --git a/tools/agate/arch/root/usr/local/share/dbus-1/services/org.mobian_project.CallAudio.service b/tools/agate/arch/root/usr/local/share/dbus-1/services/org.mobian_project.CallAudio.service
+new file mode 100644
+index 000000000..21456d3ec
+--- /dev/null
++++ b/tools/agate/arch/root/usr/local/share/dbus-1/services/org.mobian_project.CallAudio.service
+@@ -0,0 +1,5 @@
++# in place of callaudiod, see agate-call
++[D-BUS Service]
++Name=org.mobian_project.CallAudio
++Exec=/bin/false
++SystemdService=agate-call.service
+diff --git a/tools/agate/arch/root/usr/share/agate/display-panels/xiaomi,agate.json b/tools/agate/arch/root/usr/share/agate/display-panels/xiaomi,agate.json
+new file mode 100644
+index 000000000..24fdf628c
+--- /dev/null
++++ b/tools/agate/arch/root/usr/share/agate/display-panels/xiaomi,agate.json
+@@ -0,0 +1,12 @@
++{
++  "name": "Xiaomi 11T",
++  "x-res": 1080,
++  "y-res": 2400,
++  "border-radius": 90,
++  "cutouts": [
++    {
++      "name": "camera",
++      "path": "M 506 52 A 34 34 0 1 0 574 52 A 34 34 0 1 0 506 52 Z"
++    }
++  ]
++}
+diff --git a/tools/agate/arch/root/usr/share/alsa/ucm2/conf.d/mt6893_mt6359/HiFi.conf b/tools/agate/arch/root/usr/share/alsa/ucm2/conf.d/mt6893_mt6359/HiFi.conf
+new file mode 100644
+index 000000000..d8ba933d3
+--- /dev/null
++++ b/tools/agate/arch/root/usr/share/alsa/ucm2/conf.d/mt6893_mt6359/HiFi.conf
+@@ -0,0 +1,109 @@
++# The amplifiers protect the speakers with a program of their own, which
++# agate-sound-files.service takes from the vendor partition.  With it, the gain is 18
++# like in Android; the kernel allows no more than 4 without it.
++
++If.protection {
++	Condition {
++		Type Path
++		Path "/usr/lib/firmware/cirrus/cs35l41-dsp1-spk-prot-xiaomi-agate.wmfw"
++		Mode exist
++	}
++	True {
++		SectionVerb {
++			EnableSequence [
++				cset "name='I2S3_CH1 DL1_CH1' 1"
++				cset "name='I2S3_CH2 DL1_CH2' 1"
++				cset "name='ADDA_DL_CH1 DL1_CH1' 0"
++				cset "name='ADDA_DL_CH2 DL1_CH2' 0"
++				cset "name='UL1_CH1 ADDA_UL_CH1' 1"
++				cset "name='UL1_CH2 ADDA_UL_CH2' 1"
++				cset "name='MISO0_MUX' UL1_CH1"
++				cset "name='MISO1_MUX' UL1_CH1"
++				cset "name='UL_SRC_MUX' AMIC"
++				cset "name='PGA1 Volume' 4"
++				cset "name='PGA_L_Mux' AIN0"
++				cset "name='ADC_L_Mux' 'Left Preamplifier'"
++				cset "name='Left PCM Source' ASP"
++				cset "name='Left DSP RX1 Source' ASPRX1"
++				cset "name='Left DSP RX2 Source' ASPRX1"
++				cset "name='Left DSP1 Preload Switch' 1"
++				cset "name='Right PCM Source' ASP"
++				cset "name='Right DSP RX1 Source' ASPRX1"
++				cset "name='Right DSP RX2 Source' ASPRX1"
++				cset "name='Right DSP1 Preload Switch' 1"
++				cset "name='Left PCM Soft Ramp' 4ms"
++				cset "name='Left Digital PCM Volume' 817"
++				cset "name='Left HW Noise Gate Threshold' 5"
++				cset "name='Left HW Noise Gate Delay' 7"
++				cset "name='Left HW Noise Gate Enable' 63"
++				cset "name='Left PCM Source' DSP"
++				cset "name='Left Analog PCM Volume' 18"
++				cset "name='Right PCM Soft Ramp' 4ms"
++				cset "name='Right Digital PCM Volume' 817"
++				cset "name='Right HW Noise Gate Threshold' 5"
++				cset "name='Right HW Noise Gate Delay' 7"
++				cset "name='Right HW Noise Gate Enable' 63"
++				cset "name='Right PCM Source' DSP"
++				cset "name='Right Analog PCM Volume' 18"
++			]
++		}
++	}
++	False {
++		SectionVerb {
++			EnableSequence [
++				cset "name='I2S3_CH1 DL1_CH1' 1"
++				cset "name='I2S3_CH2 DL1_CH2' 1"
++				cset "name='ADDA_DL_CH1 DL1_CH1' 0"
++				cset "name='ADDA_DL_CH2 DL1_CH2' 0"
++				cset "name='UL1_CH1 ADDA_UL_CH1' 1"
++				cset "name='UL1_CH2 ADDA_UL_CH2' 1"
++				cset "name='MISO0_MUX' UL1_CH1"
++				cset "name='MISO1_MUX' UL1_CH1"
++				cset "name='UL_SRC_MUX' AMIC"
++				cset "name='PGA1 Volume' 4"
++				cset "name='PGA_L_Mux' AIN0"
++				cset "name='ADC_L_Mux' 'Left Preamplifier'"
++				cset "name='Left PCM Source' ASP"
++				cset "name='Left Digital PCM Volume' 817"
++				cset "name='Left HW Noise Gate Threshold' 5"
++				cset "name='Left HW Noise Gate Delay' 7"
++				cset "name='Left HW Noise Gate Enable' 63"
++				cset "name='Left Analog PCM Volume' 4"
++				cset "name='Right PCM Source' ASP"
++				cset "name='Right Digital PCM Volume' 817"
++				cset "name='Right HW Noise Gate Threshold' 5"
++				cset "name='Right HW Noise Gate Delay' 7"
++				cset "name='Right HW Noise Gate Enable' 63"
++				cset "name='Right Analog PCM Volume' 4"
++			]
++		}
++	}
++}
++
++# One output and one input, so that the settings of the desktop have nothing to choose:
++# devices that exclude each other would show up there as "configurations".  Digital
++# adapters and headphones are a sound card of their own and do not need this file.
++# The card can do more: analog headphones (ADDA_DL, HP Mux, "Headphone Jack"), the
++# microphone of a headset (PGA_L_Mux AIN1) and two more microphones (PGA_R_Mux AIN2 and
++# AIN3 with MISO0_MUX and MISO1_MUX on UL1_CH2).
++SectionDevice."Speaker" {
++	Comment "Phone"
++	Value {
++		PlaybackPriority 100
++		PlaybackPCM "hw:${CardId}"
++		PlaybackChannels 2
++	}
++}
++
++# The microphone at the bottom: an analog one on AIN0 of the PMIC, on both channels.
++# Its route is set above, for good: the desktop opens the microphone while it looks
++# around, and gives up on the speakers, too, if that fails.  Without a recording
++# nothing of it has power.
++SectionDevice."Mic" {
++	Comment "Microphone"
++	Value {
++		CapturePriority 100
++		CapturePCM "hw:${CardId},2"
++		CaptureChannels 2
++	}
++}
+diff --git a/tools/agate/arch/root/usr/share/alsa/ucm2/conf.d/mt6893_mt6359/mt6893_mt6359.conf b/tools/agate/arch/root/usr/share/alsa/ucm2/conf.d/mt6893_mt6359/mt6893_mt6359.conf
+new file mode 100644
+index 000000000..ac7dc8263
+--- /dev/null
++++ b/tools/agate/arch/root/usr/share/alsa/ucm2/conf.d/mt6893_mt6359/mt6893_mt6359.conf
+@@ -0,0 +1,8 @@
++Syntax 4
++
++Comment "Speakers of the Xiaomi 11T"
++
++SectionUseCase."HiFi" {
++	File "HiFi.conf"
++	Comment "Play music"
++}
+diff --git a/tools/agate/mkarch.py b/tools/agate/mkarch.py
+new file mode 100644
+index 000000000..acd634b1b
+--- /dev/null
++++ b/tools/agate/mkarch.py
+@@ -0,0 +1,700 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: GPL-2.0-only
++"""Build userdata-agate.img: Arch Linux ARM with Phosh for the Xiaomi 11T.
++
++Needs no root and no Arch on the PC: the packages are downloaded, their signatures
++checked, and their files put into an ext4 image.  What the packages would do while
++being installed is done by the phone at its first start, see agate-firstboot.
++
++The kernel is not in it: that is the boot image, which is also where the files of
++agate come from (tools/agate in the kernel tree).
++
++Usage: mkarch.py BOOT_IMAGE OUTPUT --user NAME --password-hash HASH [options]
++       mkarch.py --unpack FOLDER --add PACKAGE...
++
++--local FILE puts a package into the image that was built here, instead of the ones
++it conflicts with.  --unpack makes a folder with the given packages to build such
++packages in, see builders/build-arch.sh of github.com/Ilya114/mainline-agate.
++"""
++import argparse
++import concurrent.futures
++import gzip
++import hashlib
++import http.client
++import io
++import os
++import re
++import shutil
++import subprocess
++import sys
++import tarfile
++import tempfile
++import time
++import urllib.request
++
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++from mkboot import parse  # noqa: E402
++
++BLOCK = 4096
++KEY = '68B3537F39A313B3E574D06777193F152BDBE6A6'	# archlinuxarm.org/about/package-signing
++REPOS = ('core', 'extra', 'alarm')
++
++WANT = '''filesystem bash coreutils util-linux systemd systemd-sysvcompat dbus-broker-units
++pacman pacman-mirrorlist archlinuxarm-keyring ca-certificates iproute2 iputils openssh procps-ng
++psmisc grep sed gawk findutils tar gzip less kmod which device-mapper python e2fsprogs kbd sudo polkit
++iw wpa_supplicant wireless-regdb networkmanager bluez bluez-utils
++pipewire pipewire-audio pipewire-pulse pipewire-jack wireplumber
++mesa greetd phosh phoc squeekboard gnome-keyring gnome-control-center gnome-console nautilus dconf
++xdg-user-dirs xdg-desktop-portal-gtk adwaita-fonts ttf-dejavu'''.split()
++# no harm if the repository lacks one
++NICE = '''nano vi vim htop fastfetch man-db bash-completion usbutils kmscube mesa-utils
++phosh-mobile-settings feedbackd xorg-xwayland noto-fonts-emoji firefox gnome-text-editor
++gnome-calculator gnome-clocks loupe decibels showtime gst-plugins-good gst-libav'''.split()
++
++MIRRORS = ['http://' + h + 'mirror.archlinuxarm.org/aarch64'
++           for h in ('', 'de.', 'de3.', 'de4.', 'dk.', 'fr.', 'hu.', 'gr.')]
++
++UNITS = '/usr/lib/systemd/system/'
++ENABLE = [('default.target', UNITS + 'graphical.target'),
++          ('display-manager.service', UNITS + 'greetd.service'),
++          ('getty.target.wants/getty@tty1.service', UNITS + 'getty@.service'),
++          ('getty.target.wants/serial-getty@ttyGS0.service', UNITS + 'serial-getty@.service'),
++          ('sysinit.target.wants/systemd-timesyncd.service', UNITS + 'systemd-timesyncd.service'),
++          ('sysinit.target.wants/systemd-resolved.service', UNITS + 'systemd-resolved.service')]
++ENABLE += [(f'multi-user.target.wants/{u}.service', UNITS + u + '.service')
++           for u in ('sshd', 'NetworkManager')]
++ENABLE += [(f'multi-user.target.wants/{u}.service', f'/etc/systemd/system/{u}.service')
++           for u in ('agate-sound-files', 'agate-firstboot', 'agate-wireless', 'agate-setup')]
++# asks questions; would change the console font; would empty the crash log; wait for a network
++ENABLE += [(u, '/dev/null') for u in (
++    'systemd-firstboot.service', 'systemd-vconsole-setup.service', 'systemd-pstore.service',
++    'systemd-networkd-wait-online.service', 'NetworkManager-wait-online.service')]
++
++
++active = {}		# what is being downloaded: name -> bytes so far
++
++
++def fetch(url, path=None, tries=8):
++    """Download a file.  A stalled connection is dropped and continued from there."""
++    name, data = url.rsplit('/', 1)[1], bytearray()
++    for n in range(tries):
++        headers = {'User-Agent': 'pacman/7.0 (agate)'}
++        if data:
++            headers['Range'] = f'bytes={len(data)}-'
++        try:
++            with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=15) as r:
++                if data and r.status != 206:
++                    data.clear()
++                size = len(data) + int(r.headers.get('Content-Length') or 0)
++                while chunk := r.read(1 << 16):
++                    data += chunk
++                    active[name] = len(data)
++            if len(data) < size:
++                raise OSError('связь оборвалась')
++            break
++        except (OSError, http.client.HTTPException) as e:
++            if n == tries - 1 or getattr(e, 'code', 0) == 404:
++                sys.exit(f'\nНе скачалось: {url}\n{e}')
++            time.sleep(n + 1)
++        finally:
++            active.pop(name, None)
++    if path:
++        with open(path + '.part', 'wb') as f:
++            f.write(data)
++        os.replace(path + '.part', path)
++    return bytes(data)
++
++
++# ------------------------------------------------------------- packages
++
++def sections(text):
++    """pacman's "%NAME%, lines, empty line" format."""
++    out, key = {}, None
++    for line in text.splitlines():
++        if re.fullmatch(r'%\w+%', line):
++            key = out.setdefault(line.strip('%'), [])
++        elif line and key is not None:
++            key.append(line)
++    return out
++
++
++def database(mirror):
++    packages = {}
++    for repo in REPOS:
++        print(f'   список пакетов: {repo}')
++        data = fetch(f'{mirror}/{repo}/{repo}.db')
++        with tarfile.open(fileobj=io.BytesIO(data)) as tar:
++            entries = {}
++            for m in tar:
++                # Arch Linux ARM keeps the dependencies in a file of their own
++                where, _, what = m.name.removeprefix('./').rpartition('/')
++                if m.isfile() and what in ('desc', 'depends'):
++                    entries.setdefault(where, {}).update(sections(tar.extractfile(m).read().decode()))
++        for d in entries.values():
++            d['repo'] = repo
++            packages.setdefault(d['NAME'][0], d)	# an earlier repository wins
++    if not any(d.get('DEPENDS') for d in packages.values()):
++        sys.exit('В списках пакетов нет зависимостей: их формат изменился, пришли мне этот вывод')
++    return packages
++
++
++def pkginfo(data):
++    info = {}
++    for line in data.decode().splitlines():
++        if ' = ' in line and not line.startswith('#'):
++            k, v = line.split(' = ', 1)
++            info.setdefault(k, []).append(v)
++    return info
++
++
++def add_local(packages, paths):
++    """Packages built here take the place of those they conflict with.  Returns their names."""
++    names = []
++    for path in paths:
++        with open_package(path) as tar:
++            info = pkginfo(tar.extractfile('.PKGINFO').read())
++        name = info['pkgname'][0]
++        for other in [name] + info.get('conflict', []):
++            packages.pop(bare(other), None)
++        packages[name] = {
++            'NAME': [name], 'VERSION': info['pkgver'], 'CSIZE': ['0'], 'DEPENDS': info.get('depend', []),
++            'PROVIDES': info.get('provides', []), 'CONFLICTS': info.get('conflict', []), 'path': path}
++        names.append(name)
++        print(f'   свой пакет: {name} {info["pkgver"][0]}')
++    return names
++
++
++def check_libraries(chosen, local):
++    """A library of a package built here must have the version that the others were built for."""
++    for name in local:
++        have = dict(p.split('=', 1) for p in chosen[name].get('PROVIDES', []) if '.so=' in p)
++        for other, d in chosen.items():
++            for dep in d.get('DEPENDS', []):
++                lib, _, version = dep.partition('=')
++                if version and have.get(lib, version) != version:
++                    sys.exit(f'Пакету {other} нужна {dep}, а в {name} {lib}={have[lib]}: '
++                             f'Arch обновил эту библиотеку, {name} надо перенести на новую версию')
++
++
++def bare(dep):
++    return re.split(r'[<>=]', dep.split(':')[0], maxsplit=1)[0].strip()
++
++
++def resolve(packages, want, nice):
++    provides = {}
++    for name, d in packages.items():
++        for p in d.get('PROVIDES', []):
++            provides.setdefault(bare(p), []).append(name)
++    chosen, missing = {}, []
++
++    def satisfied(dep):
++        return dep in chosen or any(p in chosen for p in provides.get(dep, []))
++
++    todo = [(w, 'the list') for w in want + [n for n in nice if n in packages]]
++    later = []		# libraries and other things that several packages may offer
++    asked = set(want) | set(nice)
++    while todo or later:
++        dep, why = todo.pop(0) if todo else later.pop(0)
++        if satisfied(dep):
++            continue
++        if todo and dep not in packages:
++            later.append((dep, why))
++            continue
++        # a package that is on the list anyway, then the exact name, then who provides it
++        options = [p for p in provides.get(dep, []) if p in asked]
++        options += [dep] if dep in packages else sorted(provides.get(dep, []), key=lambda n: (len(n), n))
++        if not options:
++            missing.append(f'{dep} (нужен для {why})')
++            continue
++        name = options[0]
++        chosen[name] = packages[name]
++        todo += [(bare(x), name) for x in packages[name].get('DEPENDS', [])]
++    if missing:
++        return None, missing
++    for name, d in chosen.items():
++        for c in d.get('CONFLICTS', []):
++            other = [n for n in chosen if n != name and (n == bare(c) and bare(c) == c)]
++            if other:
++                sys.exit(f'Пакеты {name} и {other[0]} не уживаются вместе, пришли мне этот вывод')
++    return chosen, []
++
++
++def choose(packages, want, nice):
++    """The packages to install.  An extra whose dependencies are incomplete is left out."""
++    chosen, missing = resolve(packages, want, [])
++    if missing:
++        sys.exit('В репозитории нет: ' + ', '.join(missing))
++    nice = [n for n in nice if n in packages and not resolve(packages, want + [n], [])[1]]
++    return resolve(packages, want, nice)[0]
++
++
++def in_order(chosen):
++    """The names, each one after what it depends on."""
++    provides, done, out = {}, set(), []
++    for name, d in chosen.items():
++        for p in [name] + [bare(p) for p in d.get('PROVIDES', [])]:
++            provides.setdefault(p, name)
++    for first in ['filesystem', 'glibc', 'bash'] + sorted(chosen):
++        stack = [(first, False)] if first in chosen else []
++        while stack:
++            name, ready = stack.pop()
++            if ready:
++                out.append(name)
++            elif name not in done:
++                done.add(name)
++                stack.append((name, True))
++                stack += [(provides[bare(x)], False) for x in chosen[name].get('DEPENDS', []) if bare(x) in provides]
++    return out
++
++
++def open_package(path):
++    if not path.endswith('.zst'):
++        return tarfile.open(path)
++    if not shutil.which('zstd'):
++        sys.exit('Нужна программа zstd: установи её и запусти ещё раз')
++    data = subprocess.run(['zstd', '-dcq', path], check=True, stdout=subprocess.PIPE).stdout
++    return tarfile.open(fileobj=io.BytesIO(data))
++
++
++def download(chosen, mirror, cache):
++    def one(d):
++        if 'path' in d:		# built here
++            return d['path']
++        name = d['FILENAME'][0]
++        assert '/' not in name
++        path = os.path.join(cache, name)
++        if not os.path.exists(path):
++            fetch(f'{mirror}/{d["repo"]}/{name}', path)
++        if not os.path.exists(path + '.sig'):
++            fetch(f'{mirror}/{d["repo"]}/{name}.sig', path + '.sig')
++        return path
++
++    total = sum(int(d['CSIZE'][0]) for d in chosen.values())
++    print(f'== Пакеты: {len(chosen)}, {total / 2**20:.0f} МиБ')
++    with concurrent.futures.ThreadPoolExecutor(6) as pool:
++        jobs = {pool.submit(one, d): n for n, d in chosen.items()}
++        left, tty = set(jobs), sys.stdout.isatty()
++        while left:
++            done, left = concurrent.futures.wait(left, 1, concurrent.futures.FIRST_COMPLETED)
++            for job in done:
++                chosen[jobs[job]]['path'] = job.result()
++            if tty:
++                now = ', '.join(f'{n[:30]} {b / 2**20:.1f} МиБ' for n, b in list(active.items())[:2])
++                print(f'\r\033[K   скачано {len(jobs) - len(left)}/{len(jobs)}  {now}', end='', flush=True)
++    print()
++
++
++def verify(chosen):
++    """All packages must carry the signature of the Arch Linux ARM build system."""
++    with tempfile.TemporaryDirectory(prefix='agate-gpg-') as home:
++        gpg = ['gpg', '--homedir', home, '--batch', '--no-auto-check-trustdb', '--status-fd', '1']
++        with open_package(chosen['archlinuxarm-keyring']['path']) as tar:
++            ring = tar.extractfile('usr/share/pacman/keyrings/archlinuxarm.gpg').read()
++        subprocess.run(gpg + ['--import'], input=ring, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
++        local = [n for n, d in chosen.items() if 'FILENAME' not in d]
++        for name, d in chosen.items():
++            if name in local:
++                continue
++            r = subprocess.run(gpg + ['--verify', d['path'] + '.sig', d['path']],
++                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
++            good = [l.split() for l in r.stdout.splitlines() if l.startswith('[GNUPG:] VALIDSIG ')]
++            if r.returncode or not good or good[0][-1] != KEY:
++                for f in (d['path'], d['path'] + '.sig'):
++                    os.remove(f)
++                sys.exit(f'Подпись пакета {name} не сошлась, удалил его из кэша. Запусти ещё раз.\n{r.stderr}')
++    print(f'   подписи верны: {len(chosen) - len(local)}')
++
++
++# ------------------------------------------------------------ file system
++
++class Root:
++    """The merged file system, in a folder.  The folder cannot hold owners and some of the
++    modes without root, so they are remembered and written into the image afterwards."""
++
++    def __init__(self, top):
++        self.top = top
++        self.seen, self.fix, self.caps = {}, [], []
++        self.blocks = 0
++
++    def real(self, path):
++        """Where a file goes: "bin/x" is "usr/bin/x", because "bin" is a link."""
++        folder, _, name = path.rpartition('/')
++        out = []
++        for part in folder.split('/') if folder else []:
++            out.append(part)
++            target = self.seen.get('/'.join(out))
++            if isinstance(target, str):
++                assert not target.startswith('/'), path
++                out = os.path.normpath('/'.join(out[:-1] + [target])).split('/')
++        return '/'.join(out + [name])
++
++    def add(self, m, data=None):
++        path = self.real(m.name)
++        full = os.path.join(self.top, path)
++        kind, mode = 0, m.mode & 0o7777
++        if m.isdir():
++            if path in self.seen:
++                if self.seen[path] is not True:
++                    sys.exit(f'Папка там, где уже есть файл: {path}')
++                return
++            os.mkdir(full)
++            self.seen[path], kind, self.blocks = True, 0o40000, self.blocks + 1
++        elif path in self.seen:
++            sys.exit(f'Файл есть в двух пакетах: {path}')
++        elif m.issym():
++            os.symlink(m.linkname, full)
++            self.seen[path], kind, mode = m.linkname, 0o120000, 0o777
++        elif m.islnk():
++            os.link(os.path.join(self.top, self.real(m.linkname)), full)
++            self.seen[path] = False
++            return
++        elif m.isreg():
++            with open(full, 'wb') as f:
++                f.write(data)
++            self.seen[path], kind = False, 0o100000
++            self.blocks += (len(data) + BLOCK - 1) // BLOCK
++        else:
++            sys.exit(f'Необычный файл в пакете: {path}')
++        os.utime(full, (int(m.mtime), int(m.mtime)), follow_symlinks=False)
++        self.fix.append((path, kind | mode, m.uid, m.gid))
++        cap = m.pax_headers.get('SCHILY.xattr.security.capability')
++        if cap:
++            self.caps.append((path, cap.encode('utf-8', 'surrogateescape')))
++
++    def parents(self, path, uid=0):
++        at = ''
++        for part in path.split('/')[:-1]:
++            at += part
++            if self.real(at) not in self.seen:
++                m = tarfile.TarInfo(at)
++                m.type, m.mode, m.mtime, m.uid, m.gid = tarfile.DIRTYPE, 0o755, time.time(), uid, uid
++                self.add(m)
++            at += '/'
++
++    def file(self, path, data, mode=0o644, uid=0):
++        self.parents(path, uid)
++        m = tarfile.TarInfo(path)
++        m.size, m.mode, m.mtime, m.uid, m.gid = len(data), mode, time.time(), uid, uid
++        self.add(m, data)
++
++    def link(self, path, target):
++        self.parents(path)
++        m = tarfile.TarInfo(path)
++        m.type, m.linkname, m.mtime = tarfile.SYMTYPE, target, time.time()
++        self.add(m)
++
++
++def local_entry(info, reason, files, backup, sums, signed):
++    """The records of an installed package, so that pacman knows it."""
++    def one(key, values):
++        return f'%{key}%\n' + '\n'.join(values) + '\n\n' if values else ''
++
++    g = lambda k: info.get(k, [])  # noqa: E731
++    desc = ''.join([
++        one('NAME', g('pkgname')), one('VERSION', g('pkgver')), one('BASE', g('pkgbase')),
++        one('DESC', g('pkgdesc')), one('URL', g('url')), one('ARCH', g('arch')),
++        one('BUILDDATE', g('builddate')), one('INSTALLDATE', [str(int(time.time()))]),
++        one('PACKAGER', g('packager')), one('SIZE', g('size')), one('GROUPS', g('group')),
++        one('REASON', ['1'] if reason else []), one('LICENSE', g('license')),
++        one('VALIDATION', ['pgp' if signed else 'none']), one('REPLACES', g('replaces')), one('DEPENDS', g('depend')),
++        one('OPTDEPENDS', g('optdepend')), one('CONFLICTS', g('conflict')),
++        one('PROVIDES', g('provides')), one('XDATA', g('xdata'))])
++    listing = one('FILES', files) + one('BACKUP', [f'{b}\t{sums[b]}' for b in backup if b in sums])
++    return desc.encode(), listing.encode()
++
++
++def add_package(root, path, asked, overrides, edits, signed=True):
++    """Returns the folder of the package in the records of pacman."""
++    meta, files, sums, info = {}, [], {}, {}
++    with open_package(path) as tar:
++        for m in tar:
++            m.name = m.name.removeprefix('./').rstrip('/')
++            if '/' not in m.name and m.name.startswith('.'):
++                meta[m.name] = tar.extractfile(m).read()
++                if m.name == '.PKGINFO':
++                    info = pkginfo(meta[m.name])
++                continue
++            assert m.name and '..' not in m.name.split('/'), m.name
++            files.append(m.name + ('/' if m.isdir() else ''))
++            data = tar.extractfile(m).read() if m.isreg() else None
++            if m.name in info.get('backup', []) and data is not None:
++                sums[m.name] = hashlib.md5(data).hexdigest()
++            if m.name in overrides:
++                continue
++            if m.name in edits:
++                data = edits.pop(m.name)(data)
++            root.parents(m.name)
++            root.add(m, data)
++    entry = f'{info["pkgname"][0]}-{info["pkgver"][0]}'
++    where = f'var/lib/pacman/local/{entry}'
++    desc, listing = local_entry(info, info['pkgname'][0] not in asked, files, info.get('backup', []), sums, signed)
++    root.file(where + '/desc', desc)
++    root.file(where + '/files', listing)
++    if '.MTREE' in meta:
++        root.file(where + '/mtree', meta['.MTREE'])
++    if '.INSTALL' in meta:
++        root.file(where + '/install', meta['.INSTALL'])
++    return entry
++
++
++def read_cpio(data):
++    at, out = 0, {}
++    while True:
++        f = [int(data[at + 6 + 8 * i:at + 14 + 8 * i], 16) for i in range(13)]
++        name = data[at + 110:at + 110 + f[11] - 1].decode()
++        if name == 'TRAILER!!!':
++            return out
++        at += 110 + f[11]
++        at += -at % 4
++        out[name] = (f[1], data[at:at + f[6]])
++        at += f[6]
++        at += -at % 4
++
++
++def make_root(root, chosen, asked, base, a):
++    ours = {n.removeprefix('usr/share/agate/root/'): d for n, (mode, d) in base.items()
++            if n.startswith('usr/share/agate/root/') and mode & 0o170000 == 0o100000}
++    links = [('etc/systemd/system/' + x, y) for x, y in ENABLE] + [
++        ('etc/systemd/user/default.target.wants/agate-call.service', '/etc/systemd/user/agate-call.service'),
++        ('etc/systemd/network/99-default.link', '/dev/null'),	# keep the names of the interfaces
++        ('etc/resolv.conf', '../run/systemd/resolve/stub-resolv.conf')]
++    locales = sorted({'en_US.UTF-8', a.lang})
++    layouts = ', '.join(f"('xkb', '{x}')" for x in a.layouts.split(','))
++    ours.update({
++        'etc/fstab': b'LABEL=agate-root  /  ext4  rw,noatime  0 1\n',
++        'etc/locale.conf': f'LANG={a.lang}\n'.encode(),
++        'etc/locale.gen': ''.join(f'{x} UTF-8\n' for x in locales).encode(),
++        'etc/machine-id': os.urandom(16).hex().encode() + b'\n',	# without it systemd asks questions
++        'etc/dconf/db/local.d/00-agate': f"""[org/gnome/desktop/input-sources]
++sources=[{layouts}]
++
++[org/gnome/desktop/a11y/applications]
++screen-keyboard-enabled=true
++
++[org/gnome/desktop/session]
++idle-delay=uint32 120
++
++[org/gnome/settings-daemon/plugins/power]
++sleep-inactive-ac-type='nothing'
++sleep-inactive-battery-type='suspend'
++sleep-inactive-battery-timeout=900
++
++[mobi/phosh/shell]
++enable-suspend=true
++""".encode(),
++        'etc/greetd/config.toml': ours['etc/greetd/config.toml'].replace(b'@USER@', a.user.encode()),
++        'var/lib/agate/user': a.user.encode() + b'\n'})
++
++    user, line = a.user, lambda *x: ':'.join(x).encode() + b'\n'
++    edits = {
++        'etc/passwd': lambda d: d + line(user, 'x', '1000', '1000', user, f'/home/{user}', '/usr/bin/bash'),
++        'etc/group': lambda d: d + line(user, 'x', '1000', ''),
++        'etc/gshadow': lambda d: d + line(user, '!', '', ''),
++        # nobody logs in as root: sudo is for that
++        'etc/shadow': lambda d: re.sub(rb'(?m)^root:[^:]*:', b'root:!:', d) +
++        line(user, a.password_hash, str(int(time.time() // 86400)), '0', '99999', '7', '', '', '')}
++
++    overrides = set(ours) | {x for x, _ in links}
++    order, names = [], in_order(chosen)
++    for n, name in enumerate(names, 1):
++        if sys.stdout.isatty():
++            print(f'\r\033[K   {n}/{len(names)} {name}', end='', flush=True)
++        order.append(add_package(root, chosen[name]['path'], asked, overrides, edits,
++                                 'FILENAME' in chosen[name]))
++    print()
++    if edits:
++        sys.exit('В пакетах нет ' + ', '.join(edits) + ': пришли мне этот вывод')
++    root.file('var/lib/pacman/local/ALPM_DB_VERSION', b'9\n')
++    root.file('var/lib/agate/order', '\n'.join(order).encode() + b'\n')
++    for name, data in ours.items():
++        root.file(name, data, 0o440 if name.startswith('etc/sudoers.d/') else 0o644)
++    for name, target in links:
++        root.link(name, target)
++
++    zone = 'usr/share/zoneinfo/' + a.timezone
++    if zone in root.seen and 'etc/localtime' not in root.seen:
++        root.link('etc/localtime', '/' + zone)
++
++    home = f'home/{user}'
++    root.parents(home + '/x', 0)
++    for path in [p for p, kind in root.seen.items() if p.startswith('etc/skel/') and kind is False]:
++        data = open(os.path.join(root.top, path), 'rb').read()
++        root.file(home + path.removeprefix('etc/skel'), data, 0o644, 1000)
++    if a.ssh_key:
++        root.file(home + '/.ssh/authorized_keys', open(a.ssh_key, 'rb').read(), 0o600, 1000)
++    root.fix += [(home, 0o40700, 1000, 1000)]
++
++    tools = {n: d for n, (mode, d) in base.items() if re.fullmatch(r'(sbin|usr/share/agate/install)/(agate-[\w-]+|bootloader|fbkeyboard)', n)}
++    root.file('usr/local/bin/agate-tool', base['init'][1], 0o755)
++    for name, data in tools.items():
++        name = name.rsplit('/', 1)[1]
++        if name == 'agate-update':	# only for the boot image
++            continue
++        if data == b'/init':
++            root.link('usr/local/bin/' + name, 'agate-tool')
++        else:
++            root.file('usr/local/bin/' + name, data, 0o755)
++    if 'vi' not in chosen and 'vim' in chosen:
++        root.link('usr/local/bin/vi', '/usr/bin/vim')
++    for name in ('dev', 'proc', 'sys', 'run', 'tmp', 'mnt'):	# init needs them before systemd
++        root.parents(name + '/x')
++    for need in ('usr/lib/systemd/systemd', 'usr/bin/bash', 'usr/bin/pacman', 'usr/lib/ld-linux-aarch64.so.1',
++                 'usr/lib/systemd/system/graphical.target', 'usr/lib/systemd/system/getty@.service',
++                 'usr/lib/systemd/system/systemd-resolved.service', 'usr/lib/systemd/system/NetworkManager.service',
++                 'usr/bin/phosh-session', 'usr/bin/phoc', 'usr/bin/greetd', 'etc/pam.d/greetd', 'usr/bin/chvt',
++                 'etc/pam.d/login', 'bin', 'lib'):
++        if need not in root.seen:
++            sys.exit(f'В собранной системе нет {need}: пакеты изменились, пришли мне этот вывод')
++
++
++def unpack(root, chosen, asked):
++    """A folder to build packages in, for the user 1000."""
++    edits = {'etc/passwd': lambda d: d + b'builder:x:1000:1000::/work/home:/usr/bin/bash\n',
++             'etc/group': lambda d: d + b'builder:x:1000:\n'}
++    for name in in_order(chosen):
++        add_package(root, chosen[name]['path'], asked, set(), edits)
++    root.file('var/lib/pacman/local/ALPM_DB_VERSION', b'9\n')
++    for path, mode, uid, gid in root.fix:
++        if mode & 0o170000 != 0o120000:
++            # without the set-user-ID bits; whoever runs this has to be able to remove it
++            os.chmod(os.path.join(root.top, path), mode & 0o777 | (0o700 if mode & 0o040000 else 0o600))
++
++
++# ---------------------------------------------------------------- image
++
++def program(name):
++    path = shutil.which(name) or shutil.which(name, path='/usr/sbin:/sbin:/usr/local/sbin')
++    return path or sys.exit(f'Нужна программа {name}, она в пакете e2fsprogs')
++
++
++def make_image(root, output, tmp):
++    """An ext4 image without root: mke2fs copies the folder, debugfs corrects the owners."""
++    free = 512 << 20
++    size = int(root.blocks * BLOCK * 1.03) + (len(root.seen) * 512) + (192 << 20) + free
++    size = max(size, len(root.seen) * 16384 * 5 // 4)		# an inode for each 16 KiB
++    size += -size % (128 << 20)
++    with open(output, 'wb') as f:
++        f.truncate(size)
++    subprocess.run([program('mke2fs'), '-q', '-F', '-t', 'ext4', '-b', str(BLOCK), '-i', '16384', '-I', '256',
++                    '-m', '1', '-J', 'size=128', '-L', 'agate-root', '-O', '^orphan_file,^metadata_csum_seed',
++                    '-E', 'root_owner=0:0', '-d', root.top, output], check=True)
++
++    def quoted(path):
++        assert '\n' not in path
++        return '"/' + path.replace('"', '""') + '"'
++
++    script = os.path.join(tmp, 'owners')
++    with open(script, 'w', encoding='utf-8', errors='surrogateescape') as f:
++        for path, mode, uid, gid in root.fix:
++            q = quoted(path)
++            f.write(f'sif {q} mode 0{mode:o}\nsif {q} uid {uid}\nsif {q} gid {gid}\n')
++        for n, (path, cap) in enumerate(root.caps):
++            blob = os.path.join(tmp, f'cap{n}')
++            open(blob, 'wb').write(cap)
++            f.write(f'ea_set -f {blob} {quoted(path)} security.capability\n')
++    r = subprocess.run([program('debugfs'), '-w', '-f', script, output],
++                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace')
++    bad = [x for x in r.stdout.splitlines() if x and not x.startswith(('debugfs: ', 'debugfs '))]
++    if r.returncode or bad:
++        sys.exit('debugfs: ' + '\n'.join(bad[:10]))
++    r = subprocess.run([program('e2fsck'), '-fn', output], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
++    if r.returncode:
++        sys.exit('Образ не прошёл проверку e2fsck:\n' + r.stdout[-2000:])
++    return size
++
++
++def fastest():
++    """The mirror that gives the start of a large file soonest."""
++    def rate(url):
++        try:
++            begin, got = time.time(), 0
++            with urllib.request.urlopen(url + '/extra/extra.db', timeout=5) as r:
++                while time.time() - begin < 5 and got < 4 << 20 and (chunk := r.read(1 << 16)):
++                    got += len(chunk)
++            return got / (time.time() - begin), url
++        except (OSError, http.client.HTTPException):
++            return 0, url
++
++    with concurrent.futures.ThreadPoolExecutor(len(MIRRORS)) as pool:
++        speed, url = max(pool.map(rate, MIRRORS))
++    if not speed:
++        sys.exit('Ни одно зеркало не отвечает: проверь интернет')
++    print(f'   зеркало: {url}, {speed / 2**20:.1f} МиБ/с')
++    return url
++
++
++def make_folder(a):
++    os.makedirs(a.cache, exist_ok=True)
++    print('== Arch Linux ARM')
++    mirror = a.mirror or fastest()
++    chosen = choose(database(mirror), ['filesystem', 'archlinuxarm-keyring'] + a.add, [])
++    download(chosen, mirror, a.cache)
++    verify(chosen)
++    print(f'== Распаковываю в {a.unpack}')
++    os.mkdir(a.unpack)
++    os.chmod(a.unpack, 0o755)
++    unpack(Root(a.unpack), chosen, set(a.add))
++
++
++def main():
++    ap = argparse.ArgumentParser()
++    ap.add_argument('boot', nargs='?')
++    ap.add_argument('output', nargs='?')
++    ap.add_argument('--user', default='')
++    ap.add_argument('--password-hash', default='')
++    ap.add_argument('--ssh-key', help='a public key for logging in over Wi-Fi')
++    ap.add_argument('--lang', default='en_US.UTF-8')
++    ap.add_argument('--layouts', default='us,ru')
++    ap.add_argument('--timezone', default='UTC')
++    ap.add_argument('--cache', default='arch-cache')
++    ap.add_argument('--mirror')
++    ap.add_argument('--add', action='append', default=[])
++    ap.add_argument('--local', action='append', default=[], help='a package file that was built here')
++    ap.add_argument('--unpack', metavar='FOLDER', help='only unpack the packages of --add there')
++    a = ap.parse_args()
++    if a.unpack:
++        make_folder(a)
++        return
++    if not a.boot or not a.output:
++        ap.error('BOOT_IMAGE and OUTPUT are needed')
++    if not re.fullmatch(r'[a-z_][a-z0-9_-]{0,30}', a.user) or a.user == 'root':
++        sys.exit(f'Имя {a.user} не подходит: нужны маленькие латинские буквы и цифры')
++    if not re.fullmatch(r'\$6\$[./\w$=]+', a.password_hash):
++        sys.exit('Нет пароля')
++    if not shutil.which('gpg'):
++        sys.exit('Нужна программа gpg: без неё не проверить подписи пакетов')
++    for p in ('mke2fs', 'debugfs', 'e2fsck'):
++        program(p)
++    os.makedirs(a.cache, exist_ok=True)
++    base = read_cpio(gzip.decompress(parse(open(a.boot, 'rb').read())[1][1]))
++    if 'usr/share/agate/install/agate-firstboot' not in base:
++        sys.exit(f'{a.boot}: слишком старый образ, нужен v37.2 или новее')
++
++    print('== Arch Linux ARM')
++    mirror = a.mirror or fastest()
++    packages = database(mirror)
++    local = add_local(packages, a.local)
++    want = WANT + a.add + local
++    chosen = choose(packages, want, NICE)
++    check_libraries(chosen, local)
++    skipped = [n for n in NICE if n not in chosen]
++    if skipped:
++        print('   нет в репозитории, обойдёмся:', ' '.join(skipped))
++    download(chosen, mirror, a.cache)
++    verify(chosen)
++
++    print('== Собираю систему')
++    with tempfile.TemporaryDirectory(dir=os.path.dirname(os.path.abspath(a.output))) as tmp:
++        top = os.path.join(tmp, 'root')
++        os.mkdir(top)
++        os.chmod(top, 0o755)
++        root = Root(top)
++        make_root(root, chosen, set(want) | set(NICE), base, a)
++        print(f'   {len(root.seen)} файлов, {root.blocks * BLOCK / 2**30:.1f} ГиБ. Записываю в образ...')
++        size = make_image(root, a.output + '.part', tmp)
++    os.replace(a.output + '.part', a.output)
++    print(f'== Готово: {a.output}, {size / 2**30:.1f} ГиБ')
++
++
++if __name__ == '__main__':
++    main()
+-- 
+2.43.0
+

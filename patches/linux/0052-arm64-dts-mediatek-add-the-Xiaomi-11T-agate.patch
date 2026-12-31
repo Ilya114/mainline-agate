@@ -1,0 +1,2054 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 31 Dec 2026 18:45:25 +0200
+Subject: [PATCH] arm64: dts: mediatek: add the Xiaomi 11T (agate)
+
+On top of chopin, with the values of the stock tree of agate where they differ.  The supplies that have
+to stay on are named, so that the others and the unused clocks can go off.  What only the vendor kernel
+knows is deleted in -unused.dtsi, the camera is in -camera.dtsi.
+
+- Modem: registers, interrupts, clocks and SIM pins are those of the Reno5 Pro, checked against the
+  stock tree.  It does not start by itself.
+- i2c0 runs at 100 kHz: at 400 kHz the charger detector does not answer.
+- Camera flash: the torch current of the stock tree.  The strobe stays at 50 mA.
+- GPS: gpsdl0 is L1, gpsdl1 is L5, with an amplifier for each band.
+- rotation counts anticlockwise: 270 for the main camera.
+---
+ arch/arm64/boot/dts/mediatek/Makefile         |    2 +
+ .../mediatek/mt6893-xiaomi-agate-camera.dtsi  |  219 +++
+ .../mediatek/mt6893-xiaomi-agate-unused.dtsi  |  212 +++
+ .../boot/dts/mediatek/mt6893-xiaomi-agate.dts | 1557 +++++++++++++++++
+ 4 files changed, 1990 insertions(+)
+ create mode 100644 arch/arm64/boot/dts/mediatek/mt6893-xiaomi-agate-camera.dtsi
+ create mode 100644 arch/arm64/boot/dts/mediatek/mt6893-xiaomi-agate-unused.dtsi
+ create mode 100644 arch/arm64/boot/dts/mediatek/mt6893-xiaomi-agate.dts
+
+diff --git a/arch/arm64/boot/dts/mediatek/Makefile b/arch/arm64/boot/dts/mediatek/Makefile
+index 819767ded..3520baad9 100644
+--- a/arch/arm64/boot/dts/mediatek/Makefile
++++ b/arch/arm64/boot/dts/mediatek/Makefile
+@@ -2,6 +2,7 @@
+ dtb-$(CONFIG_ARCH_MEDIATEK) += mt2712-evb.dtb
+ dtb-$(CONFIG_ARCH_MEDIATEK) += mt6755-evb.dtb
+ dtb-$(CONFIG_ARCH_MEDIATEK) += mt6893-xiaomi-chopin.dtb
++dtb-$(CONFIG_ARCH_MEDIATEK) += mt6893-xiaomi-agate.dtb
+ 
+ # Compile this board's DTB with symbols (-@), i.e. keep the __symbols__ node.
+ #
+@@ -15,6 +16,7 @@ dtb-$(CONFIG_ARCH_MEDIATEK) += mt6893-xiaomi-chopin.dtb
+ #
+ # and then never jumps to the kernel at all.
+ DTC_FLAGS_mt6893-xiaomi-chopin += -@
++DTC_FLAGS_mt6893-xiaomi-agate += -@
+ dtb-$(CONFIG_ARCH_MEDIATEK) += mt6779-evb.dtb
+ dtb-$(CONFIG_ARCH_MEDIATEK) += mt6795-evb.dtb
+ dtb-$(CONFIG_ARCH_MEDIATEK) += mt6795-sony-xperia-m5.dtb
+diff --git a/arch/arm64/boot/dts/mediatek/mt6893-xiaomi-agate-camera.dtsi b/arch/arm64/boot/dts/mediatek/mt6893-xiaomi-agate-camera.dtsi
+new file mode 100644
+index 000000000..1b7f36e1d
+--- /dev/null
++++ b/arch/arm64/boot/dts/mediatek/mt6893-xiaomi-agate-camera.dtsi
+@@ -0,0 +1,219 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * The main camera: a Samsung S5KHM2 on three C-PHY trios.  Its frames go through the receiver
++ * (SENINF) and the first of the simple capture engines (CAMSV) to memory as they come from the
++ * sensor; the image processor of the SoC is not used.
++ *
++ * The blocks are those of mt6885-camera.dtsi of mt6889-mainline.  The capture engine is at the
++ * port that shares its larb with nothing we use, and writes physical addresses: the IOMMU here
++ * is the one of the display, which must not depend on the camera.
++ */
++#include <dt-bindings/clock/mediatek,mt6885-cam.h>
++#include <dt-bindings/media/video-interfaces.h>
++
++/ {
++	agate_cam0_avdd: regulator-cam0-avdd {
++		compatible = "regulator-fixed";
++		regulator-name = "cam0_avdd";
++		regulator-min-microvolt = <2800000>;
++		regulator-max-microvolt = <2800000>;
++		gpio = <&pio 112 GPIO_ACTIVE_HIGH>;
++		enable-active-high;
++	};
++
++	agate_cam0_dvdd: regulator-cam0-dvdd {
++		compatible = "regulator-fixed";
++		regulator-name = "cam0_dvdd";
++		regulator-min-microvolt = <1100000>;
++		regulator-max-microvolt = <1100000>;
++		gpio = <&pio 4 GPIO_ACTIVE_HIGH>;
++		enable-active-high;
++	};
++};
++
++&mt_pmic_vcamio_ldo_reg {
++	regulator-min-microvolt = <1800000>;
++	regulator-max-microvolt = <1800000>;
++};
++
++&pio {
++	agate_cam0_pins: agate-cam0-pins {
++		pins-mclk {
++			pinmux = <(MTK_PIN_NO(149) | 1)>;
++			drive-strength = <4>;
++		};
++	};
++
++	agate_i2c2_pins: agate-i2c2-pins {
++		pins-bus {
++			pinmux = <(MTK_PIN_NO(141) | 1)>, <(MTK_PIN_NO(142) | 1)>;
++		};
++	};
++};
++
++&spm {
++	/* The camera hangs on it with a larb and does not answer without its clock. */
++	power-domain@f {
++		reg = <MT6893_POWER_DOMAIN_MDP>;
++		clocks = <&topckgen CLK_TOP_MDP_SEL>;
++		clock-names = "mdp";
++		mediatek,infracfg = <&infracfg_ao>;
++		#address-cells = <1>;
++		#size-cells = <0>;
++		#power-domain-cells = <1>;
++
++		power-domain@13 {
++			reg = <MT6893_POWER_DOMAIN_CAM>;
++			clocks = <&topckgen CLK_TOP_CAM_SEL>;
++			clock-names = "cam";
++			mediatek,infracfg = <&infracfg_ao>;
++			#power-domain-cells = <0>;
++		};
++	};
++};
++
++&i2c2 {
++	pinctrl-names = "default";
++	pinctrl-0 = <&agate_i2c2_pins>;
++	clocks = <&imp_iic_wrap_s 1>, <&infracfg_ao 73>;
++	status = "okay";
++
++	/* the vendor nodes at the same addresses */
++	camera_eeprom0@51 { status = "disabled"; };
++	camera_main@10 { status = "disabled"; };
++	camera_main_eeprom@51 { status = "disabled"; };
++	camera_main_af@0c { status = "disabled"; };
++
++	agate_cam0_lens: camera-lens@c {
++		compatible = "dongwoon,dw9800k";	/* DW9800VAF for the vendor */
++		reg = <0x0c>;
++		vdd-supply = <&agate_vtp>;
++		vddio-supply = <&mt_pmic_vcamio_ldo_reg>;	/* pulls up the bus */
++		dongwoon,sac-mode = <2>;
++		dongwoon,vcm-prescale = <0x7c>;
++	};
++
++	image-sensor@10 {
++		compatible = "samsung,s5khm2";
++		reg = <0x10>;
++		pinctrl-names = "default";
++		pinctrl-0 = <&agate_cam0_pins>;
++		clocks = <&topckgen CLK_TOP_CAMTG_SEL>;
++		assigned-clocks = <&topckgen CLK_TOP_CAMTG_SEL>;
++		assigned-clock-parents = <&topckgen CLK_TOP_UNIVPLL_192M_D8>;
++		reset-gpios = <&pio 145 GPIO_ACTIVE_LOW>;
++		vdda-supply = <&agate_cam0_avdd>;
++		vddd-supply = <&agate_cam0_dvdd>;
++		vddio-supply = <&mt_pmic_vcamio_ldo_reg>;
++		lens-focus = <&agate_cam0_lens>;
++		orientation = <1>;
++		rotation = <270>;
++
++		port {
++			agate_cam0_out: endpoint {
++				bus-type = <MEDIA_BUS_TYPE_CSI2_CPHY>;
++				data-lanes = <1 2 3>;
++				link-frequencies = /bits/ 64 <574560000 448875000 650370000>;
++				remote-endpoint = <&agate_seninf_in>;
++			};
++		};
++	};
++};
++
++&camsys {
++	compatible = "mediatek,mt6885-camsys";
++	reg = <0x0 0x1a000000 0x0 0x1000>, <0x0 0x1f000000 0x0 0x1000>;
++	reg-names = "cam", "mdp";
++	power-domains = <&spm MT6893_POWER_DOMAIN_CAM>;
++	/delete-property/ clocks;
++	/delete-property/ clock-names;
++	assigned-clocks = <&topckgen CLK_TOP_CAM_SEL>;
++	assigned-clock-parents = <&topckgen CLK_TOP_UNIVPLL_D4_D2>;
++};
++
++/ {
++	/*
++	 * Receiver and delays are from the vendor user space: libcameracustom has the main camera
++	 * on receiver 3 (front 0, macro 2, wide 1), libcam.halsensor the delays.  The node covers
++	 * all four so that mtk_seninf6s.csi_port can select another one.
++	 */
++	agate_csi_rx: phy@11c80000 {
++		compatible = "mediatek,mt6885-csi-rx";
++		reg = <0x0 0x11c80000 0x0 0x10000>;
++		#phy-cells = <1>;
++		phy-type = <PHY_TYPE_CPHY>;
++		mediatek,csi-port = "3";
++		num-lanes = <3>;
++		cphy_settle_delay_dt = <0x27>;
++		settle_delay_ck = <0x13>;
++		hs_trail_parameter = <0x30>;
++	};
++
++	agate_seninf: seninf@1a004000 {
++		compatible = "mediatek,mt6893-seninf-core";
++		reg = <0x0 0x1a004000 0x0 0xa000>;
++		reg-names = "base";
++		power-domains = <&spm MT6893_POWER_DOMAIN_CAM>;
++		clocks = <&camsys CLK_CAM_M_SENINF>,
++			 <&topckgen CLK_TOP_SENINF_SEL>, <&topckgen CLK_TOP_SENINF1_SEL>,
++			 <&topckgen CLK_TOP_SENINF2_SEL>, <&topckgen CLK_TOP_SENINF3_SEL>,
++			 <&topckgen CLK_TOP_CAMTM_SEL>;
++		clock-names = "CAMSYS_SENINF_CGPDN", "TOP_MUX_SENINF", "TOP_MUX_SENINF1",
++			      "TOP_MUX_SENINF2", "TOP_MUX_SENINF3", "TOP_CAMTM";
++		assigned-clocks = <&topckgen CLK_TOP_SENINF_SEL>, <&topckgen CLK_TOP_SENINF1_SEL>,
++				  <&topckgen CLK_TOP_SENINF2_SEL>, <&topckgen CLK_TOP_SENINF3_SEL>;
++		assigned-clock-parents = <&topckgen CLK_TOP_UNIVPLL_D4_D2>,
++					 <&topckgen CLK_TOP_UNIVPLL_D4_D2>,
++					 <&topckgen CLK_TOP_UNIVPLL_D4_D2>,
++					 <&topckgen CLK_TOP_UNIVPLL_D4_D2>;
++
++		seninf-csi3 {
++			compatible = "mediatek,mt6885-seninf";
++			mediatek,csi-port = "3";
++			phys = <&agate_csi_rx PHY_TYPE_CPHY>;
++			phy-names = "csi3";
++
++			ports {
++				#address-cells = <1>;
++				#size-cells = <0>;
++
++				port@0 {
++					reg = <0>;
++					agate_seninf_in: endpoint {
++						bus-type = <MEDIA_BUS_TYPE_CSI2_CPHY>;
++						data-lanes = <1 2 3>;
++						remote-endpoint = <&agate_cam0_out>;
++					};
++				};
++
++				port@1 {
++					reg = <1>;
++					agate_seninf_out: endpoint {
++						remote-endpoint = <&agate_camsv_in>;
++					};
++				};
++			};
++		};
++	};
++
++	camsv@1a090000 {
++		compatible = "mediatek,mt6893-camsv";
++		reg = <0x0 0x1a090000 0x0 0x1000>, <0x0 0x1a002000 0x0 0x1000>;
++		reg-names = "camsv", "larb";
++		interrupts = <GIC_SPI 323 IRQ_TYPE_LEVEL_HIGH>;
++		power-domains = <&spm MT6893_POWER_DOMAIN_CAM>;
++		clocks = <&camsys CLK_CAM_M_CAM>, <&camsys CLK_CAM_M_CAMTG>,
++			 <&camsys CLK_CAM_M_CAMSV0>, <&camsys CLK_CAM_M_LARB14>,
++			 <&topckgen CLK_TOP_CAMTM_SEL>;
++		clock-names = "CAMSYS_CAM_CGPDN", "CAMSYS_CAMTG_CGPDN",
++			      "CAMSYS_CAMSV0_CGPDN", "CAMSYS_LARB_CGPDN",
++			      "TOPCKGEN_TOP_MUX_CAMTM";
++		mediatek,cammux-id = <3>;
++
++		port {
++			agate_camsv_in: endpoint {
++				remote-endpoint = <&agate_seninf_out>;
++			};
++		};
++	};
++};
+diff --git a/arch/arm64/boot/dts/mediatek/mt6893-xiaomi-agate-unused.dtsi b/arch/arm64/boot/dts/mediatek/mt6893-xiaomi-agate-unused.dtsi
+new file mode 100644
+index 000000000..6ab6cbd23
+--- /dev/null
++++ b/arch/arm64/boot/dts/mediatek/mt6893-xiaomi-agate-unused.dtsi
+@@ -0,0 +1,212 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * What the trees of the SoC and of chopin describe for the vendor kernel only: no driver
++ * here knows these nodes, nothing refers to them and they use no clock, power domain or
++ * supply.  Those of the cameras, NFC and the fingerprint reader stay for later.
++ */
++/ {
++	/delete-node/ accdet;
++	/delete-node/ aes_top0@10016000;
++	/delete-node/ ap_ccif1@1020b000;
++	/delete-node/ ap_ccif2@1023c000;
++	/delete-node/ ap_ccif3@1023e000;
++	/delete-node/ ap_ccif4@1024c000;
++	/delete-node/ ap_ccif5@1025c000;
++	/delete-node/ apcldmain@1021f000;
++	/delete-node/ apcldmain_ao@10014000;
++	/delete-node/ apcldmamisc@1021b800;
++	/delete-node/ apcldmamisc@1021bc00;
++	/delete-node/ apcldmamisc_ao@10014800;
++	/delete-node/ apcldmamisc_ao@10014c00;
++	/delete-node/ apcldmaout@1021b400;
++	/delete-node/ apcldmaout_ao@10014400;
++	/delete-node/ apusys_devapc@19064000;
++	/delete-node/ apusys_mnoc@1906e000;
++	/delete-node/ atf_logger;
++	/delete-node/ axi2acp_sub_common@10256000;
++	/delete-node/ bpi_bsi_slv0@1021e000;
++	/delete-node/ bpi_bsi_slv1@1021f000;
++	/delete-node/ bpi_bsi_slv2@10225000;
++	/delete-node/ bus_dbg@10208000;
++	/delete-node/ bus_tracer@0d040000;
++	/delete-node/ cache_parity;
++	/delete-node/ charger;
++	/delete-node/ chipid@08000000;
++	/delete-node/ chopin_battery_gauge;
++	/delete-node/ cp_qc30;
++	/delete-node/ cpumssv;
++	/delete-node/ dbg_ao@0d000000;
++	/delete-node/ dbg_cti@0d020000;
++	/delete-node/ dbg_dem@0d0a0000;
++	/delete-node/ dbg_etr@0d030000;
++	/delete-node/ dbg_mdsys1@0d100000;
++	/delete-node/ dbgtop@1000d000;
++	/delete-node/ devapc_ao_infra_peri@1000e000;
++	/delete-node/ devapc_ao_infra_peri@10022000;
++	/delete-node/ devapc_ao_infra_peri@10023000;
++	/delete-node/ devapc_ao_infra_peri@10024000;
++	/delete-node/ devapc_ao_infra_peri@10025000;
++	/delete-node/ devapc_ao_infra_peri_debug1@10023000;
++	/delete-node/ devapc_ao_infra_peri_debug2@10025000;
++	/delete-node/ devapc_ao_infra_peri_debug3@1002b000;
++	/delete-node/ devapc_ao_infra_peri_debug4@1002e000;
++	/delete-node/ devapc_ao_md@10019000;
++	/delete-node/ devapc_ao_mm@1001c000;
++	/delete-node/ devapc_mpu_ao@10015000;
++	/delete-node/ device_mpu_acp@1030d000;
++	/delete-node/ device_mpu_low@1021a000;
++	/delete-node/ device_mpu_sub@1021b000;
++	/delete-node/ dfd_cache;
++	/delete-node/ disp_leds;
++	/delete-node/ dramc@10230000;
++	/delete-node/ dramc_ch0_rsv@10236000;
++	/delete-node/ dramc_ch0_rsv@10238000;
++	/delete-node/ dramc_ch0_rsv@1023a000;
++	/delete-node/ dramc_ch0_top0@10230000;
++	/delete-node/ dramc_ch0_top1@10232000;
++	/delete-node/ dramc_ch0_top2@10234000;
++	/delete-node/ dramc_ch1_rsv@10246000;
++	/delete-node/ dramc_ch1_rsv@10248000;
++	/delete-node/ dramc_ch1_rsv@1024a000;
++	/delete-node/ dramc_ch1_rsv@10256000;
++	/delete-node/ dramc_ch1_rsv@10258000;
++	/delete-node/ dramc_ch1_rsv@1025a000;
++	/delete-node/ dramc_ch1_rsv@10266000;
++	/delete-node/ dramc_ch1_rsv@10268000;
++	/delete-node/ dramc_ch1_rsv@1026a000;
++	/delete-node/ dramc_ch1_rsv@10900000;
++	/delete-node/ dramc_ch1_rsv@10940000;
++	/delete-node/ dramc_ch1_rsv@10a00000;
++	/delete-node/ dramc_ch1_rsv@10a40000;
++	/delete-node/ dramc_ch1_top0@10240000;
++	/delete-node/ dramc_ch1_top0@10250000;
++	/delete-node/ dramc_ch1_top0@10260000;
++	/delete-node/ dramc_ch1_top1@10242000;
++	/delete-node/ dramc_ch1_top1@10252000;
++	/delete-node/ dramc_ch1_top1@10262000;
++	/delete-node/ dramc_ch1_top2@10244000;
++	/delete-node/ dramc_ch1_top2@10254000;
++	/delete-node/ dramc_ch1_top2@10264000;
++	/delete-node/ dsu-pmu-0;
++	/delete-node/ dvfsp@10227000;
++	/delete-node/ emiisu;
++	/delete-node/ emimpu@10226000;
++	/delete-node/ fhctl-new@1000ce00;
++	/delete-node/ flashlight_core;
++	/delete-node/ flashlights_mt6360;
++	/delete-node/ g3d_secure_reg@13fbc000;
++	/delete-node/ gamekey;
++	/delete-node/ gauge_timer;
++	/delete-node/ gic500@0c000000;
++	/delete-node/ gic_cpu@0c400000;
++	/delete-node/ infra_bcrm@10215000;
++	/delete-node/ infra_device_mpu@1021a000;
++	/delete-node/ infra_device_mpu@1021b000;
++	/delete-node/ infra_device_mpu@1021d000;
++	/delete-node/ infra_device_mpu@1021e000;
++	/delete-node/ infra_device_mpu@10225000;
++	/delete-node/ infra_mbist@1020d000;
++	/delete-node/ infra_md@1021d000;
++	/delete-node/ infraao_scp_0@10500000;
++	/delete-node/ infraao_scp_1@107fb000;
++	/delete-node/ infraao_scp_2@107fc000;
++	/delete-node/ infraao_scp_3@107fd000;
++	/delete-node/ infraao_scp_4@107fe000;
++	/delete-node/ infraao_scp_5@107ff000;
++	/delete-node/ infracfg_ao_mem@10002000;
++	/delete-node/ infracfg_mem@1021c000;
++	/delete-node/ inlinerot@14126000;
++	/delete-node/ irtx_pwm;
++	/delete-node/ lk_charger;
++	/delete-node/ m4u@1411d000;
++	/delete-node/ m4u@1411e000;
++	/delete-node/ m4u@19011000;
++	/delete-node/ m4u@19012000;
++	/delete-node/ m4u@19013000;
++	/delete-node/ m4u@19014000;
++	/delete-node/ m4u@19016000;
++	/delete-node/ m4u@19017000;
++	/delete-node/ m4u@19018000;
++	/delete-node/ m4u@19019000;
++	/delete-node/ m4u@1f028000;
++	/delete-node/ m4u@1f029000;
++	/delete-node/ m4u@1f02a000;
++	/delete-node/ m4u@1f02b000;
++	/delete-node/ mbist@17060000;
++	/delete-node/ mbist@17860000;
++	/delete-node/ mbist_ao@10013000;
++	/delete-node/ mcucfg_mp0_counter;
++	/delete-node/ md1_sim1_hot_plug_eint;
++	/delete-node/ md1_sim2_hot_plug_eint;
++	/delete-node/ md2md_md1_ccif0@10211000;
++	/delete-node/ md2md_md2_ccif0@10213000;
++	/delete-node/ md_ccif1@1020c000;
++	/delete-node/ md_ccif2@1023d000;
++	/delete-node/ md_ccif3@1023f000;
++	/delete-node/ md_ccif4@1024d000;
++	/delete-node/ md_ccif4@1024e000;
++	/delete-node/ md_ccif5@1025d000;
++	/delete-node/ mdcldmain@1021c000;
++	/delete-node/ mdp_hdr4@14011000;
++	/delete-node/ mdp_hdr5@14111000;
++	/delete-node/ mdp_rdma4@1400f000;
++	/delete-node/ mdp_rdma5@1410f000;
++	/delete-node/ mdp_rsz4@14012000;
++	/delete-node/ mdp_rsz5@14112000;
++	/delete-node/ mdp_tdshp4@14013000;
++	/delete-node/ mdp_tdshp5@14113000;
++	/delete-node/ mm_vpu_m0_sub_common@10254000;
++	/delete-node/ mm_vpu_m0_sub_common@1025e000;
++	/delete-node/ mm_vpu_m0_sub_common@10309000;
++	/delete-node/ mm_vpu_m1_sub_common@10255000;
++	/delete-node/ mm_vpu_m1_sub_common@1025f000;
++	/delete-node/ mm_vpu_m1_sub_common@1030a000;
++	/delete-node/ mm_vpu_m1_sub_common@1030b000;
++	/delete-node/ mm_vpu_m1_sub_common@1030c000;
++	/delete-node/ mm_vpu_m1_sub_common@1030d000;
++	/delete-node/ mobicore;
++	/delete-node/ modem_temp_share@10018000;
++	/delete-node/ mrdump_ext_rst;
++	/delete-node/ msdc0_top@11f50000;
++	/delete-node/ msdc1_top@11e10000;
++	/delete-node/ mt6315_them_intr;
++	/delete-node/ mt6359_gauge;
++	/delete-node/ mt6360_pmu_eint;
++	/delete-node/ mt_charger;
++	/delete-node/ mt_cpufreq;
++	/delete-node/ nebula;
++	/delete-node/ pd_adapter;
++	/delete-node/ pmic_clock_buffer_ctrl;
++	/delete-node/ pseudo_m4u-misc-disp;
++	/delete-node/ ptp3;
++	/delete-node/ pwmleds;
++	/delete-node/ pwrap_mpu@10026000;
++	/delete-node/ rt-pd-manager;
++	/delete-node/ scp-start;
++	/delete-node/ security_ao@1001a000;
++	/delete-node/ sensor-hub;
++	/delete-node/ slbc;
++	/delete-node/ sleep_reg_md@1000f000;
++	/delete-node/ sleep_sram@1001e000;
++	/delete-node/ sleep_sram@1001f000;
++	/delete-node/ sleep_sram@10020000;
++	/delete-node/ sleep_sram@10021000;
++	/delete-node/ smart_pa;
++	/delete-node/ spmi_mpu@10027000;
++	/delete-node/ sramrom@10214000;
++	/delete-node/ srclken@10006500;
++	/delete-node/ ssusb_ip_sleep;
++	/delete-node/ sub_infra_bcrm@10216000;
++	/delete-node/ tcpc_pd;
++	/delete-node/ tee_sanity;
++	/delete-node/ topckgen_ao@1001b000;
++	/delete-node/ topmisc@10011000;
++	/delete-node/ trusty;
++	/delete-node/ type_c_port0;
++	/delete-node/ upower;
++	/delete-node/ usb_boost_manager;
++	/delete-node/ usbpd_pm;
++	/delete-node/ utos;
++	/delete-node/ utos_tester;
++	/delete-node/ xiaomi_touch;
++};
+diff --git a/arch/arm64/boot/dts/mediatek/mt6893-xiaomi-agate.dts b/arch/arm64/boot/dts/mediatek/mt6893-xiaomi-agate.dts
+new file mode 100644
+index 000000000..a5ec57830
+--- /dev/null
++++ b/arch/arm64/boot/dts/mediatek/mt6893-xiaomi-agate.dts
+@@ -0,0 +1,1557 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Xiaomi 11T (agate), MT6893.
++ *
++ * Bring-up stage 1: boot log, UFS and a USB serial console.  The chopin tree is
++ * the only complete MT6893 description at hand, so this file starts from it and
++ * takes away everything that is specific to that board or not needed yet.
++ * Values that differ come from the agate stock tree (V816.0.19.0.UKWEUXM).
++ */
++#include "mt6893-xiaomi-chopin.dts"
++#include <dt-bindings/leds/common.h>
++#include <dt-bindings/clock/mediatek,mt6893-clk.h>
++#include <dt-bindings/gpio/gpio.h>
++#include <dt-bindings/interrupt-controller/arm-gic.h>
++#include <dt-bindings/interrupt-controller/irq.h>
++#include <dt-bindings/memory/mediatek,mt6893-memory-port.h>
++#include <dt-bindings/phy/phy.h>
++#include <dt-bindings/power/mediatek,mt6893-power.h>
++#include <dt-bindings/pinctrl/mt65xx.h>
++#include <dt-bindings/usb/pd.h>
++
++/ {
++	model = "Xiaomi 11T";
++	compatible = "xiaomi,agate", "mediatek,mt6893", "mediatek,MT6893";
++
++	/* points at a carve-out node that is not in this tree */
++	/delete-node/ debug-kinfo;
++};
++
++&chosen {
++	/* LK tells the real ramdisk size; these are one chopin boot frozen in time. */
++	/delete-property/ linux,initrd-start;
++	/delete-property/ linux,initrd-end;
++
++	/* chopin's buffer; on agate this address is ordinary memory */
++	/delete-node/ framebuffer@78e0c000;
++};
++
++/*
++ * The static carve-outs are chopin's.  arch/arm64/kernel/setup.c takes agate's
++ * from the bootloader (CONFIG_MACH_XIAOMI_AGATE).
++ */
++&reserved_memory {
++	/delete-node/ mblock-31-DPM-reserved;
++	/delete-node/ mblock-30-mediatek,reserve-memory-adsp;
++	/delete-node/ mblock-29-ap_md_c_smem;
++	/delete-node/ mblock-28-ap_md_nc_smem;
++	/delete-node/ mblock-27-md_mem_usage;
++	/delete-node/ mblock-26-md_mem_usage;
++	/delete-node/ chopin-md-usage-gap;
++	/delete-node/ mblock-25-md_mem_usage;
++	/delete-node/ mblock-24-md_mem_usage;
++	/delete-node/ mblock-23-ccci_tag_mem;
++	/delete-node/ mblock-22-SCP-reserved;
++	/delete-node/ mblock-21-SPM-reserved;
++	/delete-node/ mblock-20-vpu_binary;
++	/delete-node/ mblock-19-framebuffer;
++	/delete-node/ mblock-18-minirdump;
++	/delete-node/ mblock-17-pstore;
++	/delete-node/ mblock-16-aee_debug_kinfo;
++	/delete-node/ mblock-15-PICACHU;
++	/delete-node/ mblock-14-MCUPM-reserved;
++	/delete-node/ mblock-13-tee-shm;
++	/delete-node/ mblock-12-tee-reserved;
++	/delete-node/ mblock-11-SSPM-reserved;
++	/delete-node/ mblock-10-tee-secmem;
++	/delete-node/ mblock-9-atf-log-reserved;
++	/delete-node/ mblock-8-atf-ramdump-reserved;
++	/delete-node/ mblock-7-atf-reserved;
++	/delete-node/ mblock-6-log_store;
++	/delete-node/ mblock-5-gz-log;
++	/delete-node/ mblock-4-gz;
++	/delete-node/ mblock-3-emi_mbist_buf;
++	/delete-node/ mblock-2-dramc-rk1;
++	/delete-node/ mblock-1-dramc-rk0;
++	/delete-node/ reserve-memory-dram_r1_dummy_read;
++	/delete-node/ reserve-memory-dram_r0_dummy_read;
++	/delete-node/ reserve-memory-ssmr;
++	/delete-node/ zmc-default;
++	/delete-node/ ion-carveout-heap;
++	/delete-node/ gps-reserve-memory;
++	/delete-node/ soter-shared-mem;
++	/delete-node/ reserve-memory-adsp_share;
++};
++
++/* The UFS part runs from a 2.5 V vemc on this board. */
++&ufs_fixed_vcc {
++	regulator-min-microvolt = <2500000>;
++	regulator-max-microvolt = <2500000>;
++};
++
++/* The vendor tree also names the clock of the crypto engine; the driver turns that on. */
++&ufshci {
++	clocks = <&infracfg_ao CLK_INFRA_AO_UFS>,
++		 <&topckgen CLK_TOP_UFS_SEL>,
++		 <&infracfg_ao CLK_INFRA_AO_AES>;
++	clock-names = "ufs", "ufs_sel", "ufs_crypto";
++	freq-table-hz = <0 0>, <0 0>, <0 0>;
++};
++
++/* Display: the panel is a different one (command mode, k11t_42_02_0a), see the end. */
++&disp_pwm { status = "disabled"; };
++&disp_ovl0 { status = "disabled"; };
++&disp_ovl0_2l { status = "disabled"; };
++&disp_rdma0 { status = "disabled"; };
++&disp_wdma0 { status = "disabled"; };
++&disp_color0 { status = "disabled"; };
++&disp_ccorr0 { status = "disabled"; };
++&disp_aal0 { status = "disabled"; };
++&disp_gamma0 { status = "disabled"; };
++&disp_dither0 { status = "disabled"; };
++&disp_postmask0 { status = "disabled"; };
++&dsi0 { status = "disabled"; };
++&disp_mutex0 { status = "disabled"; };
++&disp_dsc_wrap { status = "disabled"; };
++&dispsys_config { status = "disabled"; };
++&mipi_tx_config0 { status = "disabled"; };
++&gce_mbox { status = "disabled"; };
++&gce_mbox_m { status = "disabled"; };
++
++/*
++ * CPU voltage and frequency scaling.  The registers and supplies are those of the
++ * chopin.  LK leaves the Cortex-A78 at 730 MHz and 0.65 V, the Cortex-A55 at
++ * 1.79 GHz and 1.0 V.
++ *
++ * SVS lowers the voltages chip by chip and stays off.  So does the scaling of the
++ * CCI, which shares its supply with the Cortex-A55: with it off, the driver never
++ * lowers that supply below what LK set.
++ */
++&svs { status = "disabled"; };
++&cci { status = "disabled"; };
++&dvfsrc { status = "disabled"; };
++
++/*
++ * CPU speeds: three groups of cores, from the tables that Xiaomi published for this phone
++ * (branch agate-u-oss, cpufreq_v1/src/mach/mt6893).  The voltages are factory values for
++ * every chip.  3.0 GHz is for chips sorted for it, like this one ("segment = 0x40" in the
++ * log of LK); user space allows it once a test has passed.
++ *
++ * The groups of Cortex-A78 share their supplies: the regulator framework gives them the
++ * higher one of both requests.
++ */
++/ {
++	agate_cpu_little_opp: opp-table-cpu-little {
++		compatible = "operating-points-v2";
++		opp-shared;
++		phandle = <0x1020>;
++
++		opp-500000000 { opp-hz = /bits/ 64 <500000000>; opp-microvolt = <650000>; };
++		opp-600000000 { opp-hz = /bits/ 64 <600000000>; opp-microvolt = <650000>; };
++		opp-675000000 { opp-hz = /bits/ 64 <675000000>; opp-microvolt = <668750>; };
++		opp-750000000 { opp-hz = /bits/ 64 <750000000>; opp-microvolt = <687500>; };
++		opp-850000000 { opp-hz = /bits/ 64 <850000000>; opp-microvolt = <712500>; };
++		opp-925000000 { opp-hz = /bits/ 64 <925000000>; opp-microvolt = <731250>; };
++		opp-1000000000 { opp-hz = /bits/ 64 <1000000000>; opp-microvolt = <750000>; };
++		opp-1075000000 { opp-hz = /bits/ 64 <1075000000>; opp-microvolt = <768750>; };
++		opp-1250000000 { opp-hz = /bits/ 64 <1250000000>; opp-microvolt = <812500>; };
++		opp-1350000000 { opp-hz = /bits/ 64 <1350000000>; opp-microvolt = <837500>; };
++		opp-1450000000 { opp-hz = /bits/ 64 <1450000000>; opp-microvolt = <862500>; };
++		opp-1525000000 { opp-hz = /bits/ 64 <1525000000>; opp-microvolt = <881250>; };
++		opp-1625000000 { opp-hz = /bits/ 64 <1625000000>; opp-microvolt = <906250>; };
++		opp-1725000000 { opp-hz = /bits/ 64 <1725000000>; opp-microvolt = <931250>; };
++		opp-1800000000 { opp-hz = /bits/ 64 <1800000000>; opp-microvolt = <950000>; };
++		opp-2000000000 { opp-hz = /bits/ 64 <2000000000>; opp-microvolt = <1000000>; };
++	};
++
++	agate_cpu_mid_opp: opp-table-cpu-mid {
++		compatible = "operating-points-v2";
++		opp-shared;
++		phandle = <0x1021>;
++
++		opp-437000000 { opp-hz = /bits/ 64 <437000000>; opp-microvolt = <650000>; };
++		opp-700000000 { opp-hz = /bits/ 64 <700000000>; opp-microvolt = <650000>; };
++		opp-902000000 { opp-hz = /bits/ 64 <902000000>; opp-microvolt = <693750>; };
++		opp-1046000000 { opp-hz = /bits/ 64 <1046000000>; opp-microvolt = <725000>; };
++		opp-1162000000 { opp-hz = /bits/ 64 <1162000000>; opp-microvolt = <750000>; };
++		opp-1335000000 { opp-hz = /bits/ 64 <1335000000>; opp-microvolt = <787500>; };
++		opp-1451000000 { opp-hz = /bits/ 64 <1451000000>; opp-microvolt = <812500>; };
++		opp-1537000000 { opp-hz = /bits/ 64 <1537000000>; opp-microvolt = <831250>; };
++		opp-1624000000 { opp-hz = /bits/ 64 <1624000000>; opp-microvolt = <843750>; };
++		opp-1740000000 { opp-hz = /bits/ 64 <1740000000>; opp-microvolt = <868750>; };
++		opp-1855000000 { opp-hz = /bits/ 64 <1855000000>; opp-microvolt = <893750>; };
++		opp-1985000000 { opp-hz = /bits/ 64 <1985000000>; opp-microvolt = <925000>; };
++		opp-2200000000 { opp-hz = /bits/ 64 <2200000000>; opp-microvolt = <981250>; };
++		opp-2354000000 { opp-hz = /bits/ 64 <2354000000>; opp-microvolt = <1000000>; };
++		opp-2507000000 { opp-hz = /bits/ 64 <2507000000>; opp-microvolt = <1031250>; };
++		opp-2600000000 { opp-hz = /bits/ 64 <2600000000>; opp-microvolt = <1050000>; };
++	};
++
++	agate_cpu_prime_opp: opp-table-cpu-prime {
++		compatible = "operating-points-v2";
++		opp-shared;
++		phandle = <0x1022>;
++
++		opp-659000000 { opp-hz = /bits/ 64 <659000000>; opp-microvolt = <650000>; };
++		opp-921000000 { opp-hz = /bits/ 64 <921000000>; opp-microvolt = <693750>; };
++		opp-1108000000 { opp-hz = /bits/ 64 <1108000000>; opp-microvolt = <725000>; };
++		opp-1258000000 { opp-hz = /bits/ 64 <1258000000>; opp-microvolt = <750000>; };
++		opp-1370000000 { opp-hz = /bits/ 64 <1370000000>; opp-microvolt = <768750>; };
++		opp-1482000000 { opp-hz = /bits/ 64 <1482000000>; opp-microvolt = <787500>; };
++		opp-1632000000 { opp-hz = /bits/ 64 <1632000000>; opp-microvolt = <812500>; };
++		opp-1820000000 { opp-hz = /bits/ 64 <1820000000>; opp-microvolt = <843750>; };
++		opp-1998000000 { opp-hz = /bits/ 64 <1998000000>; opp-microvolt = <875000>; };
++		opp-2141000000 { opp-hz = /bits/ 64 <2141000000>; opp-microvolt = <900000>; };
++		opp-2284000000 { opp-hz = /bits/ 64 <2284000000>; opp-microvolt = <925000>; };
++		opp-2463000000 { opp-hz = /bits/ 64 <2463000000>; opp-microvolt = <956250>; };
++		opp-2600000000 { opp-hz = /bits/ 64 <2600000000>; opp-microvolt = <981250>; };
++		opp-2713000000 { opp-hz = /bits/ 64 <2713000000>; opp-microvolt = <1000000>; };
++		opp-2892000000 { opp-hz = /bits/ 64 <2892000000>; opp-microvolt = <1031250>; };
++		opp-3000000000 { opp-hz = /bits/ 64 <3000000000>; opp-microvolt = <1050000>; };
++	};
++};
++
++/*
++ * Capacity: 241, 917 and 1024 at the highest speed, which the vendor measured
++ * (upower_v2), divided by that speed.  The power coefficients are from its tree.
++ */
++&cpu0 {
++	clocks = <&mcusys 4>, <&mcusys 7>;
++	operating-points-v2 = <&agate_cpu_little_opp>;
++	capacity-dmips-mhz = <350>;
++	dynamic-power-coefficient = <85>;
++};
++&cpu1 {
++	clocks = <&mcusys 4>, <&mcusys 7>;
++	operating-points-v2 = <&agate_cpu_little_opp>;
++	capacity-dmips-mhz = <350>;
++	dynamic-power-coefficient = <85>;
++};
++&cpu2 {
++	clocks = <&mcusys 4>, <&mcusys 7>;
++	operating-points-v2 = <&agate_cpu_little_opp>;
++	capacity-dmips-mhz = <350>;
++	dynamic-power-coefficient = <85>;
++};
++&cpu3 {
++	clocks = <&mcusys 4>, <&mcusys 7>;
++	operating-points-v2 = <&agate_cpu_little_opp>;
++	capacity-dmips-mhz = <350>;
++	dynamic-power-coefficient = <85>;
++};
++&cpu4 {
++	clocks = <&mcusys 5>, <&mcusys 8>;
++	operating-points-v2 = <&agate_cpu_mid_opp>;
++	capacity-dmips-mhz = <1024>;
++	dynamic-power-coefficient = <275>;
++};
++&cpu5 {
++	clocks = <&mcusys 5>, <&mcusys 8>;
++	operating-points-v2 = <&agate_cpu_mid_opp>;
++	capacity-dmips-mhz = <1024>;
++	dynamic-power-coefficient = <275>;
++};
++&cpu6 {
++	clocks = <&mcusys 5>, <&mcusys 8>;
++	operating-points-v2 = <&agate_cpu_mid_opp>;
++	capacity-dmips-mhz = <1024>;
++	dynamic-power-coefficient = <275>;
++};
++&cpu7 {
++	clocks = <&mcusys 6>, <&mcusys 9>;
++	operating-points-v2 = <&agate_cpu_prime_opp>;
++	capacity-dmips-mhz = <991>;
++	dynamic-power-coefficient = <275>;
++};
++
++/*
++ * Heat of the fast cores.  The target is that of the vendor's "adaptive thermal
++ * management".  The power_allocator governor slows down no more than needed for it.
++ * 2 W for the four of them is what the phone holds for minutes at 80 to 84 C.
++ */
++&thermal_zones {
++	cpu-big0-thermal {
++		sustainable-power = <2000>;
++
++		trips {
++			/delete-node/ trip-alert;
++			/delete-node/ trip-hot-passive;
++			/delete-node/ trip-max-passive;
++
++			trip-switch-on { temperature = <72000>; hysteresis = <2000>; type = "passive"; };
++			agate_big0_target: trip-target { temperature = <85000>; hysteresis = <3000>; type = "passive"; phandle = <0x1030>; };
++		};
++
++		cooling-maps {
++			/delete-node/ map0;
++			/delete-node/ map1;
++			/delete-node/ map2;
++
++			map-cpu {
++				trip = <&agate_big0_target>;
++				cooling-device = <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
++						 <&cpu7 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
++			};
++		};
++	};
++	cpu-big1-thermal {
++		sustainable-power = <2000>;
++
++		trips {
++			/delete-node/ trip-alert;
++			/delete-node/ trip-hot-passive;
++			/delete-node/ trip-max-passive;
++
++			trip-switch-on { temperature = <72000>; hysteresis = <2000>; type = "passive"; };
++			agate_big1_target: trip-target { temperature = <85000>; hysteresis = <3000>; type = "passive"; phandle = <0x1031>; };
++		};
++
++		cooling-maps {
++			/delete-node/ map0;
++			/delete-node/ map1;
++			/delete-node/ map2;
++
++			map-cpu {
++				trip = <&agate_big1_target>;
++				cooling-device = <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
++						 <&cpu7 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
++			};
++		};
++	};
++	cpu-big2-thermal {
++		sustainable-power = <2000>;
++
++		trips {
++			/delete-node/ trip-alert;
++			/delete-node/ trip-hot-passive;
++			/delete-node/ trip-max-passive;
++
++			trip-switch-on { temperature = <72000>; hysteresis = <2000>; type = "passive"; };
++			agate_big2_target: trip-target { temperature = <85000>; hysteresis = <3000>; type = "passive"; phandle = <0x1032>; };
++		};
++
++		cooling-maps {
++			/delete-node/ map0;
++			/delete-node/ map1;
++			/delete-node/ map2;
++
++			map-cpu {
++				trip = <&agate_big2_target>;
++				cooling-device = <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
++						 <&cpu7 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
++			};
++		};
++	};
++	cpu-big3-thermal {
++		sustainable-power = <2000>;
++
++		trips {
++			/delete-node/ trip-alert;
++			/delete-node/ trip-hot-passive;
++			/delete-node/ trip-max-passive;
++
++			trip-switch-on { temperature = <72000>; hysteresis = <2000>; type = "passive"; };
++			agate_big3_target: trip-target { temperature = <85000>; hysteresis = <3000>; type = "passive"; phandle = <0x1033>; };
++		};
++
++		cooling-maps {
++			/delete-node/ map0;
++			/delete-node/ map1;
++			/delete-node/ map2;
++
++			map-cpu {
++				trip = <&agate_big3_target>;
++				cooling-device = <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
++						 <&cpu7 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
++			};
++		};
++	};
++};
++
++/* Co-processors, audio and connectivity. */
++&scp { status = "disabled"; };
++&scp_start { status = "disabled"; };
++&sensor_hub { status = "disabled"; };
++/* btif, wifi and bt stay as they are; the chip is off until user space starts it. */
++
++/*
++ * The vendor clocks that switch power domains: none of the blocks that name them has a driver,
++ * except this one, which powers the radio itself and wants a clock only to be happy.
++ */
++&scpsys { status = "disabled"; };
++&consys { clocks = <&clk26m>; };
++
++/* SPI: the devices behind it are not the chopin ones.  spi6 has the touchscreen, see the end. */
++&spi0 { status = "disabled"; };
++&spi1 { status = "disabled"; };
++&spi2 { status = "disabled"; };
++&spi3 { status = "disabled"; };
++&spi4 { status = "disabled"; };
++&spi5 { status = "disabled"; };
++&spi7 { status = "disabled"; };
++
++/* I2C: chargers, gauges, amplifiers and camera supplies.  LK leaves charging configured, and nothing needs them yet, except i2c0, i2c5, i2c7 and i2c9, see the end. */
++&i2c1 { status = "disabled"; };
++&i2c3 { status = "disabled"; };
++&i2c4 { status = "disabled"; };
++&i2c6 { status = "disabled"; };
++&i2c8 { status = "disabled"; };
++&i2c10 { status = "disabled"; };
++&i2c11 { status = "disabled"; };
++&i2c12 { status = "disabled"; };
++&i2c13 { status = "disabled"; };
++
++/* Power domains: spm has those of audio, the GPU, the camera and MDP.  The rest stays the way LK left it. */
++
++/* The bus side of the display block, for the same reason. */
++&{/disp_smi_common@14002000} { status = "disabled"; };
++&{/smi_larb0@14003000} { status = "disabled"; };
++&{/smi_larb1@14004000} { status = "disabled"; };
++
++/*
++ * USB: both roles, a device unless the Type-C controller finds one at the port.  No
++ * vbus-supply here: the driver would turn the 5 V on while it starts, charger or not.
++ */
++
++/* Line tuning from the stock u2port0 node, which sets no "intr". */
++&u2port {
++	mediatek,eye-vrt = <6>;
++	mediatek,eye-term = <6>;
++	mediatek,discth = <15>;
++	/delete-property/ mediatek,intr;
++};
++
++/* Lets "reboot bootloader" work; the values are from the stock tree. */
++&{/toprgu@10007000} {
++	compatible = "mediatek,mt6589-wdt", "mediatek,toprgu", "syscon", "simple-mfd";
++
++	reboot-mode {
++		compatible = "syscon-reboot-mode";
++		offset = <0x24>;
++		mask = <0xf>;
++		mode-recovery = <2>;
++		mode-bootloader = <3>;
++	};
++};
++
++/*
++ * MT6360: only LDO5 (VMCH), the touchscreen supply, and LDO2 for the camera.  The charger, the ADC and
++ * the Type-C controller stay the way LK left them, and the outputs that feed the
++ * DRAM are not described here, so the driver does not touch them.
++ *
++ * Phandles are given by hand: the chopin tree refers to nodes by number, and a
++ * number chosen by dtc could be one of those.
++ */
++&i2c5 {
++	clocks = <&imp_iic_wrap_n 0>, <&infracfg_ao 73>, <&infracfg_ao 47>;
++	clock-names = "main", "dma", "arb";
++	clock-frequency = <400000>;
++	/delete-property/ mediatek,use-push-pull;
++
++	/* The other addresses of the same chip: the MT6360 driver claims them itself. */
++	subpmic_pmic@1a { status = "disabled"; };
++	subpmic_ldo@64 { status = "disabled"; };
++
++	subpmic@34 {
++		/*
++		 * The limits are in the driver: those of the vendor, and 18 W in.
++		 */
++		agate_charger: charger {
++			mediatek,typec-port = <&agate_tcpc>;
++			mediatek,port-detector = <&agate_detector>;
++			mediatek,fuel-gauge = <&agate_gauge>;
++		};
++
++		agate_adc: adc { };
++
++		/*
++		 * PD: at most 9 V and 2 A.  The pumps for more have no driver.
++		 */
++		agate_tcpc: tcpc {
++			phandle = <0x1070>;
++			/*
++			 * Not "vbus": the I2C controller above has a supply of that name,
++			 * looks for it down to here, and would wait for its own client.
++			 */
++			otg-vbus-supply = <&otg_vbus>;
++
++			connector {
++				self-powered;
++				op-sink-microwatt = <10000000>;
++				source-pdos = <PDO_FIXED(5000, 1000, PDO_FIXED_DUAL_ROLE |
++					       PDO_FIXED_USB_COMM | PDO_FIXED_DATA_SWAP)>;
++				sink-pdos = <PDO_FIXED(5000, 3000, PDO_FIXED_DUAL_ROLE |
++					     PDO_FIXED_USB_COMM | PDO_FIXED_DATA_SWAP)
++					     PDO_FIXED(9000, 2000, 0)>;
++				accessory-mode-audio;
++
++				ports {
++					#address-cells = <1>;
++					#size-cells = <0>;
++
++					port@2 {
++						reg = <2>;
++
++						agate_usb_sbu: endpoint {
++							remote-endpoint = <&agate_switch_sbu>;
++						};
++					};
++				};
++			};
++		};
++
++		/*
++		 * Camera flash, a cold and a warm LED.  The torch current is that of the
++		 * vendor tree.  The strobe stays at the least the chip can do: the vendor
++		 * uses 750 mA and more, but only with the timing of its camera driver.
++		 * Phosh takes the LEDs whose names end in ":flash" for the torch.
++		 */
++		led-controller {
++			compatible = "mediatek,mt6360-led";
++			#address-cells = <1>;
++			#size-cells = <0>;
++
++			led@4 {
++				reg = <4>;
++				function = LED_FUNCTION_FLASH;
++				color = <LED_COLOR_ID_WHITE>;
++				led-max-microamp = <37500>;
++				flash-max-microamp = <50000>;
++				flash-max-timeout-us = <64000>;
++			};
++
++			led@5 {
++				reg = <5>;
++				function = LED_FUNCTION_FLASH;
++				color = <LED_COLOR_ID_YELLOW>;
++				led-max-microamp = <37500>;
++				flash-max-microamp = <50000>;
++				flash-max-timeout-us = <64000>;
++			};
++		};
++
++		regulator {
++			/* the lens motor of the main camera, in spite of its name */
++			agate_vtp: ldo2 {
++				regulator-name = "vtp";
++				regulator-min-microvolt = <2800000>;
++				regulator-max-microvolt = <2800000>;
++				phandle = <0x10f0>;
++			};
++
++			agate_vmch: ldo5 {
++				regulator-name = "vmch";
++				regulator-min-microvolt = <3300000>;
++				regulator-max-microvolt = <3300000>;
++				phandle = <0x1001>;
++			};
++		};
++	};
++};
++
++&otg_vbus {
++	regulator-min-microvolt = <5000000>;
++	regulator-max-microvolt = <5200000>;
++};
++
++/ {
++	agate_ts_dvdd: regulator-ts-dvdd {
++		compatible = "regulator-fixed";
++		regulator-name = "ts_dvdd";
++		regulator-min-microvolt = <1800000>;
++		regulator-max-microvolt = <1800000>;
++		gpio = <&pio 27 0>;
++		enable-active-high;
++		phandle = <0x1002>;
++	};
++};
++
++&pio {
++	agate_ts_pins: agate-ts-pins {
++		phandle = <0x1003>;
++
++		pins-spi {
++			/* GPIO0..3, function 1: SPI6 CLK, CSB, MI, MO */
++			pinmux = <0x001>, <0x101>, <0x201>, <0x301>;
++			drive-strength = <8>;
++		};
++
++		pins-irq {
++			pinmux = <0x1500>;	/* GPIO21 */
++			input-enable;
++		};
++	};
++};
++
++&spi6 {
++	#address-cells = <1>;
++	#size-cells = <0>;
++	pinctrl-names = "default";
++	pinctrl-0 = <&agate_ts_pins>;
++
++	touchscreen@0 {
++		compatible = "st,fts521-spi";
++		reg = <0>;
++		spi-max-frequency = <2000000>;
++		interrupt-parent = <&pio>;
++		interrupts = <21 8>;		/* level low */
++		reset-gpios = <&pio 20 1>;	/* active low */
++		dvdd-supply = <&agate_ts_dvdd>;
++		avdd-supply = <&agate_vmch>;
++		/* The controller reports tenths of a pixel. */
++		touchscreen-size-x = <10800>;
++		touchscreen-size-y = <24000>;
++	};
++};
++
++/*
++ * The fuel gauge.  Two board versions exist, with it on i2c0 or on i2c9; LK says
++ * "use I2C9" on this one.  The clock numbers of the chopin node do not exist.
++ */
++&i2c9 {
++	clocks = <&imp_iic_wrap_e 1>, <&infracfg_ao 73>;
++	status = "okay";
++
++	agate_gauge: fuel-gauge@55 {
++		compatible = "ti,bq27z561";
++		reg = <0x55>;
++		phandle = <0x1071>;
++		power-supplies = <&agate_charger>;
++	};
++
++	/*
++	 * Switches the contacts of the USB port between USB and an adapter for headphones
++	 * without electronics: D+ and D- are left and right then, SBU microphone and ground.
++	 * GPIO101 high takes the UART of the bootloader away from SBU.
++	 */
++	/delete-node/ et7480@42;
++	agate_audio_switch: typec-mux@42 {
++		compatible = "etek,et7480";
++		reg = <0x42>;
++		pinctrl-names = "default";
++		pinctrl-0 = <0x1e1>;
++		mode-switch;
++		orientation-switch;
++
++		port {
++			agate_switch_sbu: endpoint {
++				remote-endpoint = <&agate_usb_sbu>;
++			};
++		};
++	};
++
++	/* on i2c7 here */
++	aw8697_haptic@5a { status = "disabled"; };
++
++};
++
++/* Shut down before the chip gets damaged. */
++&thermal_zones {
++	cpu-big0-thermal { polling-delay = <100>; polling-delay-passive = <50>; trips { trip-crit { temperature = <105000>; hysteresis = <5000>; type = "critical"; }; }; };
++	cpu-big1-thermal { polling-delay = <100>; polling-delay-passive = <50>; trips { trip-crit { temperature = <105000>; hysteresis = <5000>; type = "critical"; }; }; };
++	cpu-big2-thermal { polling-delay = <100>; polling-delay-passive = <50>; trips { trip-crit { temperature = <105000>; hysteresis = <5000>; type = "critical"; }; }; };
++	cpu-big3-thermal { polling-delay = <100>; polling-delay-passive = <50>; trips { trip-crit { temperature = <105000>; hysteresis = <5000>; type = "critical"; }; }; };
++	cpu-little0-thermal { trips { trip-crit { temperature = <105000>; hysteresis = <5000>; type = "critical"; }; }; };
++	cpu-little1-thermal { trips { trip-crit { temperature = <105000>; hysteresis = <5000>; type = "critical"; }; }; };
++	cpu-little2-thermal { trips { trip-crit { temperature = <105000>; hysteresis = <5000>; type = "critical"; }; }; };
++	cpu-little3-thermal { trips { trip-crit { temperature = <105000>; hysteresis = <5000>; type = "critical"; }; }; };
++	gpu0-thermal { trips { trip-crit { temperature = <105000>; hysteresis = <5000>; type = "critical"; }; }; };
++	gpu1-thermal { trips { trip-crit { temperature = <105000>; hysteresis = <5000>; type = "critical"; }; }; };
++	infra-thermal { trips { trip-crit { temperature = <105000>; hysteresis = <5000>; type = "critical"; }; }; };
++};
++
++/*
++ * GPU supply: buck 1 of the MT6315 at SPMI address 7.  The range is that of the
++ * vendor frequency table.  The other bucks on this bus feed the CPUs; they are
++ * described only so that nothing thinks they are free.
++ */
++&mt6315_7_vbuck1 {
++	/* what 350 MHz, the lowest speed, needs */
++	regulator-min-microvolt = <600000>;
++	regulator-max-microvolt = <800000>;
++	/* The power domains below turn it off when the GPU is idle. */
++	/delete-property/ regulator-always-on;
++};
++
++/* Reading the gate in it while the GPU has no power hangs the bus: no clock for Linux. */
++&g3d_config { status = "disabled"; };
++
++/* One domain for the bus side, one for the common part, and five for the nine cores. */
++&spm {
++	power-domain@1 {
++		reg = <MT6893_POWER_DOMAIN_MFG0>;
++		clocks = <&topckgen 0x69>;
++		clock-names = "mfg";
++		domain-supply = <&mt6315_7_vbuck1>;
++		#address-cells = <1>;
++		#size-cells = <0>;
++		#power-domain-cells = <1>;
++
++		power-domain@2 {
++			reg = <MT6893_POWER_DOMAIN_MFG1>;
++			mediatek,infracfg = <&infracfg_ao>;
++			domain-supply = <&mt_pmic_vsram_others_ldo_reg>;
++			#address-cells = <1>;
++			#size-cells = <0>;
++			#power-domain-cells = <1>;
++
++			power-domain@3 {
++				reg = <MT6893_POWER_DOMAIN_MFG2>;
++				#power-domain-cells = <0>;
++			};
++
++			power-domain@4 {
++				reg = <MT6893_POWER_DOMAIN_MFG3>;
++				#power-domain-cells = <0>;
++			};
++
++			power-domain@5 {
++				reg = <MT6893_POWER_DOMAIN_MFG4>;
++				#power-domain-cells = <0>;
++			};
++
++			power-domain@6 {
++				reg = <MT6893_POWER_DOMAIN_MFG5>;
++				#power-domain-cells = <0>;
++			};
++
++			power-domain@7 {
++				reg = <MT6893_POWER_DOMAIN_MFG6>;
++				#power-domain-cells = <0>;
++			};
++		};
++	};
++};
++
++&mali {
++	clocks = <&topckgen 0x69>;
++	clock-names = "core";
++	/* 350 MHz before anything gets power: right for any voltage the supply can have */
++	assigned-clocks = <&topckgen 0x69>, <&apmixed 0xb>;
++	assigned-clock-parents = <&apmixed 0xb>;
++	assigned-clock-rates = <0>, <350000000>;
++	power-domains = <&spm MT6893_POWER_DOMAIN_MFG2>, <&spm MT6893_POWER_DOMAIN_MFG3>,
++			<&spm MT6893_POWER_DOMAIN_MFG4>, <&spm MT6893_POWER_DOMAIN_MFG5>,
++			<&spm MT6893_POWER_DOMAIN_MFG6>;
++	power-domain-names = "core0", "core1", "core2", "core3", "core4";
++	mali-supply = <&mt6315_7_vbuck1>;
++	sram-supply = <&mt_pmic_vsram_others_ldo_reg>;
++	operating-points-v2 = <&agate_gpu_opp>;
++	#cooling-cells = <2>;
++	/* 3352 mW at 886 MHz and 0.8 V, from the vendor */
++	dynamic-power-coefficient = <5911>;
++};
++
++/*
++ * Speeds of the vendor table, up to its end.  It has two versions, by a fuse that tells
++ * where the chip was made; these are the higher voltages of the two.  First the
++ * supply of the logic, then that of the memories.
++ */
++/ {
++	agate_gpu_opp: opp-table-agate-gpu {
++		compatible = "operating-points-v2";
++		phandle = <0x1004>;
++
++		opp-350000000 {
++			opp-hz = /bits/ 64 <350000000>;
++			opp-microvolt = <600000 600000 800000>, <750000 750000 800000>;
++		};
++
++		opp-431000000 {
++			opp-hz = /bits/ 64 <431000000>;
++			opp-microvolt = <612500 612500 800000>, <750000 750000 800000>;
++		};
++
++		opp-512000000 {
++			opp-hz = /bits/ 64 <512000000>;
++			opp-microvolt = <625000 625000 800000>, <750000 750000 800000>;
++		};
++
++		opp-593000000 {
++			opp-hz = /bits/ 64 <593000000>;
++			opp-microvolt = <637500 637500 800000>, <750000 750000 800000>;
++		};
++
++		opp-675000000 {
++			opp-hz = /bits/ 64 <675000000>;
++			opp-microvolt = <650000 650000 800000>, <750000 750000 800000>;
++		};
++
++		opp-755000000 {
++			opp-hz = /bits/ 64 <755000000>;
++			opp-microvolt = <700000 700000 800000>, <750000 750000 800000>;
++		};
++
++		opp-836000000 {
++			opp-hz = /bits/ 64 <836000000>;
++			opp-microvolt = <750000 750000 800000>, <750000 750000 800000>;
++		};
++
++		opp-861000000 {
++			opp-hz = /bits/ 64 <861000000>;
++			opp-microvolt = <775000 775000 800000>, <775000 775000 800000>;
++		};
++
++		opp-886000000 {
++			opp-hz = /bits/ 64 <886000000>;
++			opp-microvolt = <800000 800000 800000>, <800000 800000 800000>;
++		};
++	};
++};
++
++/* The vendor keeps the chip at 85 C: the CPU cores and the GPU alike. */
++&thermal_zones {
++	gpu0-thermal {
++		polling-delay-passive = <100>;
++		sustainable-power = <2000>;
++
++		trips {
++			trip-switch-on { temperature = <72000>; hysteresis = <2000>; type = "passive"; };
++			agate_gpu0_target: trip-target { temperature = <85000>; hysteresis = <3000>; type = "passive"; phandle = <0x1005>; };
++		};
++
++		cooling-maps {
++			map0 {
++				trip = <&agate_gpu0_target>;
++				cooling-device = <&mali THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
++			};
++		};
++	};
++	gpu1-thermal {
++		polling-delay-passive = <100>;
++		sustainable-power = <2000>;
++
++		trips {
++			trip-switch-on { temperature = <72000>; hysteresis = <2000>; type = "passive"; };
++			agate_gpu1_target: trip-target { temperature = <85000>; hysteresis = <3000>; type = "passive"; phandle = <0x1007>; };
++		};
++
++		cooling-maps {
++			map0 {
++				trip = <&agate_gpu1_target>;
++				cooling-device = <&mali THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
++			};
++		};
++	};
++};
++
++/*
++ * The display again, this time block by block for mediatek-drm.  The node above, for the
++ * small driver, is off: both would use the same registers.
++ *
++ * The nodes of the chopin tree name clocks that belong to other blocks and mailboxes of the
++ * vendor driver.
++ *
++ * The overlays read memory through the first IOMMU, so a picture may lie in scattered pages
++ * anywhere.  Of the larbs behind it only the two of the display are in use; the power of the
++ * others is off.  The power of these is on since LK and the clocks are never stopped.
++ */
++&iommu0 {
++	compatible = "mediatek,mt6893-iommu-mm";
++	mediatek,larbs = <&smi_larb0 &smi_larb1>;
++	clocks = <&dispsys_config CLK_MM_SMI_IOMMU>;
++	clock-names = "bclk";
++};
++&smi_common {
++	compatible = "mediatek,mt6893-smi-common";
++	clocks = <&dispsys_config CLK_MM_SMI_COMMON>, <&dispsys_config CLK_MM_SMI_COMMON>,
++		 <&dispsys_config CLK_MM_SMI_GALS>, <&dispsys_config CLK_MM_SMI_INFRA>;
++	clock-names = "apb", "smi", "gals0", "gals1";
++	/delete-property/ mmsys_config;
++};
++&smi_larb0 {
++	compatible = "mediatek,mt6893-smi-larb";
++	mediatek,smi = <&smi_common>;
++	clocks = <&dispsys_config CLK_MM_SMI_COMMON>, <&dispsys_config CLK_MM_SMI_COMMON>;
++	clock-names = "apb", "smi";
++};
++&smi_larb1 {
++	compatible = "mediatek,mt6893-smi-larb";
++	mediatek,smi = <&smi_common>;
++	clocks = <&dispsys_config CLK_MM_SMI_COMMON>, <&dispsys_config CLK_MM_SMI_COMMON>;
++	clock-names = "apb", "smi";
++};
++
++/* Of the vendor driver: they would only ask the IOMMU for larbs that are not there. */
++&{/venc@17000000} { status = "disabled"; };
++&{/jpgenc@17030000} { status = "disabled"; };
++&{/jpgenc@17830000} { status = "disabled"; };
++&{/dvs@1b100000} { status = "disabled"; };
++&{/dvp@1b100800} { status = "disabled"; };
++&{/vcu@16000000} { status = "disabled"; };
++&{/vdec@16000000} { status = "disabled"; };
++&{/iommu} { status = "disabled"; };
++&{/pseudo_m4u} { status = "disabled"; };
++&{/pseudo_m4u-larb0} { status = "disabled"; };
++&{/pseudo_m4u-larb1} { status = "disabled"; };
++&{/pseudo_m4u-larb5} { status = "disabled"; };
++&{/pseudo_m4u-larb7} { status = "disabled"; };
++&{/pseudo_m4u-larb11} { status = "disabled"; };
++&{/pseudo_m4u-larb14} { status = "disabled"; };
++&{/pseudo_m4u-larb17} { status = "disabled"; };
++&{/pseudo_m4u-larb19} { status = "disabled"; };
++&{/pseudo_m4u-larb20} { status = "disabled"; };
++
++&dispsys_config {
++	compatible = "mediatek,mt6893-mmsys", "syscon";
++	/delete-property/ iommus;
++	/delete-property/ clocks;
++	/delete-property/ clock-num;
++	/delete-property/ mboxes;
++	/delete-property/ gce-client-names;
++	/delete-property/ gce-subsys;
++	/delete-property/ gce-event-names;
++	/delete-property/ gce-events;
++	/delete-property/ mediatek,mailbox-gce;
++	/delete-property/ mediatek,larb;
++	/delete-property/ fake-engine;
++	/delete-property/ helper-name;
++	/delete-property/ helper-value;
++	/delete-property/ pinctrl-names;
++	/delete-property/ pinctrl-0;
++	/delete-property/ pinctrl-1;
++	/delete-property/ pinctrl-2;
++	/delete-property/ dispsys_num;
++	/delete-property/ force_no_prim_dual_pipe;
++	status = "okay";
++};
++&disp_mutex0 { compatible = "mediatek,mt6893-disp-mutex"; status = "okay"; };
++&disp_ovl0_2l {
++	compatible = "mediatek,mt6893-disp-ovl-2l", "mediatek,mt8192-disp-ovl-2l";
++	iommus = <&iommu0 M4U_PORT_L1_OVL_2L_RDMA0>,
++		 <&iommu0 M4U_PORT_L1_OVL_2L_RDMA0_HDR>;
++	/delete-property/ mediatek,larb;
++	status = "okay";
++};
++&disp_ovl0 {
++	compatible = "mediatek,mt6893-disp-ovl", "mediatek,mt8192-disp-ovl";
++	iommus = <&iommu0 M4U_PORT_L0_OVL_RDMA0>,
++		 <&iommu0 M4U_PORT_L0_OVL_RDMA0_HDR>;
++	/delete-property/ mediatek,larb;
++	status = "okay";
++};
++&disp_rdma0 {
++	compatible = "mediatek,mt6893-disp-rdma", "mediatek,mt8183-disp-rdma";
++	iommus = <&iommu0 M4U_PORT_L0_DISP_RDMA0>;
++	/delete-property/ mediatek,larb;
++	status = "okay";
++};
++&disp_color0 { compatible = "mediatek,mt6893-disp-color", "mediatek,mt8173-disp-color"; status = "okay"; };
++&disp_ccorr0 { compatible = "mediatek,mt6893-disp-ccorr", "mediatek,mt8192-disp-ccorr"; status = "okay"; };
++&disp_aal0 {
++	compatible = "mediatek,mt6893-disp-aal", "mediatek,mt8183-disp-aal";
++	clocks = <&dispsys_config CLK_MM_DISP_AAL0>, <&dispsys_config CLK_MM_MDP_AAL4>;
++	clock-names = "aal", "dre3";
++	/delete-property/ aal_dre3;
++	status = "okay";
++};
++&disp_gamma0 { compatible = "mediatek,mt6893-disp-gamma", "mediatek,mt8183-disp-gamma"; status = "okay"; };
++&disp_postmask0 {
++	compatible = "mediatek,mt6893-disp-postmask", "mediatek,mt8192-disp-postmask";
++	/delete-property/ iommus;
++	/delete-property/ mediatek,larb;
++	status = "okay";
++};
++&disp_dither0 { compatible = "mediatek,mt6893-disp-dither", "mediatek,mt8183-disp-dither"; status = "okay"; };
++&disp_dsc_wrap { compatible = "mediatek,mt6893-disp-dsc"; status = "okay"; };
++&mipi_tx_config0 { compatible = "mediatek,mt6893-mipi-tx", "mediatek,mt8183-mipi-tx"; status = "okay"; };
++
++&dsi0 {
++	compatible = "mediatek,mt6893-dsi";
++	status = "okay";
++	/delete-property/ mediatek,larb;
++	/delete-node/ panel1@0;
++	/delete-node/ panel2@1;
++	/delete-node/ panel@0;
++	/delete-node/ ports;
++
++	panel@0 {
++		compatible = "xiaomi,k11t-42-02-0a";
++		reg = <0>;
++		reset-gpios = <&pio 42 1>;	/* active low */
++		dvdd-gpios = <&pio 102 0>;
++		vddi-supply = <&mt_pmic_vm18_ldo_reg>;
++		vci-supply = <&mt_pmic_vibr_ldo_reg>;
++
++		port {
++			agate_panel_in: endpoint {
++				remote-endpoint = <&agate_dsi_out>;
++				phandle = <0x1011>;
++			};
++		};
++	};
++
++	ports {
++		#address-cells = <1>;
++		#size-cells = <0>;
++
++		port@0 {
++			reg = <0>;
++
++			agate_dsi_out: endpoint {
++				remote-endpoint = <&agate_panel_in>;
++				phandle = <0x1012>;
++			};
++		};
++	};
++};
++
++/*
++ * Speakers: AFE I2S3 and two CS35L41, like chopin, but on i2c7 and with other GPIOs.
++ * The card refers to them by the numbers of the chopin nodes, so replace that.
++ */
++&pio {
++	agate_amp_top_pins: agate-amp-top-pins {
++		phandle = <0x1040>;
++
++		pins-irq {
++			pinmux = <0x7100>;	/* GPIO113: LK leaves it as an output */
++			input-enable;
++			input-schmitt-enable;	/* this is what makes it an input here */
++		};
++
++		pins-rcv {
++			/* GPIO54 low: the upper amplifier drives the loudspeaker path */
++			pinmux = <0x3600>;
++			drive-strength = <2>;
++			bias-disable;
++			output-low;
++		};
++	};
++};
++
++&i2c7 {
++	clocks = <&imp_iic_wrap_s 3>, <&infracfg_ao 73>;
++	status = "okay";
++
++	/* NFC and camera supplies: no driver yet. */
++	st21nfc@08 { status = "disabled"; };
++	nfc@08 { status = "disabled"; };
++	willsemi,ldo@28 { status = "disabled"; };
++
++	agate_amp_bottom: amplifier@40 {
++		compatible = "cirrus,cs35l41";
++		reg = <0x40>;
++		#sound-dai-cells = <0>;
++		sound-name-prefix = "Right";
++		cirrus,subsystem-id = "xiaomi-agate";	/* names the firmware files */
++		interrupt-parent = <&pio>;
++		interrupts = <31 8>;		/* level low */
++		reset-gpios = <&pio 30 0>;	/* both amplifiers */
++		cirrus,boost-peak-milliamp = <4500>;
++		cirrus,boost-ind-nanohenry = <1000>;
++		cirrus,boost-cap-microfarad = <15>;
++		cirrus,asp-sdout-hiz = <1>;
++		cirrus,gpio2-src-select = <4>;
++		cirrus,gpio2-output-enable;
++		phandle = <0x1041>;
++	};
++
++	agate_amp_top: amplifier@42 {
++		compatible = "cirrus,cs35l41";
++		reg = <0x42>;
++		#sound-dai-cells = <0>;
++		sound-name-prefix = "Left";
++		cirrus,subsystem-id = "xiaomi-agate";	/* names the firmware files */
++		pinctrl-names = "default";
++		pinctrl-0 = <&agate_amp_top_pins>;
++		interrupt-parent = <&pio>;
++		interrupts = <113 8>;		/* level low */
++		cirrus,boost-peak-milliamp = <4500>;
++		cirrus,boost-ind-nanohenry = <1000>;
++		cirrus,boost-cap-microfarad = <15>;
++		cirrus,asp-sdout-hiz = <1>;
++		cirrus,gpio2-src-select = <4>;
++		cirrus,gpio2-output-enable;
++		phandle = <0x1042>;
++	};
++};
++
++&sound {
++	mediatek,audio-codec = <&agate_codec>;
++	extcon = <&agate_audio_switch>;
++	pinctrl-names = "default", "aud_clk_mosi_off", "aud_clk_mosi_on",
++			"aud_dat_mosi_off", "aud_dat_mosi_on", "aud_dat_miso_off", "aud_dat_miso_on",
++			"aud_gpio_i2s3_off", "aud_gpio_i2s3_on",
++			"aud_dat_mosi_ch34_off", "aud_dat_mosi_ch34_on",
++			"aud_dat_miso_ch34_off", "aud_dat_miso_ch34_on";
++	pinctrl-9 = <&aud_dat_mosi_ch34_off>;
++	pinctrl-10 = <&aud_dat_mosi_ch34_on>;
++	pinctrl-11 = <&aud_dat_miso_ch34_off>;
++	pinctrl-12 = <&aud_dat_miso_ch34_on>;
++
++	speaker-codecs {
++		/* in the order of the channels: left is the upper one, like in Android */
++		sound-dai = <&agate_amp_top>, <&agate_amp_bottom>;
++	};
++};
++
++/* The vibration motor is on the bus of the amplifiers. */
++&i2c7 {
++	haptics@5a {
++		compatible = "awinic,aw8697";
++		reg = <0x5a>;
++		reset-gpios = <&pio 129 1>;	/* active low */
++		awinic,f0-preset = <1700>;	/* 170 Hz */
++	};
++};
++
++/* Microphones: analog ones at the PMIC.  The first is at the bottom, on AIN0. */
++&main_pmic {
++	agate_codec: audio-codec {
++		/* DCC, coupled directly: what the vendor driver assumes when nothing is said */
++		mediatek,mic-type-0 = <3>;
++		mediatek,mic-type-1 = <3>;
++		mediatek,mic-type-2 = <3>;
++		phandle = <0x1043>;
++	};
++};
++
++/* GPS: the rest of the node, also the pins of the two LNAs, is that of the chopin tree. */
++&{/reserved-memory} {
++	agate_gps_mem: gps-reserve-memory {
++		compatible = "mediatek,gps-reserve-memory";
++		no-map;
++		size = <0x0 0x100000>;
++		alignment = <0x0 0x100000>;
++		alloc-ranges = <0x0 0x40000000 0x0 0x80000000>;
++	};
++};
++&gps { memory-region = <&agate_gps_mem>; };
++
++/* The codec has no node that could ask for it. */
++&mt_pmic_vaud18_ldo_reg {
++	regulator-always-on;
++};
++
++/*
++ * Supplies which work for the firmware or for blocks without a driver.  Nothing asks for
++ * them, so say that they stay on.  What is not in this list may be turned off when
++ * unused: vproc1, vproc2 and vsram_md feed only the APU here (see apusys_power in the
++ * vendor tree), the others are for the modem RF, the SIM cards and the cameras.
++ */
++/* the core of the SoC, in spite of the name */
++&mt_pmic_vgpu11_buck_reg { regulator-always-on; };
++&mt_pmic_vcore_buck_reg { regulator-always-on; };
++&mt_pmic_vpu_buck_reg { regulator-always-on; };
++&mt_pmic_vmodem_buck_reg { regulator-always-on; };
++/* inputs of the 1.8 V and 1.2 V LDOs */
++&mt_pmic_vs1_buck_reg { regulator-always-on; };
++&mt_pmic_vs2_buck_reg { regulator-always-on; };
++/* I/O, PMIC, crystal */
++&mt_pmic_vio18_ldo_reg { regulator-always-on; };
++&mt_pmic_vio28_ldo_reg { regulator-always-on; };
++&mt_pmic_vaux18_ldo_reg { regulator-always-on; };
++&mt_pmic_vxo22_ldo_reg { regulator-always-on; };
++&mt_pmic_vrf12_ldo_reg { regulator-always-on; };
++&mt_pmic_vbif28_ldo_reg { regulator-always-on; };
++/* DRAM; the panel takes it as well */
++&mt_pmic_vm18_ldo_reg { regulator-always-on; };
++/* The GPU takes it, but perhaps late, and other SRAMs may hang on it as well */
++&mt_pmic_vsram_others_ldo_reg { regulator-min-microvolt = <750000>; regulator-always-on; };
++/* PHYs of UFS, USB and DSI */
++&mt_pmic_va09_ldo_reg { regulator-always-on; };
++&mt_pmic_va12_ldo_reg { regulator-always-on; };
++&mt_pmic_vufs_ldo_reg { regulator-always-on; };
++&mt_pmic_vusb_ldo_reg { regulator-always-on; };
++
++/*
++ * Idle: only single cores for now.  The deeper states of the whole cluster come when
++ * this has proved itself.  The deepest one here is also what a system sleep uses.
++ * The vendor has a driver of its own for them, and the same numbers for the firmware.
++ */
++&cpuoff_l { compatible = "arm,idle-state"; };
++&cpuoff_b { compatible = "arm,idle-state"; };
++&cpu0 { cpu-idle-states = <&cpuoff_l>; };
++&cpu1 { cpu-idle-states = <&cpuoff_l>; };
++&cpu2 { cpu-idle-states = <&cpuoff_l>; };
++&cpu3 { cpu-idle-states = <&cpuoff_l>; };
++&cpu4 { cpu-idle-states = <&cpuoff_b>; };
++&cpu5 { cpu-idle-states = <&cpuoff_b>; };
++&cpu6 { cpu-idle-states = <&cpuoff_b>; };
++&cpu7 { cpu-idle-states = <&cpuoff_b>; };
++
++/*
++ * Thermistors on the board: 100 kOhm at 25 C against 100 kOhm to 1.8 V, in millivolts.
++ * The last value is a shorted one, more than any limit takes for real.  Where they are
++ * is not known yet, so they limit nothing.
++ */
++#define AGATE_NTC_TABLE \
++	(-40000) 1760 (-35000) 1744 (-30000) 1722 (-25000) 1693 (-20000) 1656 \
++	(-15000) 1610 (-10000) 1553 (-5000) 1485 (0) 1406 (5000) 1317 \
++	(10000) 1219 (15000) 1115 (20000) 1007 (25000) 900 (30000) 796 \
++	(35000) 697 (40000) 605 (45000) 523 (50000) 449 (55000) 384 \
++	(60000) 327 (65000) 279 (70000) 237 (75000) 202 (80000) 172 \
++	(85000) 147 (90000) 125 (95000) 107 (100000) 92 (105000) 79 \
++	(110000) 68 (115000) 59 (120000) 51 (125000) 44 (200000) 0
++
++&auxadc {
++	compatible = "mediatek,mt6765-auxadc";
++	clocks = <&infracfg_ao 26>;
++	status = "okay";
++};
++
++/ {
++	agate_ntc0: board-ntc-0 {
++		compatible = "generic-adc-thermal";
++		#thermal-sensor-cells = <0>;
++		io-channels = <&auxadc 0>;
++		io-channel-names = "sensor-channel";
++		temperature-lookup-table = <AGATE_NTC_TABLE>;
++		phandle = <0x1060>;
++	};
++	agate_ntc1: board-ntc-1 {
++		compatible = "generic-adc-thermal";
++		#thermal-sensor-cells = <0>;
++		io-channels = <&auxadc 1>;
++		io-channel-names = "sensor-channel";
++		temperature-lookup-table = <AGATE_NTC_TABLE>;
++		phandle = <0x1061>;
++	};
++	agate_ntc2: board-ntc-2 {
++		compatible = "generic-adc-thermal";
++		#thermal-sensor-cells = <0>;
++		io-channels = <&auxadc 2>;
++		io-channel-names = "sensor-channel";
++		temperature-lookup-table = <AGATE_NTC_TABLE>;
++		phandle = <0x1062>;
++	};
++	agate_ntc3: board-ntc-3 {
++		compatible = "generic-adc-thermal";
++		#thermal-sensor-cells = <0>;
++		io-channels = <&auxadc 3>;
++		io-channel-names = "sensor-channel";
++		temperature-lookup-table = <AGATE_NTC_TABLE>;
++		phandle = <0x1063>;
++	};
++	agate_ntc4: board-ntc-4 {
++		compatible = "generic-adc-thermal";
++		#thermal-sensor-cells = <0>;
++		io-channels = <&auxadc 4>;
++		io-channel-names = "sensor-channel";
++		temperature-lookup-table = <AGATE_NTC_TABLE>;
++		phandle = <0x1064>;
++	};
++	agate_ntc5: board-ntc-5 {
++		compatible = "generic-adc-thermal";
++		#thermal-sensor-cells = <0>;
++		io-channels = <&auxadc 5>;
++		io-channel-names = "sensor-channel";
++		temperature-lookup-table = <AGATE_NTC_TABLE>;
++		phandle = <0x1065>;
++	};
++};
++
++&thermal_zones {
++	board0-thermal {
++		polling-delay = <0>;
++		polling-delay-passive = <0>;
++		thermal-sensors = <&agate_ntc0>;
++	};
++	board1-thermal {
++		polling-delay = <0>;
++		polling-delay-passive = <0>;
++		thermal-sensors = <&agate_ntc1>;
++	};
++	board2-thermal {
++		polling-delay = <0>;
++		polling-delay-passive = <0>;
++		thermal-sensors = <&agate_ntc2>;
++	};
++	board3-thermal {
++		polling-delay = <0>;
++		polling-delay-passive = <0>;
++		thermal-sensors = <&agate_ntc3>;
++	};
++	board4-thermal {
++		polling-delay = <0>;
++		polling-delay-passive = <0>;
++		thermal-sensors = <&agate_ntc4>;
++	};
++	board5-thermal {
++		polling-delay = <0>;
++		polling-delay-passive = <0>;
++		thermal-sensors = <&agate_ntc5>;
++	};
++};
++
++/*
++ * The modem, MD6297.  Same block, interrupts, clocks and SIM pins as in the
++ * MT6885; checked against the vendor tree of agate.
++ *
++ * arch/arm64/kernel/setup.c fills in the memory which LK has set up for it and the
++ * two RF attributes, and only then removes the "disabled".  VMODEM, VNR and VSRAM_MD
++ * come from the MT6315 number 3, which nothing here touches: LK leaves them on.
++ */
++&reserved_memory {
++	agate_md_tags: agate-md-tags {
++		compatible = "mediatek,ccci_tag_mem";
++		reg = <0x0 0x0 0x0 0x0>;
++		no-map;
++		status = "disabled";
++	};
++	agate_md_nc: agate-md-nc {
++		compatible = "mediatek,ap_md_nc_smem";
++		reg = <0x0 0x0 0x0 0x0>;
++		no-map;
++		status = "disabled";
++	};
++	agate_md_c: agate-md-c {
++		compatible = "mediatek,ap_md_c_smem";
++		reg = <0x0 0x0 0x0 0x0>;
++		no-map;
++		status = "disabled";
++	};
++};
++
++&pio {
++	/* The controller at i2c0 goes to its update mode when these are low in a reset. */
++	agate_i2c0_pins: agate-i2c0-pins {
++		phandle = <0x1075>;
++
++		pins-bus {
++			pinmux = <0xcc01>, <0xcd01>;	/* GPIO204 SCL0, GPIO205 SDA0 */
++			bias-pull-up;
++		};
++	};
++
++	/* the same with the strongest pull-up the pad has */
++	agate_i2c0_strong_pins: agate-i2c0-strong-pins {
++		phandle = <0x1077>;
++
++		pins-bus {
++			pinmux = <0xcc01>, <0xcd01>;
++			bias-pull-up = <MTK_PULL_SET_RSEL_011>;
++		};
++	};
++
++	agate_detector_pins: agate-detector-pins {
++		phandle = <0x1076>;
++
++		pins-int {
++			pinmux = <0x6e00>;
++			input-enable;
++			bias-pull-up;
++		};
++	};
++
++	agate_sim_pins: agate-sim-pins {
++		pins-sim {
++			/* GPIO43, 45..50, function 1: detect, SIM2 and SIM1 */
++			pinmux = <0x2b01>, <0x2d01>, <0x2e01>, <0x2f01>,
++				 <0x3001>, <0x3101>, <0x3201>;
++		};
++	};
++};
++
++&spm {
++	power-domain@18 {
++		reg = <0x18>;
++		mediatek,infracfg = <&infracfg_ao>;
++		#power-domain-cells = <0x00>;
++	};
++};
++
++/ {
++	agate_infracfg_mem: syscon@10002000 {
++		compatible = "mediatek,mt6893-infracfg-ao-mem", "syscon";
++		reg = <0x0 0x10002000 0x0 0x1000>;
++	};
++
++	modem@10209000 {
++		compatible = "mediatek,mt6885-ccci";
++		reg = <0x0 0x10209000 0x0 0x1000>,
++		      <0x0 0x1020a000 0x0 0x1000>,
++		      <0x0 0x10014000 0x0 0x1000>,
++		      <0x0 0x1022d000 0x0 0x1000>,
++		      <0x0 0x1022c000 0x0 0x1000>,
++		      <0x0 0x1022e000 0x0 0x1000>;
++		reg-names = "ap_ccif0", "md_ccif0", "dpmaif_ao", "dpmaif_pd",
++			    "dpmaif_md_misc", "dpmaif_sram";
++		interrupts = <0x00 0x4e 0x01>, <0x00 0xc2 0x04>,
++			     <0x00 0xc3 0x04>, <0x00 0xd1 0x04>;
++		interrupt-names = "md_wdt", "ccif0_irq0", "ccif0_irq1", "dpmaif";
++		wakeup-source;
++		vmodem-supply = <&agate_vmodem>;
++		vnr-supply = <&agate_vnr>;
++		vsram-md-supply = <&agate_vsram_md>;
++		vrfdig-supply = <&mt_pmic_vpu_buck_reg>;
++		clocks = <&infracfg_ao CLK_INFRA_AO_DPMAIF_MAIN>,
++			 <&infracfg_ao CLK_INFRA_AO_DPMAIF>,
++			 <&infracfg_ao CLK_INFRA_AO_CCIF_AP>,
++			 <&infracfg_ao CLK_INFRA_AO_CCIF_MD>,
++			 <&infracfg_ao CLK_INFRA_AO_CCIF1_AP>,
++			 <&infracfg_ao CLK_INFRA_AO_CCIF1_MD>,
++			 <&infracfg_ao CLK_INFRA_AO_CCIF2_AP>,
++			 <&infracfg_ao CLK_INFRA_AO_CCIF2_MD>,
++			 <&infracfg_ao CLK_INFRA_AO_CCIF4_MD>,
++			 <&infracfg_ao CLK_INFRA_AO_CCIF5_MD>;
++		clock-names = "dpmaif_main", "dpmaif_blk", "ccif_ap", "ccif_md",
++			      "ccif1_ap", "ccif1_md", "ccif2_ap", "ccif2_md",
++			      "ccif4_md", "ccif5_md";
++		pinctrl-names = "default";
++		pinctrl-0 = <&agate_sim_pins>;
++		power-domains = <&spm 0x18>;
++		mediatek,infracfg = <&infracfg_ao>;
++		mediatek,infracfg-mem = <&agate_infracfg_mem>;
++		mediatek,spm = <&spm_syscon>;
++		/* gpio_usage_mapping of the vendor tree; both SIMs sit in one tray */
++		mediatek,md-gpio-names = "GPIO_SIM1_HOT_PLUG",
++			"GPIO_SIM2_SCLK", "GPIO_SIM2_SRST", "GPIO_SIM2_SIO",
++			"GPIO_SIM1_SIO", "GPIO_SIM1_SRST", "GPIO_SIM1_SCLK";
++		mediatek,md-gpio-ids = <43 45 46 47 48 49 50>;
++		mediatek,shared-sim-detect;
++		/* from LK; this value means "not known" to the modem */
++		mediatek,md_product_name_model_id = <0xfffffff1>;
++		mediatek,md_drdi_rf_set_idx = <0xfffffff1>;
++		memory-region = <&agate_md_tags>, <&agate_md_nc>, <&agate_md_c>;
++		memory-region-names = "tags", "noncacheable", "cacheable";
++		status = "disabled";
++	};
++};
++
++/*
++ * The PMIC of the modem.  The modem switches it by itself; Linux only has to know
++ * the voltages which LK had set, to put them back before another start.
++ */
++&mt6315_3 {
++	compatible = "mediatek,mt6315-regulator";
++	reg = <0x03 0x00>;
++	status = "okay";
++	/delete-node/ mt6315_3_regulator;
++
++	regulators {
++		agate_vmodem: vbuck1 {
++			regulator-name = "vmodem";
++			phandle = <0x1c2>;
++			regulator-min-microvolt = <300000>;
++			regulator-max-microvolt = <1193750>;
++			regulator-always-on;
++		};
++
++		agate_vnr: vbuck3 {
++			regulator-name = "vnr";
++			phandle = <0x1c3>;
++			regulator-min-microvolt = <300000>;
++			regulator-max-microvolt = <1193750>;
++			regulator-always-on;
++		};
++
++		agate_vsram_md: vbuck4 {
++			regulator-name = "vsram_md_mt6315";
++			phandle = <0x1c4>;
++			regulator-min-microvolt = <300000>;
++			regulator-max-microvolt = <1193750>;
++			regulator-always-on;
++		};
++	};
++};
++
++/*
++ * The charger detector.  The pumps and the second gauge on this bus belong to chopin
++ * or have no driver.
++ */
++&i2c0 {
++	clocks = <&imp_iic_wrap_c 0>, <&infracfg_ao 73>;
++	/* slower than the other buses, as in the vendor tree */
++	clock-frequency = <100000>;
++	status = "okay";
++
++	bq2597x-slave@66 { status = "disabled"; };
++	bq27z561@55 { status = "disabled"; };
++
++	/delete-node/ xmusb350-charger@35;
++
++	agate_detector: charger-detector@35 {
++		compatible = "xiaomi,xmusb350";
++		reg = <0x35>;
++		phandle = <0x1072>;
++		pinctrl-names = "default", "strong";
++		pinctrl-0 = <&agate_i2c0_pins>, <&agate_detector_pins>;
++		pinctrl-1 = <&agate_i2c0_strong_pins>, <&agate_detector_pins>;
++		interrupts-extended = <&pio 110 IRQ_TYPE_EDGE_FALLING>;
++		reset-gpios = <&pio 28 GPIO_ACTIVE_HIGH>;
++		phys = <&u2port PHY_TYPE_USB2>;
++		io-channels = <&agate_adc 1>;	/* VBUS */
++		io-channel-names = "vbus";
++		xiaomi,charger = <&agate_charger>;
++		xiaomi,typec-port = <&agate_tcpc>;
++	};
++};
++
++&{/usb@11201000} {
++	usb-psy-name = "xmusb350";
++};
++
++/*
++ * The sensors sit behind the SCP, a co-processor whose firmware the bootloader loads.
++ * Its supply is a vote of its own on VGPU11, the core rail.
++ */
++&regulators {
++	agate_vcore_scp: buck_vgpu11_sshub {
++		regulator-name = "vcore_scp";
++		regulator-min-microvolt = <400000>;
++		regulator-max-microvolt = <1193750>;
++		phandle = <0x1073>;
++	};
++};
++
++&{/reserved-memory/reserve-memory-scp_share} {
++	phandle = <0x1074>;
++};
++
++/ {
++	sensor-hub@10500000 {
++		compatible = "xiaomi,agate-nanohub";
++		reg = <0 0x10500000 0 0x180000>,
++		      <0 0x10724000 0 0x1000>,
++		      <0 0x10730000 0 0x1000>,
++		      <0 0x10740000 0 0x1000>,
++		      <0 0x107fc000 0 0x110>,
++		      <0 0x107fd000 0 0x110>,
++		      <0 0x107fe000 0 0x110>,
++		      <0 0x107ff000 0 0x110>;
++		reg-names = "sram", "cfg", "core0", "core1",
++			    "mbox1", "mbox2", "mbox3", "mbox4";
++		interrupt-parent = <&gic>;
++		interrupts = <GIC_SPI 434 IRQ_TYPE_LEVEL_HIGH>,
++			     <GIC_SPI 435 IRQ_TYPE_LEVEL_HIGH>,
++			     <GIC_SPI 437 IRQ_TYPE_LEVEL_HIGH>,
++			     <GIC_SPI 438 IRQ_TYPE_LEVEL_HIGH>,
++			     <GIC_SPI 439 IRQ_TYPE_LEVEL_HIGH>,
++			     <GIC_SPI 440 IRQ_TYPE_LEVEL_HIGH>;
++		interrupt-names = "core0", "core1", "mbox1", "mbox2", "mbox3", "mbox4";
++		clocks = <&topckgen CLK_TOP_SCP_SEL>;
++		assigned-clocks = <&topckgen CLK_TOP_SCP_SEL>;
++		assigned-clock-parents = <&clk26m>;
++		mediatek,infracfg = <&infracfg_ao>;
++		memory-region = <0x1074>;
++		vcore-supply = <&agate_vcore_scp>;
++		mount-matrix = "-1", "0", "0", "0", "-1", "0", "0", "0", "1";
++	};
++};
++
++/*
++ * The charge pumps: two LN8000, on some boards two SC8551 at 0x65 and 0x66 in their place.
++ * Their controller, i2c11, has no DMA, which the I2C driver wants, so the lines are
++ * switched by hand.
++ */
++/ {
++	pump-bus {
++		compatible = "i2c-gpio";
++		sda-gpios = <&pio 127 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
++		scl-gpios = <&pio 126 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
++		i2c-gpio,delay-us = <5>;
++		#address-cells = <1>;
++		#size-cells = <0>;
++
++		charge-pump@5b {
++			compatible = "xiaomi,agate-charge-pump";
++			reg = <0x5b>, <0x51>;
++			xiaomi,fuel-gauge = <&agate_gauge>;
++		};
++	};
++};
++
++#include "mt6893-xiaomi-agate-camera.dtsi"
++#include "mt6893-xiaomi-agate-unused.dtsi"
+-- 
+2.43.0
+

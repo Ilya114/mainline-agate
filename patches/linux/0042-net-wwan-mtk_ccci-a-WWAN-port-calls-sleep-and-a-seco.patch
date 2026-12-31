@@ -1,0 +1,670 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 31 Dec 2026 18:45:20 +0200
+Subject: [PATCH] net: wwan: mtk_ccci: a WWAN port, calls, sleep and a second
+ start
+
+- An AT port in the wwan class for ModemManager while MD1 is ready.  It is the channel of
+  /dev/ttyC0: while the port is open it gets what MD1 says.
+- /dev/ccci_aud, channels 4 and 5 on queue 0: with it the modem is told to switch its speech engine
+  on and off.  Most of these messages are only a header with 0xffffffff in its first word, and the
+  second word is then a part of the message and not a length.
+- In sleep the interrupt is taken, but only calls, messages and requests that a frozen program has
+  to answer wake the phone; a new signal level or another cell waits in the queue.  "wakeups" in
+  sysfs counts them.
+- A second start ended with "DPMAIF BAT init timeout".  DPMAIF is now reset only after MD1 has lost
+  its power and the clocks are gated, also after a start that failed half way; VMODEM, VNR, VSRAM_MD
+  and VRFDIG get back the voltages of the bootloader, since MD1 changes them; and the shared memory
+  of the debug channels is cleared.
+---
+ drivers/net/wwan/mtk_ccci/mtk_ccci.h        |  17 +-
+ drivers/net/wwan/mtk_ccci/mtk_ccci_ccif.c   |   4 +-
+ drivers/net/wwan/mtk_ccci/mtk_ccci_char.c   | 202 +++++++++++++++++++-
+ drivers/net/wwan/mtk_ccci/mtk_ccci_core.c   | 133 +++++++++++--
+ drivers/net/wwan/mtk_ccci/mtk_ccci_dpmaif.c |  19 +-
+ 5 files changed, 354 insertions(+), 21 deletions(-)
+
+diff --git a/drivers/net/wwan/mtk_ccci/mtk_ccci.h b/drivers/net/wwan/mtk_ccci/mtk_ccci.h
+index 94075644a..6aa0f82e1 100644
+--- a/drivers/net/wwan/mtk_ccci/mtk_ccci.h
++++ b/drivers/net/wwan/mtk_ccci/mtk_ccci.h
+@@ -377,7 +377,8 @@ struct mtk_ccci_port {
+ 	bool registered;
+ };
+ 
+-#define MTK_CCCI_NUM_PORTS		4
++#define MTK_CCCI_NUM_PORTS		5
++#define CCCI_MAILBOX			0xffffffff	/* data[0]: the header is all there is */
+ 
+ struct mtk_ccci {
+ 	struct device *dev;
+@@ -424,6 +425,8 @@ struct mtk_ccci {
+ 	/* Modem runtime state */
+ 	struct mutex state_lock;
+ 	enum ccci_md_state state;
++	/* since the start: calls and messages, and requests that ended or stopped a sleep */
++	atomic_t urgent, woken;
+ 	bool first_boot;
+ 	bool md_powered;
+ 	bool clks_enabled;
+@@ -432,6 +435,10 @@ struct mtk_ccci {
+ 	struct completion hs1_done;
+ 	struct completion hs2_done;
+ 
++	/* vmodem, vnr, vsram-md, vrfdig as the bootloader left them */
++	struct regulator *supplies[4];
++	int supply_uv[4];
++
+ 	/* CCIF0 transport */
+ 	struct workqueue_struct *wq;
+ 	struct work_struct sram_rx_work;
+@@ -445,6 +452,11 @@ struct mtk_ccci {
+ 	/* Char ports */
+ 	struct mtk_ccci_port ports[MTK_CCCI_NUM_PORTS];
+ 
++	/* The AT port once more as a WWAN port, while MD1 is ready */
++	struct wwan_port *at_port;
++	bool at_open;
++	spinlock_t at_lock;
++
+ 	/* DPMAIF IP data plane */
+ 	struct mtk_ccci_dpmaif *dpmaif;
+ };
+@@ -478,6 +490,8 @@ bool mtk_ccci_rpc_handle(struct mtk_ccci *md, struct sk_buff *skb);
+ /* Character device ports (mtk_ccci_char.c) */
+ int mtk_ccci_char_init(struct mtk_ccci *md);
+ void mtk_ccci_char_fini(struct mtk_ccci *md);
++void mtk_ccci_at_port_create(struct mtk_ccci *md);
++void mtk_ccci_at_port_remove(struct mtk_ccci *md);
+ bool mtk_ccci_char_deliver(struct mtk_ccci *md, u16 rx_ch, struct sk_buff *skb);
+ void mtk_ccci_char_flush_fs(struct mtk_ccci *md);
+ 
+@@ -486,5 +500,6 @@ int mtk_ccci_dpmaif_init(struct mtk_ccci *md);
+ void mtk_ccci_dpmaif_fini(struct mtk_ccci *md);
+ int mtk_ccci_dpmaif_start(struct mtk_ccci *md);
+ void mtk_ccci_dpmaif_stop(struct mtk_ccci *md);
++void mtk_ccci_dpmaif_reset(struct mtk_ccci *md);
+ 
+ #endif /* __MTK_CCCI_H__ */
+diff --git a/drivers/net/wwan/mtk_ccci/mtk_ccci_ccif.c b/drivers/net/wwan/mtk_ccci/mtk_ccci_ccif.c
+index 42e31f9c2..427d73577 100644
+--- a/drivers/net/wwan/mtk_ccci/mtk_ccci_ccif.c
++++ b/drivers/net/wwan/mtk_ccci/mtk_ccci_ccif.c
+@@ -366,6 +366,7 @@ static void mtk_ccci_exc_work(struct work_struct *work)
+ 	mtk_ccci_ccif_send_ch(md, H2D_EXCEPTION_ACK);
+ 	msleep(250);
+ 	mtk_ccci_dump_status(md, "ccif_exception");
++	mtk_ccci_at_port_remove(md);
+ }
+ 
+ static irqreturn_t mtk_ccci_ccif_irq1(int irq, void *data)
+@@ -565,9 +566,10 @@ int mtk_ccci_ccif_init(struct mtk_ccci *md)
+ 		INIT_WORK(&md->queues[i].rx_work, mtk_ccci_queue_rx_work);
+ 	}
+ 
++	/* Taken in sleep, too: only some of the messages end it */
+ 	irq_set_status_flags(md->ccif_irq0, IRQ_NOAUTOEN);
+ 	ret = devm_request_irq(md->dev, md->ccif_irq0, mtk_ccci_ccif_irq0,
+-			       0, "ccif0-data", md);
++			       IRQF_NO_SUSPEND, "ccif0-data", md);
+ 	if (ret) {
+ 		destroy_workqueue(md->wq);
+ 		return ret;
+diff --git a/drivers/net/wwan/mtk_ccci/mtk_ccci_char.c b/drivers/net/wwan/mtk_ccci/mtk_ccci_char.c
+index 9b8040457..59197aaaf 100644
+--- a/drivers/net/wwan/mtk_ccci/mtk_ccci_char.c
++++ b/drivers/net/wwan/mtk_ccci/mtk_ccci_char.c
+@@ -3,9 +3,14 @@
+  * MediaTek MT6877 CCCI character device ports (/dev/ccci_fs, /dev/ttyC0, ...)
+  */
+ 
++#include <linux/ctype.h>
+ #include <linux/fs.h>
++#include <linux/device.h>
+ #include <linux/poll.h>
++#include <linux/suspend.h>
+ #include <linux/uaccess.h>
++#include <linux/unaligned.h>
++#include <linux/wwan.h>
+ 
+ #include "mtk_ccci.h"
+ 
+@@ -56,6 +61,16 @@ static const struct mtk_ccci_port_cfg port_cfgs[MTK_CCCI_NUM_PORTS] = {
+ 		.drop_if_closed = false,
+ 		.max_rx_qlen = 32,
+ 	},
++	/* Speech of voice calls: switched and set here, the sound itself goes to the AFE */
++	{
++		.name = "ccci_aud",
++		.tx_ch = CCCI_PCM_TX,
++		.rx_ch = CCCI_PCM_RX,
++		.qno = 0,
++		.user_header = true,
++		.drop_if_closed = false,
++		.max_rx_qlen = 32,
++	},
+ };
+ 
+ static int mtk_ccci_port_open(struct inode *inode, struct file *filp)
+@@ -153,7 +168,9 @@ static ssize_t mtk_ccci_port_write(struct file *filp, const char __user *buf,
+ 		}
+ 		memcpy(&hdr, kbuf, sizeof(hdr));
+ 		hdr.channel = port->tx_ch;
+-		hdr.data[1] = count;
++		/* a mailbox message keeps its own word there */
++		if (hdr.data[0] != CCCI_MAILBOX)
++			hdr.data[1] = count;
+ 		ret = mtk_ccci_ccif_send_pkt(md, port->qno, &hdr,
+ 					     kbuf + sizeof(hdr),
+ 					     count - sizeof(hdr));
+@@ -227,6 +244,174 @@ static const struct file_operations mtk_ccci_port_fops = {
+ 	.compat_ioctl = compat_ptr_ioctl,
+ };
+ 
++/*
++ * /dev/wwan0at0 for ModemManager: the same channel as /dev/ttyC0.  What MD1 says
++ * goes to the WWAN port while somebody has it open, and to ttyC0 otherwise.
++ */
++static struct mtk_ccci_port *mtk_ccci_at_channel(struct mtk_ccci *md)
++{
++	int i;
++
++	for (i = 0; i < MTK_CCCI_NUM_PORTS; i++)
++		if (md->ports[i].rx_ch == CCCI_UART2_RX)
++			return &md->ports[i];
++	return NULL;
++}
++
++static int mtk_ccci_at_start(struct wwan_port *wport)
++{
++	struct mtk_ccci *md = wwan_port_get_drvdata(wport);
++	unsigned long flags;
++
++	skb_queue_purge(&mtk_ccci_at_channel(md)->rx_list);
++	spin_lock_irqsave(&md->at_lock, flags);
++	md->at_open = true;
++	spin_unlock_irqrestore(&md->at_lock, flags);
++	return 0;
++}
++
++static void mtk_ccci_at_stop(struct wwan_port *wport)
++{
++	struct mtk_ccci *md = wwan_port_get_drvdata(wport);
++	unsigned long flags;
++
++	spin_lock_irqsave(&md->at_lock, flags);
++	md->at_open = false;
++	spin_unlock_irqrestore(&md->at_lock, flags);
++}
++
++static int mtk_ccci_at_tx(struct wwan_port *wport, struct sk_buff *skb)
++{
++	struct mtk_ccci *md = wwan_port_get_drvdata(wport);
++	struct mtk_ccci_port *port = mtk_ccci_at_channel(md);
++	struct ccci_header hdr = {
++		.data[1] = sizeof(hdr) + skb->len,
++		.channel = port->tx_ch,
++	};
++	int ret;
++
++	if (md->state != MD_STATE_READY)
++		return -ENODEV;
++	if (skb->len > CCCI_MTU)
++		return -EMSGSIZE;
++
++	ret = mtk_ccci_ccif_send_pkt(md, port->qno, &hdr, skb->data, skb->len);
++	if (ret)
++		return ret;
++
++	consume_skb(skb);
++	return 0;
++}
++
++static const struct wwan_port_ops mtk_ccci_at_ops = {
++	.start = mtk_ccci_at_start,
++	.stop = mtk_ccci_at_stop,
++	.tx = mtk_ccci_at_tx,
++};
++
++void mtk_ccci_at_port_create(struct mtk_ccci *md)
++{
++	struct wwan_port *wport;
++
++	if (md->at_port)
++		return;
++
++	wport = wwan_create_port(md->dev, WWAN_PORT_AT, &mtk_ccci_at_ops, NULL, md);
++	if (IS_ERR(wport)) {
++		dev_err(md->dev, "no WWAN AT port: %ld\n", PTR_ERR(wport));
++		return;
++	}
++	md->at_port = wport;
++}
++
++void mtk_ccci_at_port_remove(struct mtk_ccci *md)
++{
++	struct wwan_port *wport;
++	unsigned long flags;
++
++	spin_lock_irqsave(&md->at_lock, flags);
++	wport = md->at_port;
++	md->at_port = NULL;
++	md->at_open = false;
++	spin_unlock_irqrestore(&md->at_lock, flags);
++
++	if (wport)
++		wwan_remove_port(wport);
++}
++
++static bool mtk_ccci_at_deliver(struct mtk_ccci *md, struct sk_buff *skb)
++{
++	unsigned long flags;
++	bool taken;
++
++	spin_lock_irqsave(&md->at_lock, flags);
++	taken = md->at_port && md->at_open;
++	if (taken) {
++		skb_pull(skb, sizeof(struct ccci_header));
++		wwan_port_rx(md->at_port, skb);
++	}
++	spin_unlock_irqrestore(&md->at_lock, flags);
++	return taken;
++}
++
++/* The reports of the AT port that the user wants to know about at once */
++static const char * const mtk_ccci_urgent[] = {
++	"RING", "+CRING", "+CLIP", "+CCWA", "+ECPI", "+EAIC", "+ESIPCPI",	/* calls */
++	"+CMT", "+CMTI", "+CDS", "+CDSI", "+CBM", "+CUSD", "+EUSD",		/* messages */
++};
++
++/* Only the names: what follows them may be a phone number */
++static bool mtk_ccci_at_urgent(struct mtk_ccci *md, const char *p, int len)
++{
++	const char *end = p + len;
++	bool urgent = false;
++	int i, n;
++
++	while (p < end) {
++		for (n = 0; p + n < end && (isalnum(p[n]) || p[n] == '+'); n++)
++			;
++		if (n) {
++			for (i = 0; i < ARRAY_SIZE(mtk_ccci_urgent); i++)
++				if (strlen(mtk_ccci_urgent[i]) == n &&
++				    !strncmp(p, mtk_ccci_urgent[i], n))
++					urgent = true;
++			if (pm_suspend_target_state != PM_SUSPEND_ON)
++				dev_info_ratelimited(md->dev, "asleep: %.*s%s\n", min(n, 16), p,
++						     urgent ? ", waking up" : "");
++		}
++		while (p < end && *p != '\n' && *p != '\r')
++			p++;
++		while (p < end && (*p == '\n' || *p == '\r'))
++			p++;
++	}
++	return urgent;
++}
++
++/* A message during sleep, or on the way there: does somebody have to see it now? */
++static void mtk_ccci_char_wake(struct mtk_ccci *md, struct mtk_ccci_port *port, struct sk_buff *skb)
++{
++	const int head = sizeof(struct ccci_header);
++	bool asleep = pm_suspend_target_state != PM_SUSPEND_ON && device_may_wakeup(md->dev);
++
++	if (port->rx_ch == CCCI_UART2_RX) {
++		if (skb->len <= head || !mtk_ccci_at_urgent(md, skb->data + head, skb->len - head))
++			return;
++		atomic_inc(&md->urgent);
++		if (!asleep)
++			return;
++	} else {
++		if (!asleep)
++			return;
++		/* MD1 waits for an answer, and the programs that give it are frozen */
++		if (!atomic_read(&port->open_cnt))
++			return;
++		atomic_inc(&md->woken);
++		dev_info(md->dev, "asleep: a request on %s (%#x), waking up\n", port->name,
++			 skb->len >= head + 4 ? get_unaligned_le32(skb->data + head) : 0);
++	}
++	pm_wakeup_dev_event(md->dev, 1000, true);
++}
++
+ bool mtk_ccci_char_deliver(struct mtk_ccci *md, u16 rx_ch, struct sk_buff *skb)
+ {
+ 	int i;
+@@ -237,6 +422,12 @@ bool mtk_ccci_char_deliver(struct mtk_ccci *md, u16 rx_ch, struct sk_buff *skb)
+ 		if (port->rx_ch != rx_ch)
+ 			continue;
+ 
++		mtk_ccci_char_wake(md, port, skb);
++
++		if (rx_ch == CCCI_UART2_RX && skb->len > sizeof(struct ccci_header) &&
++		    mtk_ccci_at_deliver(md, skb))
++			return true;
++
+ 		if (port->drop_if_closed && !atomic_read(&port->open_cnt)) {
+ 			kfree_skb(skb);
+ 			return true;
+@@ -260,13 +451,20 @@ bool mtk_ccci_char_deliver(struct mtk_ccci *md, u16 rx_ch, struct sk_buff *skb)
+ 
+ void mtk_ccci_char_flush_fs(struct mtk_ccci *md)
+ {
+-	skb_queue_purge(&md->ports[0].rx_list);
++	int i;
++
++	/* what MD1 said before it stopped means nothing to the next one */
++	for (i = 0; i < MTK_CCCI_NUM_PORTS; i++)
++		if (md->ports[i].rx_ch == CCCI_FS_RX || md->ports[i].rx_ch == CCCI_PCM_RX)
++			skb_queue_purge(&md->ports[i].rx_list);
+ }
+ 
+ int mtk_ccci_char_init(struct mtk_ccci *md)
+ {
+ 	int i, ret;
+ 
++	spin_lock_init(&md->at_lock);
++
+ 	for (i = 0; i < MTK_CCCI_NUM_PORTS; i++) {
+ 		struct mtk_ccci_port *port = &md->ports[i];
+ 
+diff --git a/drivers/net/wwan/mtk_ccci/mtk_ccci_core.c b/drivers/net/wwan/mtk_ccci/mtk_ccci_core.c
+index 87a934d5c..b35690d1c 100644
+--- a/drivers/net/wwan/mtk_ccci/mtk_ccci_core.c
++++ b/drivers/net/wwan/mtk_ccci/mtk_ccci_core.c
+@@ -16,9 +16,10 @@
+ #include <linux/of_reserved_mem.h>
+ #include <linux/platform_device.h>
+ #include <linux/pm_runtime.h>
+-#include <linux/pm_wakeirq.h>
+ #include <linux/pm_wakeup.h>
+ #include <linux/random.h>
++#include <linux/regulator/consumer.h>
++#include <linux/sizes.h>
+ #include <linux/slab.h>
+ #include <linux/timekeeping.h>
+ #include <linux/vmalloc.h>
+@@ -505,10 +506,19 @@ static int mtk_ccci_parse_smem(struct mtk_ccci *md)
+ 
+ static void mtk_ccci_clear_smem(struct mtk_ccci *md, bool first_boot)
+ {
++	struct ccci_smem_region *r;
+ 	int i;
+ 
+-	if (!first_boot)
++	/* MD1 clears the rest by itself after the first start */
++	if (!first_boot) {
++		r = mtk_ccci_get_smem(md, SMEM_USER_CCB_DHL);
++		if (r && r->ap_vir)
++			memset(r->ap_vir, 0, r->size);
++		r = mtk_ccci_get_smem(md, SMEM_USER_RAW_DHL);
++		if (r && r->ap_vir)
++			memset(r->ap_vir, 0, min_t(u32, r->size, SZ_1K));
+ 		return;
++	}
+ 
+ 	for (i = 0; i < md->num_nc_regions; i++) {
+ 		struct ccci_smem_region *r = &md->nc_regions[i];
+@@ -1081,6 +1091,7 @@ static void handle_control_msg(struct mtk_ccci *md, const struct ccci_header *hd
+ 			dev_info(md->dev, "MD1 handshake complete, modem ready\n");
+ 			smc_boot_status(md, "READY");
+ 			complete(&md->hs2_done);
++			mtk_ccci_at_port_create(md);
+ 		}
+ 		break;
+ 	case MD_EX:
+@@ -1242,11 +1253,60 @@ static int mtk_ccci_power_on_md(struct mtk_ccci *md)
+ 	return 0;
+ }
+ 
++/*
++ * MD1 changes the voltages of its supplies by itself while it runs, and leaves
++ * them so.  Its BROM expects what the bootloader had set.
++ */
++static const char * const mtk_ccci_supplies[] = {
++	"vmodem", "vnr", "vsram-md", "vrfdig",
++};
++
++static int mtk_ccci_get_supplies(struct mtk_ccci *md)
++{
++	int i, uv;
++
++	for (i = 0; i < ARRAY_SIZE(mtk_ccci_supplies); i++) {
++		struct regulator *reg;
++
++		reg = devm_regulator_get_optional(md->dev, mtk_ccci_supplies[i]);
++		if (PTR_ERR(reg) == -ENODEV)
++			continue;
++		if (IS_ERR(reg))
++			return PTR_ERR(reg);
++		uv = regulator_get_voltage(reg);
++		if (uv <= 0)
++			continue;
++		md->supplies[i] = reg;
++		md->supply_uv[i] = uv;
++		dev_info(md->dev, "%s: %d uV from the bootloader\n",
++			 mtk_ccci_supplies[i], uv);
++	}
++	return 0;
++}
++
++static void mtk_ccci_restore_supplies(struct mtk_ccci *md)
++{
++	int i, now, ret;
++
++	for (i = 0; i < ARRAY_SIZE(mtk_ccci_supplies); i++) {
++		if (!md->supplies[i])
++			continue;
++		now = regulator_get_voltage(md->supplies[i]);
++		ret = regulator_set_voltage(md->supplies[i], md->supply_uv[i], md->supply_uv[i]);
++		if (!ret)
++			ret = regulator_sync_voltage(md->supplies[i]);
++		dev_info(md->dev, "%s: %d uV -> %d uV (%d)\n", mtk_ccci_supplies[i],
++			 now, md->supply_uv[i], ret);
++	}
++}
++
+ static int mtk_ccci_stop_locked(struct mtk_ccci *md)
+ {
+ 	if (md->state == MD_STATE_GATED && !md->md_powered)
+ 		return 0;
+ 
++	mtk_ccci_at_port_remove(md);
++
+ 	disable_irq(md->wdt_irq);
+ 	mtk_ccci_ccif_disable_irqs(md);
+ 	mtk_ccci_dpmaif_stop(md);
+@@ -1257,6 +1317,7 @@ static int mtk_ccci_stop_locked(struct mtk_ccci *md)
+ 		clk_bulk_disable_unprepare(md->num_clks, md->clks);
+ 		md->clks_enabled = false;
+ 	}
++	mtk_ccci_dpmaif_reset(md);
+ 
+ 	md->state = MD_STATE_GATED;
+ 	dev_info(md->dev, "MD1 stopped\n");
+@@ -1276,12 +1337,14 @@ static int mtk_ccci_start_locked(struct mtk_ccci *md)
+ 		 * LK powered on MD1 and started MD1 BROM before Linux booted.
+ 		 * Sync genpd ON, poll BROM completion, then power-cycle MD1 off.
+ 		 */
+-		ret = pm_runtime_resume_and_get(md->dev);
+-		if (ret < 0) {
+-			dev_err(md->dev, "initial MD1 genpd sync failed: %d\n", ret);
+-			return ret;
++		if (!md->md_powered) {
++			ret = pm_runtime_resume_and_get(md->dev);
++			if (ret < 0) {
++				dev_err(md->dev, "initial MD1 genpd sync failed: %d\n", ret);
++				return ret;
++			}
++			md->md_powered = true;
+ 		}
+-		md->md_powered = true;
+ 
+ 		ret = -ETIMEDOUT;
+ 		for (timeout = 0; timeout < 100; timeout++) {
+@@ -1314,6 +1377,9 @@ static int mtk_ccci_start_locked(struct mtk_ccci *md)
+ 		if (ret)
+ 			return ret;
+ 		md->first_boot = false;
++	} else {
++		mtk_ccci_clear_smem(md, false);
++		mtk_ccci_restore_supplies(md);
+ 	}
+ 
+ 	if (!md->clks_enabled) {
+@@ -1387,6 +1453,16 @@ static ssize_t state_show(struct device *dev, struct device_attribute *attr,
+ }
+ static DEVICE_ATTR_RO(state);
+ 
++/* For the program that sends the phone back to sleep after a request of MD1 */
++static ssize_t wakeups_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	struct mtk_ccci *md = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%d %d\n", atomic_read(&md->urgent), atomic_read(&md->woken));
++}
++
++static DEVICE_ATTR_RO(wakeups);
++
+ static ssize_t boot_status_show(struct device *dev,
+ 				struct device_attribute *attr, char *buf)
+ {
+@@ -1427,6 +1503,7 @@ static DEVICE_ATTR_WO(control);
+ 
+ static struct attribute *mtk_ccci_attrs[] = {
+ 	&dev_attr_state.attr,
++	&dev_attr_wakeups.attr,
+ 	&dev_attr_boot_status.attr,
+ 	&dev_attr_control.attr,
+ 	NULL,
+@@ -1494,6 +1571,10 @@ static int mtk_ccci_probe(struct platform_device *pdev)
+ 	if (md->ccif_irq1 < 0)
+ 		return md->ccif_irq1;
+ 
++	ret = mtk_ccci_get_supplies(md);
++	if (ret)
++		return dev_err_probe(dev, ret, "no supplies\n");
++
+ 	md->num_clks = devm_clk_bulk_get_all(dev, &md->clks);
+ 	if (md->num_clks < 0)
+ 		return dev_err_probe(dev, md->num_clks, "failed to get clocks\n");
+@@ -1521,15 +1602,14 @@ static int mtk_ccci_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		goto err_unmap;
+ 
+-	/* Incoming call and SMS indications arrive on the CCIF RX rings. */
++	/*
++	 * Incoming call and SMS indications arrive on the CCIF RX rings, among
++	 * much that is no reason to wake up: mtk_ccci_char_wake() tells them apart.
++	 */
+ 	if (device_property_read_bool(dev, "wakeup-source")) {
+ 		ret = devm_device_init_wakeup(dev);
+ 		if (ret)
+ 			goto err_ccif;
+-
+-		ret = devm_pm_set_wake_irq(dev, md->ccif_irq0);
+-		if (ret)
+-			goto err_ccif;
+ 	}
+ 
+ 	irq_set_status_flags(md->wdt_irq, IRQ_NOAUTOEN);
+@@ -1547,9 +1627,20 @@ static int mtk_ccci_probe(struct platform_device *pdev)
+ 
+ 	pm_runtime_enable(dev);
+ 
+-	/* On MT6885 userspace starts MD1 after preparing the filesystem proxy. */
+-	if (!md->mt6885)
++	/*
++	 * On MT6885 userspace starts MD1 after preparing the filesystem proxy.
++	 * Until then leave MD1 as LK left it: the check of its BROM has to come
++	 * before the first power cycle, as in the vendor driver.
++	 */
++	if (md->mt6885) {
++		ret = pm_runtime_resume_and_get(dev);
++		if (ret < 0)
++			dev_warn(dev, "cannot keep MD1 on: %d\n", ret);
++		else
++			md->md_powered = true;
++	} else {
+ 		queue_work(md->wq, &md->start_work);
++	}
+ 
+ 	dev_info(dev, "MD6297 CCCI modem driver probed\n");
+ 	return 0;
+@@ -1602,6 +1693,19 @@ static const struct of_device_id mtk_ccci_of_match[] = {
+ };
+ MODULE_DEVICE_TABLE(of, mtk_ccci_of_match);
+ 
++/* Neither a running MD1 nor one that LK has started may lose its power in sleep. */
++static int mtk_ccci_suspend(struct device *dev)
++{
++	struct mtk_ccci *md = dev_get_drvdata(dev);
++
++	if (md->md_powered)
++		device_set_awake_path(dev);
++
++	return 0;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(mtk_ccci_pm_ops, mtk_ccci_suspend, NULL);
++
+ static struct platform_driver mtk_ccci_driver = {
+ 	.probe = mtk_ccci_probe,
+ 	.remove = mtk_ccci_remove,
+@@ -1609,6 +1713,7 @@ static struct platform_driver mtk_ccci_driver = {
+ 		.name = "mtk-ccci",
+ 		.of_match_table = mtk_ccci_of_match,
+ 		.dev_groups = mtk_ccci_groups,
++		.pm = pm_sleep_ptr(&mtk_ccci_pm_ops),
+ 	},
+ };
+ module_platform_driver(mtk_ccci_driver);
+diff --git a/drivers/net/wwan/mtk_ccci/mtk_ccci_dpmaif.c b/drivers/net/wwan/mtk_ccci/mtk_ccci_dpmaif.c
+index 1221359d1..bddea8c32 100644
+--- a/drivers/net/wwan/mtk_ccci/mtk_ccci_dpmaif.c
++++ b/drivers/net/wwan/mtk_ccci/mtk_ccci_dpmaif.c
+@@ -1176,15 +1176,18 @@ static void dpmaif_hw_reset(struct mtk_ccci_dpmaif *dp)
+ {
+ 	if (dp->infracfg_mem)
+ 		regmap_update_bits(dp->infracfg_mem, 0, INFRA_PROT_DPMAIF_BIT, 0);
++	usleep_range(500, 600);
+ 
+ 	/* Pulse AO then PD reset in infracfg_ao */
+ 	regmap_write(dp->md->infracfg_ao, INFRA_RST0_REG_AO, DPMAIF_AO_RST_MASK);
+-	udelay(10);
++	usleep_range(500, 600);
+ 	regmap_write(dp->md->infracfg_ao, INFRA_RST1_REG_AO, DPMAIF_AO_RST_MASK);
++	usleep_range(500, 600);
+ 
+ 	regmap_write(dp->md->infracfg_ao, INFRA_RST0_REG_PD, DPMAIF_PD_RST_MASK);
+-	udelay(10);
++	usleep_range(500, 600);
+ 	regmap_write(dp->md->infracfg_ao, INFRA_RST1_REG_PD, DPMAIF_PD_RST_MASK);
++	usleep_range(500, 600);
+ }
+ 
+ int mtk_ccci_dpmaif_start(struct mtk_ccci *md)
+@@ -1409,10 +1412,20 @@ void mtk_ccci_dpmaif_stop(struct mtk_ccci *md)
+ 
+ 	dpmaif_free_tx_buffers(dp);
+ 	dpmaif_free_rx_buffers(dp);
+-	dpmaif_hw_reset(dp);
+ 	dev_info(dp->dev, "DPMAIF stopped\n");
+ }
+ 
++/*
++ * Only with MD1 off and the clocks gated: MD1 has its own side of this block, and
++ * a reset under a running MD1 leaves both unable to start again.  Also needed when
++ * mtk_ccci_dpmaif_start() has failed half way.
++ */
++void mtk_ccci_dpmaif_reset(struct mtk_ccci *md)
++{
++	if (md->dpmaif)
++		dpmaif_hw_reset(md->dpmaif);
++}
++
+ int mtk_ccci_dpmaif_init(struct mtk_ccci *md)
+ {
+ 	struct platform_device *pdev = to_platform_device(md->dev);
+-- 
+2.43.0
+

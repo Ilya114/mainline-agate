@@ -1,0 +1,390 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 31 Dec 2026 18:45:16 +0200
+Subject: [PATCH] Input: add a driver for the Awinic AW8697 vibration motor
+ driver
+
+---
+ drivers/input/misc/Kconfig  |  11 ++
+ drivers/input/misc/Makefile |   1 +
+ drivers/input/misc/aw8697.c | 334 ++++++++++++++++++++++++++++++++++++
+ 3 files changed, 346 insertions(+)
+ create mode 100644 drivers/input/misc/aw8697.c
+
+diff --git a/drivers/input/misc/Kconfig b/drivers/input/misc/Kconfig
+index 169768e3d..2e92ef976 100644
+--- a/drivers/input/misc/Kconfig
++++ b/drivers/input/misc/Kconfig
+@@ -126,6 +126,17 @@ config INPUT_ATMEL_CAPTOUCH
+ 	  To compile this driver as a module, choose M here: the
+ 	  module will be called atmel_captouch.
+ 
++config INPUT_AW8697
++	tristate "Awinic AW8697 Haptic Driver Support"
++	depends on I2C && INPUT
++	select INPUT_FF_MEMLESS
++	select REGMAP_I2C
++	help
++	  Say Y here if you have an Awinic AW8697 haptic chip.
++
++	  To compile this driver as a module, choose M here: the
++	  module will be called aw8697.
++
+ config INPUT_AW86927
+ 	tristate "Awinic AW86927 Haptic Driver Support"
+ 	depends on I2C && INPUT
+diff --git a/drivers/input/misc/Makefile b/drivers/input/misc/Makefile
+index 1339619f0..171d3ff1f 100644
+--- a/drivers/input/misc/Makefile
++++ b/drivers/input/misc/Makefile
+@@ -23,6 +23,7 @@ obj-$(CONFIG_INPUT_ATC260X_ONKEY)	+= atc260x-onkey.o
+ obj-$(CONFIG_INPUT_ATI_REMOTE2)		+= ati_remote2.o
+ obj-$(CONFIG_INPUT_ATLAS_BTNS)		+= atlas_btns.o
+ obj-$(CONFIG_INPUT_ATMEL_CAPTOUCH)	+= atmel_captouch.o
++obj-$(CONFIG_INPUT_AW8697)		+= aw8697.o
+ obj-$(CONFIG_INPUT_AW86927)		+= aw86927.o
+ obj-$(CONFIG_INPUT_BBNSM_PWRKEY)	+= nxp-bbnsm-pwrkey.o
+ obj-$(CONFIG_INPUT_BMA150)		+= bma150.o
+diff --git a/drivers/input/misc/aw8697.c b/drivers/input/misc/aw8697.c
+new file mode 100644
+index 000000000..b60bab540
+--- /dev/null
++++ b/drivers/input/misc/aw8697.c
+@@ -0,0 +1,334 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Awinic AW8697, a driver for linear resonant actuators.
++ *
++ * The chip can play waveforms from its own memory, but it also drives the actuator by
++ * itself at the resonance that it measures ("cont" mode).  That needs no firmware and is
++ * what this driver uses: force feedback of the rumble kind.
++ *
++ * Registers and the order of the steps follow aw8697.c of the vendor kernel.
++ * Copyright (c) 2019 AWINIC Technology CO., LTD, author: Nick Li <zhangzetao@awinic.com.cn>
++ */
++
++#include <linux/bitfield.h>
++#include <linux/delay.h>
++#include <linux/gpio/consumer.h>
++#include <linux/i2c.h>
++#include <linux/input.h>
++#include <linux/module.h>
++#include <linux/pm.h>
++#include <linux/property.h>
++#include <linux/regmap.h>
++
++#define AW8697_ID			0x00
++#define   AW8697_CHIP_ID		0x97
++#define   AW8697_SOFT_RESET		0xaa
++#define AW8697_SYSINT			0x02
++#define AW8697_SYSINTM			0x03
++#define   AW8697_SYSINTM_UVLO		BIT(5)
++#define AW8697_SYSCTRL			0x04
++#define   AW8697_SYSCTRL_RAMINIT	BIT(5)
++#define   AW8697_SYSCTRL_PLAY_MODE	GENMASK(3, 2)
++#define     AW8697_PLAY_MODE_CONT	2
++#define   AW8697_SYSCTRL_BOOST		BIT(1)
++#define   AW8697_SYSCTRL_STANDBY	BIT(0)
++#define AW8697_GO			0x05
++#define AW8697_DATCTRL			0x2b
++#define   AW8697_DATCTRL_FC		GENMASK(7, 6)
++#define   AW8697_DATCTRL_LPF		BIT(5)
++#define AW8697_PWMPRC			0x2d
++#define   AW8697_PWMPRC_PRC		BIT(7)
++#define AW8697_PWMDBG			0x2e
++#define   AW8697_PWMDBG_MODE		GENMASK(6, 5)
++#define     AW8697_PWM_24K		2
++#define AW8697_BSTDBG1			0x31
++#define AW8697_BSTCFG			0x34
++#define   AW8697_BSTCFG_PEAKCUR		GENMASK(2, 0)
++#define     AW8697_PEAKCUR_3P5A		5
++#define AW8697_ANADBG			0x35
++#define   AW8697_ANADBG_IOC		GENMASK(3, 2)
++#define     AW8697_IOC_4P65A		3
++#define AW8697_PRLVL			0x3e
++#define   AW8697_PRLVL_PR		BIT(7)
++#define AW8697_GLB_STATE		0x46
++#define   AW8697_GLB_STATE_MASK		GENMASK(3, 0)
++#define AW8697_BST_AUTO			0x47
++#define   AW8697_BST_AUTO_SW		BIT(2)
++#define AW8697_CONT_CTRL		0x48
++#define   AW8697_CONT_CTRL_ZC_DETECT	BIT(7)
++#define   AW8697_CONT_CTRL_CLOSED_LOOP	BIT(3)
++#define   AW8697_CONT_CTRL_AUTO_BRAKE	BIT(0)
++#define AW8697_F_PRE_H			0x49
++#define AW8697_TD_H			0x4b
++#define AW8697_TSET			0x4d
++#define AW8697_R_SPARE			0x5d
++#define AW8697_DETCTRL			0x5f
++#define   AW8697_DETCTRL_NO_PROTECT	BIT(5)
++#define   AW8697_DETCTRL_DIAG_GO	BIT(0)
++#define AW8697_ADCTEST			0x66
++#define   AW8697_ADCTEST_VBAT_HW_COMP	BIT(6)
++#define AW8697_ZC_THRSH_H		0x72
++#define AW8697_BEMF_VTHH_H		0x74
++#define AW8697_BEMF_NUM			0x78
++#define   AW8697_BEMF_NUM_BRK		GENMASK(3, 0)
++#define AW8697_TIME_NZC			0x7a
++#define AW8697_DRV_LVL			0x7b
++#define AW8697_DRV_LVL_OV		0x7c
++
++/* The values that the vendor of the Xiaomi 11T gives for its actuator. */
++#define AW8697_F0_COEFF			260	/* ns per unit, times 100 for f0 in 0.1 Hz */
++#define AW8697_DRV_LVL_MAX		0x3c
++#define AW8697_DRV_LVL_MIN		0x14	/* weaker than this it does not start */
++
++static const struct reg_sequence aw8697_setup[] = {
++	{ AW8697_BSTDBG1,	0x30 },
++	{ AW8697_BSTDBG1 + 1,	0xeb },
++	{ AW8697_BSTDBG1 + 2,	0xd4 },
++	{ AW8697_TSET,		0x1a },
++	{ AW8697_R_SPARE,	0x68 },
++	{ AW8697_BEMF_VTHH_H,	0x00 },
++	{ AW8697_BEMF_VTHH_H + 1, 0x08 },
++	{ AW8697_BEMF_VTHH_H + 2, 0x03 },
++	{ AW8697_BEMF_VTHH_H + 3, 0xf8 },
++	{ AW8697_TD_H,		0x00 },
++	{ AW8697_TD_H + 1,	0xef },
++	{ AW8697_ZC_THRSH_H,	0x08 },
++	{ AW8697_ZC_THRSH_H + 1, 0xf8 },
++	{ AW8697_TIME_NZC,	0x23 },
++};
++
++struct aw8697 {
++	struct i2c_client *client;
++	struct regmap *regmap;
++	struct input_dev *input;
++	struct gpio_desc *reset;
++	struct work_struct work;
++	u16 magnitude;
++	bool playing;
++};
++
++static const struct regmap_config aw8697_regmap_config = {
++	.reg_bits = 8,
++	.val_bits = 8,
++	.max_register = 0x7f,
++};
++
++static int aw8697_start(struct aw8697 *aw, u16 magnitude)
++{
++	unsigned int level, state;
++	int ret;
++
++	level = AW8697_DRV_LVL_MIN +
++		(AW8697_DRV_LVL_MAX - AW8697_DRV_LVL_MIN) * magnitude / U16_MAX;
++
++	ret = regmap_write(aw->regmap, AW8697_DRV_LVL, level);
++	if (ret)
++		return ret;
++	ret = regmap_write(aw->regmap, AW8697_DRV_LVL_OV, level);
++	if (ret || aw->playing)
++		return ret;
++
++	ret = regmap_update_bits(aw->regmap, AW8697_SYSCTRL,
++				 AW8697_SYSCTRL_PLAY_MODE | AW8697_SYSCTRL_BOOST |
++				 AW8697_SYSCTRL_STANDBY,
++				 FIELD_PREP(AW8697_SYSCTRL_PLAY_MODE, AW8697_PLAY_MODE_CONT));
++	if (ret)
++		return ret;
++	/* reading clears old faults, which would keep it from starting */
++	regmap_read(aw->regmap, AW8697_SYSINT, &state);
++	regmap_clear_bits(aw->regmap, AW8697_SYSINTM, AW8697_SYSINTM_UVLO);
++
++	ret = regmap_write(aw->regmap, AW8697_GO, 1);
++	if (!ret)
++		aw->playing = true;
++
++	return ret;
++}
++
++static int aw8697_stop(struct aw8697 *aw)
++{
++	unsigned int state;
++	int ret;
++
++	if (!aw->playing)
++		return 0;
++
++	/* it brakes the actuator by itself, then goes idle */
++	ret = regmap_write(aw->regmap, AW8697_GO, 0);
++	if (!ret)
++		regmap_read_poll_timeout(aw->regmap, AW8697_GLB_STATE, state,
++					 !(state & AW8697_GLB_STATE_MASK), 2000, 200000);
++	aw->playing = false;
++	regmap_set_bits(aw->regmap, AW8697_SYSINTM, AW8697_SYSINTM_UVLO);
++
++	return regmap_set_bits(aw->regmap, AW8697_SYSCTRL, AW8697_SYSCTRL_STANDBY) ?: ret;
++}
++
++static void aw8697_work(struct work_struct *work)
++{
++	struct aw8697 *aw = container_of(work, struct aw8697, work);
++	u16 magnitude = READ_ONCE(aw->magnitude);
++	int ret;
++
++	ret = magnitude ? aw8697_start(aw, magnitude) : aw8697_stop(aw);
++	if (ret)
++		dev_err_ratelimited(&aw->client->dev, "cannot %s: %d\n",
++				    magnitude ? "start" : "stop", ret);
++}
++
++static int aw8697_play(struct input_dev *input, void *data, struct ff_effect *effect)
++{
++	struct aw8697 *aw = input_get_drvdata(input);
++
++	/* called with interrupts off */
++	WRITE_ONCE(aw->magnitude, max(effect->u.rumble.strong_magnitude,
++				      effect->u.rumble.weak_magnitude));
++	schedule_work(&aw->work);
++
++	return 0;
++}
++
++static void aw8697_close(struct input_dev *input)
++{
++	struct aw8697 *aw = input_get_drvdata(input);
++
++	cancel_work_sync(&aw->work);
++	aw8697_stop(aw);
++}
++
++static int aw8697_init(struct aw8697 *aw, u32 f0)
++{
++	struct regmap *map = aw->regmap;
++	unsigned int val;
++	int ret;
++
++	ret = regmap_write(map, AW8697_ID, AW8697_SOFT_RESET);
++	if (ret)
++		return ret;
++	usleep_range(2000, 3000);
++
++	ret = regmap_set_bits(map, AW8697_SYSCTRL, AW8697_SYSCTRL_STANDBY);
++	if (ret)
++		return ret;
++	regmap_update_bits(map, AW8697_PWMDBG, AW8697_PWMDBG_MODE,
++			   FIELD_PREP(AW8697_PWMDBG_MODE, AW8697_PWM_24K));
++	ret = regmap_multi_reg_write(map, aw8697_setup, ARRAY_SIZE(aw8697_setup));
++	if (ret)
++		return ret;
++	regmap_update_bits(map, AW8697_ANADBG, AW8697_ANADBG_IOC,
++			   FIELD_PREP(AW8697_ANADBG_IOC, AW8697_IOC_4P65A));
++	regmap_update_bits(map, AW8697_BSTCFG, AW8697_BSTCFG_PEAKCUR,
++			   FIELD_PREP(AW8697_BSTCFG_PEAKCUR, AW8697_PEAKCUR_3P5A));
++	regmap_set_bits(map, AW8697_DETCTRL, AW8697_DETCTRL_NO_PROTECT);
++	regmap_clear_bits(map, AW8697_PWMPRC, AW8697_PWMPRC_PRC);
++	regmap_clear_bits(map, AW8697_PRLVL, AW8697_PRLVL_PR);
++	regmap_clear_bits(map, AW8697_BST_AUTO, AW8697_BST_AUTO_SW);
++
++	/* let it measure its offset */
++	regmap_set_bits(map, AW8697_SYSCTRL, AW8697_SYSCTRL_RAMINIT);
++	regmap_set_bits(map, AW8697_DETCTRL, AW8697_DETCTRL_DIAG_GO);
++	ret = regmap_read_poll_timeout(map, AW8697_DETCTRL, val,
++				       !(val & AW8697_DETCTRL_DIAG_GO), 500, 50000);
++	regmap_clear_bits(map, AW8697_SYSCTRL, AW8697_SYSCTRL_RAMINIT);
++	if (ret)
++		dev_warn(&aw->client->dev, "no offset calibration: %d\n", ret);
++
++	regmap_set_bits(map, AW8697_ADCTEST, AW8697_ADCTEST_VBAT_HW_COMP);
++	regmap_set_bits(map, AW8697_DATCTRL, AW8697_DATCTRL_FC | AW8697_DATCTRL_LPF);
++	regmap_update_bits(map, AW8697_BEMF_NUM, AW8697_BEMF_NUM_BRK, 3);
++	regmap_write(map, AW8697_CONT_CTRL, AW8697_CONT_CTRL_ZC_DETECT |
++		     AW8697_CONT_CTRL_CLOSED_LOOP | AW8697_CONT_CTRL_AUTO_BRAKE);
++
++	val = 1000000000 / (f0 * AW8697_F0_COEFF);
++	regmap_write(map, AW8697_F_PRE_H, val >> 8);
++
++	return regmap_write(map, AW8697_F_PRE_H + 1, val & 0xff);
++}
++
++static int aw8697_probe(struct i2c_client *client)
++{
++	struct device *dev = &client->dev;
++	struct aw8697 *aw;
++	unsigned int id;
++	u32 f0 = 1700;	/* 0.1 Hz */
++	int ret;
++
++	aw = devm_kzalloc(dev, sizeof(*aw), GFP_KERNEL);
++	if (!aw)
++		return -ENOMEM;
++
++	aw->client = client;
++	i2c_set_clientdata(client, aw);
++	INIT_WORK(&aw->work, aw8697_work);
++
++	aw->regmap = devm_regmap_init_i2c(client, &aw8697_regmap_config);
++	if (IS_ERR(aw->regmap))
++		return PTR_ERR(aw->regmap);
++
++	aw->reset = devm_gpiod_get_optional(dev, "reset", GPIOD_OUT_HIGH);
++	if (IS_ERR(aw->reset))
++		return dev_err_probe(dev, PTR_ERR(aw->reset), "no reset line\n");
++	usleep_range(5000, 6000);
++	gpiod_set_value_cansleep(aw->reset, 0);
++	usleep_range(5000, 6000);
++
++	ret = regmap_read(aw->regmap, AW8697_ID, &id);
++	if (ret)
++		return dev_err_probe(dev, ret, "no answer\n");
++	if (id != AW8697_CHIP_ID)
++		return dev_err_probe(dev, -ENODEV, "unknown chip %#x\n", id);
++
++	device_property_read_u32(dev, "awinic,f0-preset", &f0);
++	if (f0 < 500 || f0 > 4000)
++		return dev_err_probe(dev, -EINVAL, "impossible resonance\n");
++
++	ret = aw8697_init(aw, f0);
++	if (ret)
++		return dev_err_probe(dev, ret, "cannot set it up\n");
++
++	aw->input = devm_input_allocate_device(dev);
++	if (!aw->input)
++		return -ENOMEM;
++
++	aw->input->name = "aw8697-haptics";
++	aw->input->id.bustype = BUS_I2C;
++	aw->input->close = aw8697_close;
++	input_set_drvdata(aw->input, aw);
++	input_set_capability(aw->input, EV_FF, FF_RUMBLE);
++
++	ret = input_ff_create_memless(aw->input, NULL, aw8697_play);
++	if (ret)
++		return dev_err_probe(dev, ret, "no force feedback\n");
++
++	return input_register_device(aw->input);
++}
++
++static int aw8697_suspend(struct device *dev)
++{
++	struct aw8697 *aw = dev_get_drvdata(dev);
++
++	cancel_work_sync(&aw->work);
++
++	return aw8697_stop(aw);
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(aw8697_pm_ops, aw8697_suspend, NULL);
++
++static const struct of_device_id aw8697_of_match[] = {
++	{ .compatible = "awinic,aw8697" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, aw8697_of_match);
++
++static struct i2c_driver aw8697_driver = {
++	.probe = aw8697_probe,
++	.driver = {
++		.name = "aw8697",
++		.of_match_table = aw8697_of_match,
++		.pm = pm_sleep_ptr(&aw8697_pm_ops),
++	},
++};
++module_i2c_driver(aw8697_driver);
++
++MODULE_DESCRIPTION("Awinic AW8697 haptics driver");
++MODULE_LICENSE("GPL");
+-- 
+2.43.0
+

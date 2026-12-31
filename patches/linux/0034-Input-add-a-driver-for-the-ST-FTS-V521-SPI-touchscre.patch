@@ -1,0 +1,428 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 31 Dec 2026 18:45:16 +0200
+Subject: [PATCH] Input: add a driver for the ST FTS V521 SPI touchscreen
+
+Used in the Xiaomi 11T.  The controller runs the firmware from its own flash, which the driver never
+writes.
+---
+ drivers/input/touchscreen/Kconfig         |  11 +
+ drivers/input/touchscreen/Makefile        |   1 +
+ drivers/input/touchscreen/st-fts521-spi.c | 371 ++++++++++++++++++++++
+ 3 files changed, 383 insertions(+)
+ create mode 100644 drivers/input/touchscreen/st-fts521-spi.c
+
+diff --git a/drivers/input/touchscreen/Kconfig b/drivers/input/touchscreen/Kconfig
+index 0ba7e8689..1344de578 100644
+--- a/drivers/input/touchscreen/Kconfig
++++ b/drivers/input/touchscreen/Kconfig
+@@ -1240,6 +1240,17 @@ config TOUCHSCREEN_ST1232
+ 	  To compile this driver as a module, choose M here: the
+ 	  module will be called st1232_ts.
+ 
++config TOUCHSCREEN_ST_FTS521_SPI
++	tristate "STMicroelectronics FTS V521 (FTM5) SPI touchscreen"
++	depends on SPI
++	depends on GPIOLIB || COMPILE_TEST
++	help
++	  Say Y here if you have a STMicroelectronics FTS V521 touchscreen
++	  controller on an SPI bus, as in the Xiaomi 11T.
++
++	  To compile this driver as a module, choose M here: the
++	  module will be called st-fts521-spi.
++
+ config TOUCHSCREEN_STMFTS
+ 	tristate "STMicroelectronics STMFTS touchscreen"
+ 	depends on I2C
+diff --git a/drivers/input/touchscreen/Makefile b/drivers/input/touchscreen/Makefile
+index 8bd68a7d0..b27248eb7 100644
+--- a/drivers/input/touchscreen/Makefile
++++ b/drivers/input/touchscreen/Makefile
+@@ -81,6 +81,7 @@ obj-$(CONFIG_TOUCHSCREEN_S6SY761)	+= s6sy761.o
+ obj-$(CONFIG_TOUCHSCREEN_SILEAD)	+= silead.o
+ obj-$(CONFIG_TOUCHSCREEN_SIS_I2C)	+= sis_i2c.o
+ obj-$(CONFIG_TOUCHSCREEN_ST1232)	+= st1232.o
++obj-$(CONFIG_TOUCHSCREEN_ST_FTS521_SPI)	+= st-fts521-spi.o
+ obj-$(CONFIG_TOUCHSCREEN_STMFTS)	+= stmfts.o
+ obj-$(CONFIG_TOUCHSCREEN_STMPE)		+= stmpe-ts.o
+ obj-$(CONFIG_TOUCHSCREEN_SUN4I)		+= sun4i-ts.o
+diff --git a/drivers/input/touchscreen/st-fts521-spi.c b/drivers/input/touchscreen/st-fts521-spi.c
+new file mode 100644
+index 000000000..b075f2d18
+--- /dev/null
++++ b/drivers/input/touchscreen/st-fts521-spi.c
+@@ -0,0 +1,371 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * STMicroelectronics FTM5 ("FTS V521") touchscreen on SPI.
++ *
++ * Written for the Xiaomi 11T (agate).  The controller runs the firmware in its
++ * own flash; this driver never writes there.  The protocol is the one of the
++ * vendor driver (drivers/input/touchscreen/fts_spi in Xiaomi's agate kernel).
++ * Copyright (C) 2016, STMicroelectronics Limited.
++ */
++
++#include <linux/delay.h>
++#include <linux/gpio/consumer.h>
++#include <linux/input.h>
++#include <linux/input/mt.h>
++#include <linux/input/touchscreen.h>
++#include <linux/interrupt.h>
++#include <linux/module.h>
++#include <linux/regulator/consumer.h>
++#include <linux/spi/spi.h>
++#include <linux/unaligned.h>
++
++#define FTS_CMD_FIFO		0x87
++#define FTS_CMD_SCAN_MODE	0xa0
++#define FTS_CMD_FRAMEBUFFER_R	0xa7
++#define FTS_CMD_HW_REG_R	0xfb
++
++#define FTS_SCAN_ACTIVE		0x00
++#define FTS_SCAN_ACTIVE_TOUCH	0x01
++
++#define FTS_REG_CHIP_ID		0x20000000
++#define FTS_CHIP_ID		0x3640
++
++#define FTS_EVENT_SIZE		8
++#define FTS_FIFO_DEPTH		32
++#define FTS_EVENT_LEFT_MASK	0x1f	/* in the last byte: events still queued */
++
++/* The low nibble of touch events carries size bits, so look at the high one. */
++#define FTS_EVT_READY		0x03
++#define FTS_EVT_ENTER		0x1
++#define FTS_EVT_MOTION		0x2
++#define FTS_EVT_LEAVE		0x3
++#define FTS_EVT_ERROR		0xf
++#define FTS_ERR_WATCHDOG	0x06
++#define FTS_ERR_ESD		0xf0
++
++#define FTS_TYPE_HOVER		5
++
++#define FTS_SYSINFO_SIGNATURE	0xa5
++#define FTS_SYSINFO_SIZE	84	/* the part up to the resolution */
++
++#define FTS_MAX_FINGERS		10
++#define FTS_MAX_READ		(FTS_EVENT_SIZE * FTS_FIFO_DEPTH)
++#define FTS_MAX_BAD_READS	50
++
++struct fts {
++	struct spi_device *spi;
++	struct input_dev *input;
++	struct gpio_desc *reset;
++	struct touchscreen_properties prop;
++	unsigned int bad_reads;
++	u8 events[FTS_MAX_READ];
++
++	/* for DMA; one dummy byte comes ahead of every answer */
++	u8 tx[8] __aligned(ARCH_DMA_MINALIGN);
++	u8 rx[1 + FTS_MAX_READ] __aligned(ARCH_DMA_MINALIGN);
++};
++
++static int fts_read(struct fts *fts, const u8 *cmd, size_t cmd_len, u8 *buf, size_t len)
++{
++	struct spi_transfer xfer[] = {
++		{ .tx_buf = fts->tx, .len = cmd_len },
++		{ .rx_buf = fts->rx, .len = len + 1,
++		  .delay = { .value = 20, .unit = SPI_DELAY_UNIT_USECS } },
++	};
++	int ret;
++
++	memcpy(fts->tx, cmd, cmd_len);
++	ret = spi_sync_transfer(fts->spi, xfer, ARRAY_SIZE(xfer));
++	if (!ret)
++		memcpy(buf, fts->rx + 1, len);
++
++	return ret;
++}
++
++static int fts_write(struct fts *fts, const u8 *cmd, size_t len)
++{
++	struct spi_transfer xfer = {
++		.tx_buf = fts->tx, .len = len,
++		.delay = { .value = 20, .unit = SPI_DELAY_UNIT_USECS },
++	};
++
++	memcpy(fts->tx, cmd, len);
++
++	return spi_sync_transfer(fts->spi, &xfer, 1);
++}
++
++static int fts_read_event(struct fts *fts, u8 *event, unsigned int count)
++{
++	static const u8 cmd[] = { FTS_CMD_FIFO };
++
++	return fts_read(fts, cmd, sizeof(cmd), event, count * FTS_EVENT_SIZE);
++}
++
++static int fts_scan(struct fts *fts, bool on)
++{
++	const u8 cmd[] = {
++		FTS_CMD_SCAN_MODE, FTS_SCAN_ACTIVE, on ? FTS_SCAN_ACTIVE_TOUCH : 0,
++	};
++
++	return fts_write(fts, cmd, sizeof(cmd));
++}
++
++/* Reset, then wait until the firmware reports that it runs. */
++static int fts_reset(struct fts *fts)
++{
++	u8 event[FTS_EVENT_SIZE] = {};
++	int try, i, ret;
++
++	for (try = 0; try < 3; try++) {
++		gpiod_set_value_cansleep(fts->reset, 1);
++		msleep(20);
++		gpiod_set_value_cansleep(fts->reset, 0);
++
++		for (i = 0; i < 50; i++) {
++			usleep_range(2000, 3000);
++			ret = fts_read_event(fts, event, 1);
++			if (ret)
++				return ret;
++			if (event[0] == FTS_EVT_READY)
++				return 0;
++		}
++	}
++
++	dev_err(&fts->spi->dev, "no answer after reset, last read %*ph\n",
++		FTS_EVENT_SIZE, event);
++
++	return -ENODEV;
++}
++
++static void fts_identify(struct fts *fts)
++{
++	static const u8 sysinfo_cmd[] = { FTS_CMD_FRAMEBUFFER_R, 0, 0 };
++	struct device *dev = &fts->spi->dev;
++	u8 id_cmd[5] = { FTS_CMD_HW_REG_R };
++	u8 info[FTS_SYSINFO_SIZE];
++	u8 id[2];
++
++	put_unaligned_be32(FTS_REG_CHIP_ID, id_cmd + 1);
++	if (fts_read(fts, id_cmd, sizeof(id_cmd), id, sizeof(id)))
++		return;
++	if (get_unaligned_be16(id) != FTS_CHIP_ID)
++		dev_warn(dev, "unexpected chip %*ph\n", 2, id);
++
++	if (fts_read(fts, sysinfo_cmd, sizeof(sysinfo_cmd), info, sizeof(info)))
++		return;
++	if (info[0] != FTS_SYSINFO_SIGNATURE) {
++		dev_warn(dev, "no system info: %*ph\n", 8, info);
++		return;
++	}
++	dev_info(dev, "chip %*ph, firmware %#06x, config %#06x, resolution %ux%u\n", 2, id,
++		 get_unaligned_le16(info + 16), get_unaligned_le16(info + 20),
++		 get_unaligned_le16(info + 80), get_unaligned_le16(info + 82));
++}
++
++static void fts_release_all(struct fts *fts)
++{
++	int i;
++
++	for (i = 0; i < FTS_MAX_FINGERS; i++) {
++		input_mt_slot(fts->input, i);
++		input_mt_report_slot_inactive(fts->input);
++	}
++	input_mt_sync_frame(fts->input);
++	input_sync(fts->input);
++}
++
++static void fts_touch_event(struct fts *fts, const u8 *event)
++{
++	unsigned int slot = event[1] >> 4;
++	bool down = event[0] >> 4 != FTS_EVT_LEAVE && (event[1] & 0xf) != FTS_TYPE_HOVER;
++
++	if (slot >= FTS_MAX_FINGERS)
++		return;
++
++	input_mt_slot(fts->input, slot);
++	if (!input_mt_report_slot_state(fts->input, MT_TOOL_FINGER, down))
++		return;
++
++	touchscreen_report_pos(fts->input, &fts->prop, get_unaligned_le16(event + 2),
++			       get_unaligned_le16(event + 4), true);
++	input_report_abs(fts->input, ABS_MT_TOUCH_MAJOR,
++			 ((event[0] & 0x0c) << 2 | event[6] >> 4) * 16);
++	input_report_abs(fts->input, ABS_MT_TOUCH_MINOR,
++			 ((event[7] & 0xc0) >> 2 | (event[6] & 0x0f)) * 16);
++}
++
++static irqreturn_t fts_irq(int irq, void *data)
++{
++	struct fts *fts = data;
++	struct device *dev = &fts->spi->dev;
++	unsigned int left = 0, i;
++	bool restart = false;
++
++	if (fts_read_event(fts, fts->events, 1) || !fts->events[0] || fts->events[0] == 0xff)
++		goto bad;
++	fts->bad_reads = 0;
++
++	left = min_t(unsigned int, fts->events[7] & FTS_EVENT_LEFT_MASK, FTS_FIFO_DEPTH - 1);
++	if (left && fts_read_event(fts, fts->events + FTS_EVENT_SIZE, left))
++		left = 0;
++
++	for (i = 0; i <= left; i++) {
++		const u8 *event = fts->events + i * FTS_EVENT_SIZE;
++
++		if (!event[0])
++			break;
++
++		switch (event[0] >> 4) {
++		case FTS_EVT_ENTER:
++		case FTS_EVT_MOTION:
++		case FTS_EVT_LEAVE:
++			fts_touch_event(fts, event);
++			break;
++		case FTS_EVT_ERROR:
++			dev_warn_ratelimited(dev, "error event %*ph\n", FTS_EVENT_SIZE, event);
++			if (event[1] == FTS_ERR_ESD || event[1] == FTS_ERR_WATCHDOG)
++				restart = true;
++			break;
++		default:
++			if (event[0] == FTS_EVT_READY) {	/* it restarted by itself */
++				fts_release_all(fts);
++				fts_scan(fts, true);
++			}
++			break;
++		}
++	}
++	input_mt_sync_frame(fts->input);
++	input_sync(fts->input);
++
++	if (restart) {
++		fts_release_all(fts);
++		if (!fts_reset(fts))
++			fts_scan(fts, true);
++	}
++
++	return IRQ_HANDLED;
++
++bad:
++	/* The line is level triggered: do not let a dead chip take a CPU. */
++	if (++fts->bad_reads == FTS_MAX_BAD_READS) {
++		dev_err(dev, "interrupts without events, touch is off\n");
++		disable_irq_nosync(irq);
++	}
++
++	return IRQ_HANDLED;
++}
++
++static int fts_probe(struct spi_device *spi)
++{
++	struct device *dev = &spi->dev;
++	struct input_dev *input;
++	struct fts *fts;
++	int ret;
++
++	fts = devm_kzalloc(dev, sizeof(*fts), GFP_KERNEL);
++	if (!fts)
++		return -ENOMEM;
++	fts->spi = spi;
++	spi_set_drvdata(spi, fts);
++
++	spi->mode = SPI_MODE_0;
++	spi->bits_per_word = 8;
++	ret = spi_setup(spi);
++	if (ret)
++		return ret;
++
++	fts->reset = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
++	if (IS_ERR(fts->reset))
++		return dev_err_probe(dev, PTR_ERR(fts->reset), "no reset line\n");
++
++	ret = devm_regulator_get_enable(dev, "dvdd");
++	if (ret)
++		return dev_err_probe(dev, ret, "no dvdd\n");
++	ret = devm_regulator_get_enable(dev, "avdd");
++	if (ret)
++		return dev_err_probe(dev, ret, "no avdd\n");
++
++	ret = fts_reset(fts);
++	if (ret)
++		return ret;
++	fts_identify(fts);
++
++	input = devm_input_allocate_device(dev);
++	if (!input)
++		return -ENOMEM;
++	fts->input = input;
++	input->name = "ST FTS521 touchscreen";
++	input->id.bustype = BUS_SPI;
++
++	input_set_abs_params(input, ABS_MT_POSITION_X, 0, 0, 0, 0);
++	input_set_abs_params(input, ABS_MT_POSITION_Y, 0, 0, 0, 0);
++	touchscreen_parse_properties(input, true, &fts->prop);
++	if (!fts->prop.max_x || !fts->prop.max_y)
++		return dev_err_probe(dev, -EINVAL, "no touchscreen-size-x/y\n");
++	input_set_abs_params(input, ABS_MT_TOUCH_MAJOR, 0, 63 * 16, 0, 0);
++	input_set_abs_params(input, ABS_MT_TOUCH_MINOR, 0, 63 * 16, 0, 0);
++
++	ret = input_mt_init_slots(input, FTS_MAX_FINGERS, INPUT_MT_DIRECT);
++	if (ret)
++		return ret;
++	ret = input_register_device(input);
++	if (ret)
++		return ret;
++
++	ret = fts_scan(fts, true);
++	if (ret)
++		return dev_err_probe(dev, ret, "cannot start scanning\n");
++
++	/* The trigger type comes from the device tree. */
++	return devm_request_threaded_irq(dev, spi->irq, NULL, fts_irq, IRQF_ONESHOT,
++					 "fts521", fts);
++}
++
++static int fts_suspend(struct device *dev)
++{
++	struct fts *fts = dev_get_drvdata(dev);
++
++	disable_irq(fts->spi->irq);
++	fts_release_all(fts);
++
++	return fts_scan(fts, false);
++}
++
++static int fts_resume(struct device *dev)
++{
++	struct fts *fts = dev_get_drvdata(dev);
++	int ret;
++
++	ret = fts_scan(fts, true);
++	enable_irq(fts->spi->irq);
++
++	return ret;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(fts_pm_ops, fts_suspend, fts_resume);
++
++static const struct of_device_id fts_of_match[] = {
++	{ .compatible = "st,fts521-spi" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, fts_of_match);
++
++static const struct spi_device_id fts_spi_ids[] = {
++	{ "fts521-spi" },
++	{ }
++};
++MODULE_DEVICE_TABLE(spi, fts_spi_ids);
++
++static struct spi_driver fts_driver = {
++	.driver = {
++		.name = "st-fts521-spi",
++		.of_match_table = fts_of_match,
++		.pm = pm_sleep_ptr(&fts_pm_ops),
++	},
++	.id_table = fts_spi_ids,
++	.probe = fts_probe,
++};
++module_spi_driver(fts_driver);
++
++MODULE_DESCRIPTION("STMicroelectronics FTS V521 SPI touchscreen");
++MODULE_LICENSE("GPL");
+-- 
+2.43.0
+

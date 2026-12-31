@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: miyoubiix <dayesofficial@gmail.com>
+Date: Sun, 27 Dec 2026 22:15:57 +0800
+Subject: [PATCH] media: mediatek: seninf: balance PHY power on stream start
+ errors
+
+Propagate PHY startup errors and release the runtime PM reference.
+Drop PHY power when the sensor fails to start so the next camera can
+acquire a clean receiver.
+
+Assisted-by: OpenAI Codex
+---
+ drivers/media/platform/mediatek/isp6s/seninf/mtk_seninf.c | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/media/platform/mediatek/isp6s/seninf/mtk_seninf.c b/drivers/media/platform/mediatek/isp6s/seninf/mtk_seninf.c
+index 46f056de8..9bf1bf1aa 100644
+--- a/drivers/media/platform/mediatek/isp6s/seninf/mtk_seninf.c
++++ b/drivers/media/platform/mediatek/isp6s/seninf/mtk_seninf.c
+@@ -1322,7 +1322,11 @@ static int seninf_s_stream(struct v4l2_subdev *sd, int enable)
+ 			return -EINVAL;
+ 		}
+ 
+-		phy_power_on(ctx->phy);
++		ret = phy_power_on(ctx->phy);
++		if (ret) {
++			pm_runtime_put_sync(ctx->dev);
++			return ret;
++		}
+ 
+ 		ret = config_hw(ctx);
+ 		if (ret) {
+@@ -1336,6 +1340,7 @@ static int seninf_s_stream(struct v4l2_subdev *sd, int enable)
+ 		ret = v4l2_subdev_call(ctx->sensor_sd, video, s_stream, 1);
+ 		if (ret) {
+ 			dev_dbg(ctx->dev, "sensor stream-on ret %d\n", ret);
++			phy_power_off(ctx->phy);
+ 			g_seninf_ops->_set_idle(ctx);
+ 			mtk_seninf_release_mux(ctx);
+ 			seninf_dfs_set(ctx, 0);
+-- 
+2.43.0
+

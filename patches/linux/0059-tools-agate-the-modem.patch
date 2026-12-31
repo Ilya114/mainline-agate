@@ -1,0 +1,1295 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 31 Dec 2026 18:45:29 +0200
+Subject: [PATCH] tools: agate: the modem
+
+The file server and the start of the modem, the choice of the SIM card, the PIN without showing it, and
+the way to ModemManager.  The protocol follows ccci-fsd and ccci-rpcd of Serlk
+(github.com/Serlk/titan2-tools, GPL-2.0-or-later).
+---
+ tools/agate/arch/agate-modem | 1273 ++++++++++++++++++++++++++++++++++
+ 1 file changed, 1273 insertions(+)
+ create mode 100755 tools/agate/arch/agate-modem
+
+diff --git a/tools/agate/arch/agate-modem b/tools/agate/arch/agate-modem
+new file mode 100755
+index 000000000..09339cb01
+--- /dev/null
++++ b/tools/agate/arch/agate-modem
+@@ -0,0 +1,1273 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: GPL-2.0-or-later
++"""The modem of the phone: its files and its start.  The rest is up to ModemManager.
++
++  agate-modem status            state, network, signal, data; without the personal numbers
++  agate-modem start | stop      once, by hand
++  agate-modem phosh [APN]       set it up: the modem starts with the phone and gives Phosh
++                                signal, mobile data and SMS.  Needs the package
++                                modemmanager-agate.  Also to change the APN
++  agate-modem copy              copy the modem's files from nvdata, nvcfg, protect1, protect2
++                                and the name of the phone from vendor; "phosh" does it, too
++  agate-modem sim [1|2] [APN]   which of the two SIM cards works; the choice stays, and each
++                                has its own APN.  The modem starts anew for it
++
++Not with the phone any more: sudo systemctl disable --now agate-modem
++
++The files hold the IMEI and the radio calibration of this very phone.  They stay on it,
++readable by root only: do not publish them.  The modem works on a second copy in RAM
++(/run/agate-modem), so whatever it writes is gone after "stop" and reaches neither
++the partitions nor the first copy.
++
++The protocol and the return codes follow ccci-fsd and ccci-rpcd of Serlk
++(github.com/Serlk/titan2-tools, github.com/Sidekick-Mobile/ccci-fsd, GPL-2.0-or-later).
++"""
++import errno
++import fnmatch
++import glob
++import os
++import re
++import select
++import shutil
++import signal
++import stat
++import struct
++import subprocess
++import sys
++import threading
++import time
++
++KEEP = '/var/lib/agate/modem'
++PROPS = '/var/lib/agate/modem.prop'
++RUN = '/run/agate-modem'
++MNT = '/run/agate-modem-mnt'
++UNIT = 'agate-modem.service'
++STEP = '/run/agate-modem-step'		# how far the start got
++STARTING = '/var/lib/agate/modem-starting'
++APN = '/var/lib/agate/modem.apn'		# of the second SIM card: modem.apn2
++SIM = '/var/lib/agate/modem.sim'
++UNIT_FILE = '/etc/systemd/system/' + UNIT
++UNIT_TEXT = '''[Unit]
++Description=The modem and its files
++After=agate-firstboot.service agate-wireless.service NetworkManager.service systemd-resolved.service
++ConditionPathExists=/proc/device-tree/modem@10209000
++
++[Service]
++ExecStart=/usr/local/bin/agate-modem serve
++KillMode=mixed
++TimeoutStopSec=40
++
++[Install]
++WantedBy=multi-user.target
++'''
++NM_FILE = '/etc/NetworkManager/conf.d/50-agate-modem.conf'
++NM_TEXT = '''# parts of the modem, not devices of their own
++[device-ccmni]
++match-device=interface-name:ccmni*
++managed=0
++'''
++# While this file is there, ModemManager may take the port of the modem.  It must not do so
++# before the SIM card and the radio are on, or two programs would talk at once.
++FLAG = '/run/agate-modem-mm'
++PLUGIN = '/usr/lib/ModemManager/libmm-plugin-mtk-ccci.so'
++CONN = 'mobile'
++UDEV_FILE = '/etc/udev/rules.d/81-agate-modem.rules'
++UDEV_TEXT = f'''# agate-modem: when and how ModemManager gets the modem
++ACTION=="remove", GOTO="agate_modem_end"
++SUBSYSTEM=="wwan", SUBSYSTEMS=="platform", DRIVERS=="mtk-ccci", GOTO="agate_modem"
++SUBSYSTEM=="net", KERNEL=="ccmni[0-9]", GOTO="agate_modem"
++GOTO="agate_modem_end"
++
++LABEL="agate_modem"
++TEST!="{FLAG}", ENV{{ID_MM_CANDIDATE}}="", GOTO="agate_modem_end"
++ENV{{DEVTYPE}}=="wwan_dev", GOTO="agate_modem_end"
++ENV{{ID_MM_CANDIDATE}}="1", ENV{{ID_MM_MTK_CCCI}}="1", ENV{{ID_MM_PHYSDEV_UID}}="agate-md1"
++SUBSYSTEM=="wwan", ENV{{ID_MM_PORT_TYPE_AT_PRIMARY}}="1"
++
++LABEL="agate_modem_end"
++'''
++MM_FILE = '/etc/systemd/system/ModemManager.service.d/50-agate-modem.conf'
++MM_TEXT = '''# The modem stays on while the phone sleeps and wakes it up for a call or a message
++[Service]
++ExecStart=
++ExecStart=/usr/bin/ModemManager --test-quick-suspend-resume
++'''
++CTL = '/sys/bus/platform/drivers/mtk-ccci/10209000.modem'
++# partition, directory in it, directory in our copy, must exist
++FROM = (('nvdata', 'md', 'nvdata/md', True), ('nvdata', 'md_cmn', 'nvdata/md_cmn', False),
++        ('protect1', 'md', 'protect_f/md', False), ('protect2', 'md', 'protect_s/md', False),
++        ('nvcfg', '', 'nvcfg', False))
++# drive: directory, may be written (in the RAM copy)
++DRIVES = {'Z': ('nvdata/md', 1), 'V': ('nvdata/md_cmn', 1), 'X': ('protect_f/md', 1),
++          'Y': ('protect_s/md', 1), 'S': ('nvcfg', 1), 'U': ('mdlpm', 1), 'W': ('firmware', 0),
++          'R': ('etc_md', 0), 'T': ('mdota', 0), 'Q': ('vendor_de_md', 0)}
++
++OK, PARAM, BAD_NAME, NO_HANDLE, NO_MORE, NOT_FOUND = 0, -2, -3, -5, -6, -9
++BAD_HANDLE, DENIED, GENERAL, NO_PATH, FULL = -10, -16, -18, -19, -22
++WRITE_PROT, EXISTS, READ_ONLY = -30, -36, -45
++O_RDONLY, O_DIR, O_CREATE, O_TRUNC = 0x100, 0x800, 0x10000, 0x20000
++FRAG = 0xD80			# argument bytes in one packet
++REQ_MAX = 0x40C8		# argument bytes in one request
++READ_MAX, CREAD_MAX, CREADX_MAX = 0x40AC, 0x40A0, 0x4098
++FILE_MAX = 64 << 20
++OPS = dict(enumerate('''Open Seek Read Write Close CloseAll CreateDir RemoveDir GetFileSize
++GetFolderSize Rename Move Count GetDiskInfo Delete GetAttributes OpenVariant FindFirst FindNext
++FindClose Nop15 Nop16 Shutdown XDelete Nop19 GetDrive GetClusterSize Nop1C OTPWrite OTPRead
++OTPQueryLength OTPLock Restore CombinedRead BinaryRegion CombinedWrite GetFileDetail
++CombinedReadEx'''.split(), 0x1001))
++
++
++class Fs(Exception):
++    """An error code for the modem"""
++    def __init__(self, code):
++        super().__init__(code)
++        self.code = code
++
++
++def log(*a):
++    print(f'{time.monotonic():10.3f}', *a, flush=True)
++
++
++# ---- the copy ------------------------------------------------------------------------
++
++def partition(name):
++    for path in glob.glob('/sys/class/block/sd*/uevent'):
++        if f'PARTNAME={name}\n' in open(path).read():
++            return '/dev/' + path.split('/')[4]
++    return None
++
++
++def mounted(dev):
++    os.makedirs(MNT, mode=0o700, exist_ok=True)
++    errors = []
++    for kind, opt in (('ext4', 'ro,noload'), ('erofs', 'ro'), ('f2fs', 'ro,norecovery')):
++        r = subprocess.run(['mount', '-t', kind, '-o', opt + ',nosuid,nodev,noexec', dev, MNT],
++                           stderr=subprocess.PIPE, text=True)
++        if r.returncode == 0:
++            return
++        errors.append(r.stderr.strip())
++    raise OSError('; '.join(errors))
++
++
++def logical(dev):
++    """The logical partitions in super: name -> [(sectors, first sector in super)]"""
++    found = {}
++    with open(dev, 'rb') as f:
++        f.seek(4096)
++        g = f.read(4096)
++        magic, _ = struct.unpack_from('<II', g)
++        assert magic == 0x616c4467, 'super has no geometry block'
++        meta_max, slots, _ = struct.unpack_from('<III', g, 40)
++        for slot in range(slots):
++            at = 4096 * 3 + slot * meta_max
++            f.seek(at)
++            h = f.read(256)
++            if struct.unpack_from('<I', h)[0] != 0x414c5030:
++                continue
++            hsize = struct.unpack_from('<I', h, 8)[0]
++            tsize = struct.unpack_from('<I', h, 44)[0]
++            po, pn, pe, eo, en, ee = struct.unpack_from('<6I', h, 80)
++            f.seek(at + hsize)
++            t = f.read(tsize)
++            for i in range(pn):
++                p = t[po + i * pe:]
++                name = p[:36].split(b'\0')[0].decode()
++                _, first, num = struct.unpack_from('<III', p, 36)
++                ext = [struct.unpack_from('<QIQI', t, eo + j * ee) for j in range(first, first + num)]
++                if ext and all(kind == 0 and src == 0 for _, kind, _, src in ext):
++                    found.setdefault(name, []).append([(n, start) for n, _, start, _ in ext])
++    return found
++
++
++def read_props(top):
++    """ro.product.* as the makers of this phone wrote them"""
++    got = {}
++    for name in ('build.prop', 'default.prop', 'etc/build.prop'):
++        try:
++            for line in open(os.path.join(top, name), errors='replace'):
++                key, eq, value = line.strip().partition('=')
++                if eq and re.fullmatch(r'ro\.product\.[a-z.]+', key):
++                    got.setdefault(key, value)
++        except OSError:
++            pass
++    return got
++
++
++def copy_props():
++    """The modem asks for the name of the phone and stops without it.  Take the real one
++    from the vendor partition."""
++    dev = partition('super')
++    if not dev:
++        sys.exit('no partition super')
++    got = {}
++    for name, versions in sorted(logical(dev).items()):
++        if name not in ('vendor', 'vendor_a', 'vendor_b'):
++            continue
++        for ext in versions:
++            table, at = '', 0
++            for n, start in ext:
++                table += f'{at} {n} linear {dev} {start}\n'
++                at += n
++            r = subprocess.run(['dmsetup', 'create', 'agate-modem', '--readonly'], input=table,
++                               stderr=subprocess.PIPE, text=True)
++            if r.returncode:
++                print('dmsetup:', r.stderr.strip())
++                continue
++            try:
++                mounted('/dev/mapper/agate-modem')
++                try:
++                    got = got or read_props(MNT)
++                finally:
++                    subprocess.run(['umount', MNT], check=True)
++            except OSError as e:
++                print(f'{name}: {e}')
++            finally:
++                subprocess.run(['udevadm', 'settle'])
++                subprocess.run(['dmsetup', 'remove', 'agate-modem'])
++    if not got.get('ro.product.vendor.name'):
++        print('There is no ro.product.vendor.name in vendor, only:', ' '.join(got) or 'nothing')
++        return got
++    with open(PROPS, 'w') as f:
++        f.write(''.join(f'{k}={v}\n' for k, v in sorted(got.items())))
++    print(f'The name of the phone in vendor: {got["ro.product.vendor.name"]}')
++    return got
++
++
++def props():
++    try:
++        return dict(x.rstrip('\n').split('=', 1) for x in open(PROPS))
++    except OSError:
++        return copy_props()
++
++
++def copy_tree(src, dst):
++    """Plain files and directories only: files, bytes"""
++    os.makedirs(dst, mode=0o700, exist_ok=True)
++    n = size = 0
++    for e in os.scandir(src):
++        to = os.path.join(dst, e.name)
++        if e.is_dir(follow_symlinks=False):
++            if e.name == 'lost+found':
++                continue
++            a, b = copy_tree(e.path, to)
++            n, size = n + a, size + b
++        elif e.is_file(follow_symlinks=False):
++            shutil.copyfile(e.path, to)
++            os.utime(to, ns=(e.stat().st_atime_ns, e.stat().st_mtime_ns))
++            n, size = n + 1, size + e.stat().st_size
++    return n, size
++
++
++def cmd_copy():
++    new = KEEP + '.new'
++    shutil.rmtree(new, ignore_errors=True)
++    os.makedirs(new, mode=0o700)
++    try:
++        for name, sub, to, must in FROM:
++            dev = partition(name)
++            try:
++                if not dev:
++                    raise OSError('no such partition')
++                mounted(dev)
++                try:
++                    src = os.path.join(MNT, sub)
++                    if not os.path.isdir(src):
++                        raise OSError(f'no directory {sub}; there is: ' +
++                                      ' '.join(sorted(os.listdir(MNT))[:20]))
++                    n, size = copy_tree(src, os.path.join(new, to))
++                    print(f'{name}/{sub}: {n} files, {size // 1024} KiB -> {to}')
++                    if must and not n:
++                        raise OSError('empty')
++                finally:
++                    subprocess.run(['umount', MNT], check=True)
++            except OSError as e:
++                print(f'{name}/{sub}: {e}')
++                if must:
++                    sys.exit('The modem cannot work without these. Nothing is changed.')
++        os.sync()
++        old = KEEP + '.old'
++        shutil.rmtree(old, ignore_errors=True)
++        if os.path.isdir(KEEP):
++            os.rename(KEEP, old)
++        os.rename(new, KEEP)
++        shutil.rmtree(old, ignore_errors=True)
++    finally:
++        shutil.rmtree(new, ignore_errors=True)
++    copy_props()
++    print(f'Copied to {KEEP}. Private: IMEI and calibration, do not publish.')
++
++
++# ---- the file server -----------------------------------------------------------------
++
++def pack(args):
++    out = struct.pack('<I', len(args))
++    for a in args:
++        if isinstance(a, int):
++            a = struct.pack('<I', a & 0xffffffff)
++        out += struct.pack('<I', len(a)) + a + bytes(-len(a) % 4)
++    return out
++
++
++def unpack(b):
++    if len(b) < 4:
++        raise Fs(PARAM)
++    n, = struct.unpack_from('<I', b)
++    if n > 6:
++        raise Fs(PARAM)
++    at, args = 4, []
++    for _ in range(n):
++        if len(b) - at < 4:
++            raise Fs(PARAM)
++        size, = struct.unpack_from('<I', b, at)
++        at += 4
++        if size > len(b) - at:
++            raise Fs(PARAM)
++        args.append(b[at:at + size])
++        at += (size + 3) & ~3
++    return args
++
++
++def num(args, i, signed=False):
++    if i >= len(args) or len(args[i]) < 4:
++        raise Fs(PARAM)
++    return struct.unpack_from('<i' if signed else '<I', args[i])[0]
++
++
++def text(b):
++    s = b[:len(b) & ~1].decode('utf-16-le', 'replace')
++    return s.split('\0')[0]
++
++
++def printable(b):
++    return ''.join(c if ' ' <= c <= '~' else '?' for c in text(b))[:200]
++
++
++def host(e, missing=NOT_FOUND):
++    return {errno.ENOENT: missing, errno.ENOTDIR: missing, errno.EISDIR: DENIED,
++            errno.EACCES: DENIED, errno.EPERM: DENIED, errno.ENOSPC: FULL,
++            errno.EEXIST: EXISTS, errno.ENOTEMPTY: EXISTS}.get(e.errno, GENERAL)
++
++
++class Handle:
++    def __init__(self, path, name, f=None, write=False, find=None):
++        self.path, self.name, self.f, self.write, self.find = path, name, f, write, find
++        self.pos = 0
++
++
++class Files:
++    def __init__(self, root):
++        self.root, self.h = root, {}
++
++    def path(self, arg):
++        """'Z:\\\\DIR\\\\FILE' -> (path below our root, may be written)"""
++        s = text(arg)
++        m = re.fullmatch(r'([A-Za-z]):((?:[\\/].*)?)', s)
++        if not m or not all(' ' <= c <= '~' for c in s) or re.search(r'[<>:"|?*]', m[2]):
++            raise Fs(BAD_NAME)
++        if m[1].upper() not in DRIVES:
++            raise Fs(NO_PATH)
++        parts = [p for p in re.split(r'[\\/]', m[2]) if p]
++        if '..' in parts or '.' in parts:
++            raise Fs(DENIED)
++        if any(len(p) > 240 for p in parts):
++            raise Fs(BAD_NAME)
++        base, write = DRIVES[m[1].upper()]
++        return os.path.join(self.root, base, *parts), bool(write)
++
++    def top(self, path):
++        return any(path == os.path.join(self.root, d) for d, _ in DRIVES.values())
++
++    def handle(self, args, plain=True):
++        h = self.h.get(num(args, 0))
++        if not h or (plain and not h.f):
++            raise Fs(BAD_HANDLE)
++        return h
++
++    def add(self, h):
++        for i in range(1, 129):
++            if i not in self.h:
++                self.h[i] = h
++                return i
++        if h.f:
++            h.f.close()
++        raise Fs(NO_HANDLE)
++
++    def close(self, i):
++        h = self.h.pop(i)
++        if h.f:
++            h.f.close()
++
++    def close_all(self):
++        for i in list(self.h):
++            self.close(i)
++
++    def open(self, arg, flags):
++        path, may = self.path(arg)
++        name = printable(arg)
++        try:
++            isdir = os.path.isdir(path)
++            if flags & O_DIR:
++                if not isdir:
++                    raise Fs(NOT_FOUND)
++                return self.add(Handle(path, name))
++            if isdir:
++                raise Fs(DENIED)
++            there, change = os.path.exists(path), flags & (O_CREATE | O_TRUNC)
++            if not there and not change:
++                raise Fs(NOT_FOUND)
++            if (not there or flags & O_TRUNC) and not may:
++                raise Fs(WRITE_PROT)
++            write = bool(change or not flags & O_RDONLY)
++            mode = os.O_RDWR if may else os.O_RDONLY
++            if not there:
++                mode |= os.O_CREAT
++            if flags & O_TRUNC:
++                mode |= os.O_TRUNC
++            fd = os.open(path, mode | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
++            return self.add(Handle(path, name, os.fdopen(fd, 'r+b' if may else 'rb', 0),
++                                   write and may))
++        except OSError as e:
++            raise Fs(host(e)) from None
++
++    def seek(self, h, off, whence):
++        if not h.f:
++            raise Fs(BAD_HANDLE)
++        if whence > 2:
++            raise Fs(PARAM)
++        pos = (0, h.pos, self.size(h))[whence] + off
++        if pos < 0:
++            raise Fs(GENERAL)
++        h.pos = pos
++        return pos
++
++    @staticmethod
++    def size(h):
++        if not h.f:
++            raise Fs(BAD_HANDLE)
++        return os.fstat(h.f.fileno()).st_size
++
++    @staticmethod
++    def read(h, size):
++        if not h.f:
++            raise Fs(BAD_HANDLE)
++        data = os.pread(h.f.fileno(), size, h.pos)
++        h.pos += len(data)
++        return data
++
++    @staticmethod
++    def write(h, data):
++        if not h.f:
++            raise Fs(BAD_HANDLE)
++        if not h.write:
++            raise Fs(DENIED)
++        if h.pos + len(data) > FILE_MAX:
++            raise Fs(FULL)
++        try:
++            n = os.pwrite(h.f.fileno(), data, h.pos) if data else 0
++        except OSError as e:
++            raise Fs(host(e)) from None
++        h.pos += n
++        return n
++
++    # -- compound operations: several steps in one request
++    def combined(self, op, args):
++        write, ex = op == 0x1024, op == 0x1026
++        done = err = got = size = 0
++        written, i, data = 0, -1, b''
++        try:
++            words = {0x1022: 9, 0x1024: 9, 0x1026: 11}[op]
++            if len(args) < (3 if write else 2) or len(args[1]) < words * 4:
++                raise Fs(PARAM)
++            w = struct.unpack_from(f'<{words}I', args[1])
++            mask, flags = w[0], w[3]
++            if write:
++                off, whence, length, given = w[4], w[5], w[7], w[8]
++            else:
++                size, off, whence, length, given = w[4], w[5], w[6], w[8], w[10] if ex else 0xffffffff
++            off -= (off >> 31) << 32
++            given -= (given >> 31) << 32
++            if write and mask & 0x20 and length > len(args[2]):
++                raise Fs(PARAM)
++            # a write with a handle does not open, even if asked to
++            if mask & 1 and not (write and given >= 0):
++                i = self.open(args[0], flags)
++                done |= 1
++            elif given >= 0:
++                i = given
++            else:
++                raise Fs(PARAM if write else BAD_HANDLE if ex else GENERAL)
++            h = self.h.get(i)
++            if not h:
++                raise Fs(BAD_HANDLE)
++            if not write and mask & 2:
++                size = self.size(h)
++                done |= 2
++            if mask & 4:
++                self.seek(h, off, whence)
++                done |= 4
++            if not write and mask & 8:
++                data = self.read(h, min(length, CREADX_MAX if ex else CREAD_MAX))
++                done |= 8
++            if write and mask & 0x20:
++                written = -1
++                written = self.write(h, args[2][:length])
++                done |= 0x20
++            if mask & 0x10:
++                self.close(i)
++                done |= 0x10
++            elif op == 0x1022:
++                self.close(i)
++        except Fs as e:
++            err = e.code
++            if i in self.h:
++                self.close(i)
++            if ex or not done & 1:
++                i = -1
++        got = len(data)
++        state = struct.pack('<Ii', done, err)
++        if write:
++            return [state, i, written]
++        return [state, size, got, data] + ([i] if ex else [])
++
++    # -- searches
++    def found(self, code, h=None, entry=None, most=0):
++        rec, name = bytearray(0x34), b''
++        if entry:
++            n, st = entry
++            rec[0x0b] = 0x10 if stat.S_ISDIR(st.st_mode) else 0
++            rec[0x0c] = len(n) < most
++            struct.pack_into('<I', rec, 0x0e, self.dos(st.st_atime))
++            struct.pack_into('<I', rec, 0x16, self.dos(st.st_mtime))
++            struct.pack_into('<I', rec, 0x1c, st.st_size & 0xffffffff)
++            if most:
++                name = (n[:most - 1] + '\0').encode('utf-16-le')
++        return [code, bytes(rec), name]
++
++    @staticmethod
++    def dos(t):		# with the oddities of the vendor's server
++        t = time.localtime(t)
++        return (t.tm_sec & 31 | t.tm_min << 5 | t.tm_hour << 11 | t.tm_mday << 16 |
++                (t.tm_mday & 15) << 21 | (t.tm_year - 1980 & 127) << 25)
++
++    @staticmethod
++    def next(h):
++        while h.find:
++            n = h.find.pop(0)
++            try:
++                return n, os.lstat(os.path.join(h.path, n))
++            except OSError:
++                continue
++        return None
++
++    def find_first(self, args):
++        if len(args) < 4 or not args[1] or not args[2]:
++            raise Fs(PARAM)
++        most = num(args, 3)
++        s = text(args[0])
++        cut = max(s.rfind('\\'), s.rfind('/'))
++        if cut < 2:
++            raise Fs(NO_PATH)
++        path, _ = self.path((s[:cut] + '\0').encode('utf-16-le'))
++        need, never = args[1][0], args[2][0]
++        # only * and ? are special
++        pat = re.compile(fnmatch.translate(s[cut + 1:].replace('[', '[[]')))
++        names = []
++        try:
++            for e in os.scandir(path):
++                attr = 0x10 if e.is_dir(follow_symlinks=False) else 0
++                if pat.match(e.name) and attr & need == need and not attr & never:
++                    names.append(e.name)
++        except OSError as e:
++            raise Fs(host(e)) from None
++        h = Handle(path, s, find=sorted(names))
++        first = self.next(h)
++        if not first:
++            raise Fs(NO_MORE)
++        return self.found(self.add(h), h, first, most)
++
++    def move(self, args):
++        flags = num(args, 2)
++        (src, sw), (dst, dw) = self.path(args[0]), self.path(args[1])
++        if src == dst or not flags & 3 or flags & ~0x10003:
++            raise Fs(PARAM)
++        if flags & 2 and os.path.exists(src) and not sw:
++            raise Fs(READ_ONLY)
++        if self.top(dst):
++            raise Fs(DENIED)
++        if flags & 1:
++            if not os.path.isfile(src):
++                raise Fs(NOT_FOUND)
++            if os.path.isdir(dst):
++                raise Fs(DENIED)
++            if not dw:
++                raise Fs(WRITE_PROT)
++            shutil.copyfile(src, dst + '.agate-new')
++            os.replace(dst + '.agate-new', dst)
++        elif flags & 0x10000 and os.path.isfile(dst):
++            # so does the vendor's server: without "copy" it only removes the target
++            if not dw:
++                raise Fs(READ_ONLY)
++            os.unlink(dst)
++        else:
++            raise Fs(GENERAL)
++        return OK
++
++    def call(self, op, args):
++        """The arguments of the reply"""
++        a0 = args[0] if args else b''
++        if op in (0x1001, 0x1011):
++            r = [self.open(a0, num(args, 1))]
++            return r + [(args[2] if len(args) > 2 else b'')[:8].ljust(8, b'\0')] if op == 0x1011 else r
++        if op == 0x1002:
++            whence, off = num(args, 2), num(args, 1, True)
++            return [self.seek(self.handle(args), off, whence)]
++        if op == 0x1003:
++            data = self.read(self.handle(args), min(num(args, 1), READ_MAX))
++            return [OK, len(data), data]
++        if op == 0x1004:
++            n = num(args, 2)
++            if n > len(args[1]):
++                raise Fs(PARAM)
++            return [OK, self.write(self.handle(args), args[1][:n])]
++        if op in (0x1005, 0x1014):
++            self.handle(args, False)
++            self.close(num(args, 0))
++            return [OK]
++        if op in (0x1006, 0x1017):
++            self.close_all()
++            return [OK]
++        if op == 0x1007:
++            path, may = self.path(a0)
++            if os.path.exists(path):
++                raise Fs(EXISTS)
++            if not may:
++                raise Fs(WRITE_PROT)
++            os.mkdir(path, 0o700)
++            return [OK]
++        if op == 0x1009:
++            return [OK, self.size(self.handle(args))]
++        if op == 0x100b:
++            if len(args) < 2:
++                raise Fs(PARAM)
++            (src, may), (dst, dw) = self.path(a0), self.path(args[1])
++            if not os.path.exists(src):
++                raise Fs(NOT_FOUND)
++            if os.path.isdir(src):
++                raise Fs(DENIED)
++            if os.path.exists(dst):
++                raise Fs(EXISTS)
++            if not (may and dw):
++                raise Fs(WRITE_PROT)
++            os.rename(src, dst)
++            return [OK]
++        if op == 0x100c:
++            return [self.move(args)]
++        if op == 0x100e:
++            info = bytearray(84)
++            path, may = self.path(a0)
++            if not os.path.isdir(path):
++                raise Fs(NO_PATH)
++            v = os.statvfs(path)
++            info[24], info[25] = ord(text(a0)[0].upper()), not may
++            struct.pack_into('<III', info, 48, 512, v.f_frsize // 512, min(v.f_blocks, 0xffffffff))
++            struct.pack_into('<I', info, 64, min(v.f_bavail, 512) if may else 0)
++            return [OK, bytes(info)]
++        if op == 0x100f:
++            path, may = self.path(a0)
++            if not os.path.exists(path):
++                raise Fs(NOT_FOUND)
++            if os.path.isdir(path):
++                raise Fs(DENIED)
++            if not may:
++                raise Fs(WRITE_PROT)
++            os.unlink(path)
++            return [OK]
++        if op == 0x1010:
++            path, may = self.path(a0)
++            if not os.path.exists(path):
++                raise Fs(NOT_FOUND)
++            return [0x10 if os.path.isdir(path) else 0 if may else 1]
++        if op == 0x1012:
++            return self.find_first(args)
++        if op == 0x1013:
++            h = self.handle(args, False)
++            if h.find is None:
++                raise Fs(BAD_HANDLE)
++            entry = self.next(h)
++            return self.found(OK if entry else NO_MORE, h, entry, num(args, 1))
++        if op in (0x1015, 0x1016, 0x1019, 0x101c):
++            return [int(op == 0x1016)]
++        if op == 0x101a:
++            return [ord('Z') if num(args, 0) == 4 else PARAM]
++        if op in (0x1022, 0x1024, 0x1026):
++            return self.combined(op, args)
++        if op == 0x1025:
++            path, _ = self.path(a0)
++            st = os.stat(path)
++            return [OK, struct.pack('<3Q', int(st.st_mtime), int(st.st_atime), int(st.st_ctime))]
++        if op in (0x101d, 0x101e, 0x101f, 0x1020, 0x1021):
++            raise Fs(DENIED)		# one-time memory, restore: never
++        if op == 0x1023:
++            raise Fs(PARAM)
++        raise Fs(GENERAL)
++
++    def failed(self, op, code):
++        """The shape of the reply stays the same"""
++        return {0x1003: [code, 0, b''], 0x1004: [code, -1], 0x1009: [code, 0],
++                0x100e: [code, bytes(84)], 0x1011: [code, bytes(8)], 0x1012: self.found(code),
++                0x1013: self.found(code), 0x1025: [code, bytes(24)]}.get(op, [code])
++
++    def serve(self, op, args):
++        try:
++            return self.call(op, args)
++        except Fs as e:
++            return self.failed(op, e.code)
++        except OSError as e:
++            return self.failed(op, host(e))
++
++
++class Port:
++    """Requests come in slots, long ones in several packets"""
++    def __init__(self, dev, answer):
++        self.dev, self.answer, self.part, self.drop = dev, answer, {}, set()
++        self.fd = os.open(dev, os.O_RDWR | os.O_NONBLOCK | os.O_CLOEXEC)
++
++    def feed(self, b):
++        if len(b) < 20:
++            log(f'{self.dev}: {len(b)} bytes, ignored')
++            return
++        w0, size, ch, slot, op = struct.unpack_from('<5I', b)
++        more = bool(w0 >> 31)
++        if slot in self.drop or size != len(b):
++            (self.drop.add if more else self.drop.discard)(slot)
++            self.part.pop(slot, None)
++            log(f'{self.dev}: bad packet, {len(b)} bytes, header says {size}')
++            return
++        old = self.part.pop(slot, None)
++        if old and old[0] == op:
++            first, body = old[1], old[2] + b[20:]
++        else:
++            first, body = w0, b[20:]
++        if len(body) > REQ_MAX:
++            log(f'{self.dev}: request too long')
++            if more:
++                self.drop.add(slot)
++            return
++        if more:
++            self.part[slot] = (op, first, body)
++            return
++        out = pack(self.answer(op, body))
++        word0 = first & 0x3fffffff
++        for at in range(0, len(out), FRAG):
++            chunk = out[at:at + FRAG]
++            self.send(struct.pack('<5I', word0 | (at + FRAG < len(out)) << 31, 20 + len(chunk),
++                                  0, slot, op | 0xffff0000) + chunk)
++
++    def send(self, b):
++        end = time.monotonic() + 5
++        while True:
++            try:
++                os.write(self.fd, b)
++                return
++            except OSError as e:
++                if e.errno not in (errno.EAGAIN, errno.EBUSY, errno.ENOSPC,
++                                   errno.ENOMEM) or time.monotonic() > end:
++                    log(f'{self.dev}: reply not sent: {e.strerror}')
++                    return
++                time.sleep(0.002)
++
++
++def state():
++    try:
++        return open(CTL + '/state').read().strip()
++    except OSError:
++        return 'no driver'
++
++
++def control(what):
++    with open(CTL + '/control', 'w') as f:
++        f.write(what)
++
++
++def hand(over):
++    """Let ModemManager have the ports, or take them back"""
++    if over:
++        open(FLAG, 'w').close()
++    elif os.path.exists(FLAG):
++        os.unlink(FLAG)
++    else:
++        return
++    for a in (['wwan'], ['net', '--sysname-match=ccmni*']):
++        subprocess.run(['udevadm', 'trigger', '--action=change', '--subsystem-match=' + a[0], *a[1:]])
++    subprocess.run(['udevadm', 'settle', '--timeout=5'])
++    if over:
++        # D-Bus or NetworkManager may have started it already
++        subprocess.run(['systemctl', 'start', '--no-block', 'ModemManager.service'])
++
++
++def describe(op, args, out):
++    """One line: names and sizes, never contents"""
++    s = OPS.get(op, hex(op))
++    if op in (0x1001, 0x1011, 0x1007, 0x100b, 0x100c, 0x100e, 0x100f, 0x1010, 0x1012, 0x1021, 0x1022,
++              0x1024, 0x1025, 0x1026) and args:
++        s += ' ' + printable(args[0])
++        if op in (0x100b, 0x100c) and len(args) > 1:
++            s += ' -> ' + printable(args[1])
++    elif op in (0x1002, 0x1003, 0x1004, 0x1005, 0x1009) and args and len(args[0]) >= 4:
++        s += f' #{num(args, 0)}'
++    if op == 0x1001 and len(args) > 1 and len(args[1]) >= 4:
++        s += f' flags {num(args, 1):#x}'
++    r = out[0]
++    if op in (0x1022, 0x1024, 0x1026):
++        r = '%d (steps %#x)' % struct.unpack('<Ii', r)[::-1]
++    if op in (0x1003, 0x1004, 0x1009):
++        r = f'{r}, {out[1]}'
++    return f'{s} = {r}'
++
++
++def question(op, args, known):
++    """What the kernel leaves to us: a line for the log and the reply"""
++    if op == 0x400f:
++        # the length and the text.  An empty ro.product.vendor.name or an error code
++        # stops the modem: ASSERT in custom_nvram_sec.c.
++        name = args[0].split(b'\0')[0].decode('ascii', 'replace') if args else ''
++        name = ''.join(c if ' ' <= c <= '~' else '?' for c in name)
++        value = known.get(name, '').encode()[:91]
++        return (f'Android property "{name}": ' + (f'"{value.decode()}"' if value else 'not set'),
++                [len(value), value + b'\0'])
++    if op == 0x4010:
++        return 'SAR table: 0', [0, 0]
++    return f'question {op:#x}: refused', [PARAM]
++
++
++def cmd_start():
++    now = state()
++    if now == 'no driver':
++        if os.path.isdir('/proc/device-tree/modem@10209000'):
++            sys.exit(no_modem())
++        sys.exit('No modem driver: this needs the kernel v37.1 or newer.')
++    if not os.path.isdir(KEEP + '/nvdata/md'):
++        sys.exit('First: agate-modem copy')
++    if subprocess.run(['systemctl', '-q', 'is-active', UNIT]).returncode == 0:
++        sys.exit(f'It is running already, state: {now}')
++    if not props().get('ro.product.vendor.name'):
++        sys.exit('Without the name of the phone the modem stops at once. Not started.')
++    if now != 'gated':
++        control('stop')
++    unit()
++    for f in (STARTING, STEP):
++        if os.path.exists(f):
++            os.unlink(f)
++    subprocess.run(['systemctl', 'reset-failed', UNIT], stderr=subprocess.DEVNULL)
++    subprocess.run(['systemctl', 'start', UNIT], check=True)
++    print('Starting, this takes some seconds')
++    end, seen, told = time.monotonic() + 150, '', ''
++    while time.monotonic() < end:
++        time.sleep(0.5)
++        now = state()
++        if now != seen:
++            print('state:', now)
++            seen = now
++        try:
++            step = open(STEP).read()
++        except OSError:
++            step = ''
++        if step != told:
++            print(step[len(told):].rstrip('\n'))
++            told = step
++        if step.endswith('.\n'):
++            return
++        if subprocess.run(['systemctl', '-q', 'is-active', UNIT]).returncode:
++            break
++    sys.exit('It did not start. Look at: journalctl -b -u agate-modem; dmesg | grep -iE "ccci|md1"')
++
++
++def put(path, content):
++    try:
++        if open(path).read() == content:
++            return False
++    except OSError:
++        pass
++    os.makedirs(os.path.dirname(path), exist_ok=True)
++    with open(path, 'w') as f:
++        f.write(content)
++    return True
++
++
++def rules():
++    if put(UDEV_FILE, UDEV_TEXT):
++        subprocess.run(['udevadm', 'control', '--reload'])
++
++
++def unit():
++    if put(UNIT_FILE, UNIT_TEXT):
++        subprocess.run(['systemctl', 'daemon-reload'], check=True)
++    if put(NM_FILE, NM_TEXT):
++        subprocess.run(['nmcli', 'general', 'reload', 'conf'], stderr=subprocess.DEVNULL)
++    rules()
++
++
++def cmd_stop():
++    if subprocess.run(['systemctl', '-q', 'is-active', UNIT]).returncode == 0:
++        subprocess.run(['systemctl', 'stop', UNIT])
++    else:
++        control('stop')
++    print('state:', state())
++
++
++def settle():
++    try:
++        if online():
++            hand(True)
++    finally:
++        time.sleep(10)
++        if os.path.exists(STARTING):		# the phone has survived it
++            os.unlink(STARTING)
++
++
++def cmd_serve():
++    """The file server itself, run by systemd"""
++    if state() == 'no driver':
++        sys.exit(no_modem())
++    if os.path.exists(STARTING):
++        os.unlink(STARTING)
++        os.sync()
++        sys.exit('The phone went down while the modem was starting: skipped once. '
++                 'By hand: agate-modem start')
++    rules()
++    known = props()
++    if not known.get('ro.product.vendor.name'):
++        sys.exit('Without the name of the phone the modem stops at once. Not started.')
++    if state() != 'gated':
++        control('stop')
++    # An address left from before would be the source of the packets, and no answer comes
++    for path in glob.glob('/sys/class/net/ccmni[0-9]'):
++        subprocess.run(['ip', 'addr', 'flush', 'dev', os.path.basename(path)])
++    put(STARTING, '')
++    os.sync()
++    os.umask(0o077)
++    shutil.rmtree(RUN, ignore_errors=True)
++    shutil.copytree(KEEP, RUN)
++    os.chmod(RUN, 0o700)
++    for d, write in DRIVES.values():
++        if write:
++            os.makedirs(os.path.join(RUN, d), exist_ok=True)
++    logfile = open('/var/log/agate-modem.log', 'w')
++    files, count, wrong = Files(RUN), [0], {}
++
++    def fs(op, body):
++        try:
++            args = unpack(body)
++        except Fs as e:
++            log(f'{OPS.get(op, hex(op))}: cannot read the arguments')
++            return files.failed(op, e.code)
++        out = files.serve(op, args)
++        line = describe(op, args, out)
++        print(f'{time.monotonic():.3f} {line}', file=logfile, flush=True)
++        count[0] += 1
++        bad = isinstance(out[0], int) and out[0] < 0 and op != 0x1002
++        # on the screen: the first ones and each new failure
++        if count[0] <= 15 or bad and line not in wrong:
++            log(line)
++        if bad:
++            wrong[line] = 1
++        return out
++
++    def rpc(op, body):
++        try:
++            args = unpack(body)
++        except Fs as e:
++            return [e.code]
++        line, out = question(op, args, known)
++        log(line)
++        print(f'{time.monotonic():.3f} {line}', file=logfile, flush=True)
++        return out
++
++    ports = [Port('/dev/ccci_fs', fs), Port('/dev/ccci_rpc', rpc)]
++    signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
++
++    def go():
++        try:
++            control('start')
++        except OSError as e:
++            log('start:', e.strerror)
++
++    log('starting the modem. All requests: /var/log/agate-modem.log')
++    threading.Thread(target=go, daemon=True).start()
++    seen, told, ready = 'gated', 0, None
++    try:
++        while True:
++            for fd, _ in poll(ports):
++                port = next(p for p in ports if p.fd == fd)
++                try:
++                    port.feed(os.read(fd, 0x8000))
++                except BlockingIOError:
++                    pass
++            now = state()
++            if now != seen:
++                log(f'state: {seen} -> {now}, {count[0]} requests so far')
++                seen = now
++                if now == 'ready':
++                    ready = time.monotonic()
++                if now == 'exception':
++                    time.sleep(2)		# the kernel writes the reason to dmesg
++                    log('the modem has stopped by itself, see dmesg')
++                    break
++            if ready and time.monotonic() - ready > 4:	# it used to stop right after "ready"
++                ready = None
++                threading.Thread(target=settle, daemon=True).start()
++            if count[0] >= told + 500:
++                told = count[0]
++                log(f'{count[0]} requests')
++    except KeyboardInterrupt:
++        pass
++    finally:
++        signal.signal(signal.SIGTERM, signal.SIG_IGN)
++        log(f'stopping: {count[0]} requests, state {state()}')
++        hand(False)
++        try:
++            control('stop')
++        except OSError as e:
++            log('stop:', e.strerror)
++        files.close_all()
++        for f in (STARTING, STEP):
++            if os.path.exists(f):
++                os.unlink(f)
++        shutil.rmtree(RUN, ignore_errors=True)
++
++
++def poll(ports):
++    p = select.poll()
++    for port in ports:
++        p.register(port.fd, select.POLLIN)
++    return [(fd, ev) for fd, ev in p.poll(500) if ev & select.POLLIN]
++
++
++# ---- AT commands ---------------------------------------------------------------------
++
++DONE = re.compile(r'(?:^|\n)(OK|ERROR|\+CM[ES] ERROR[^\r]*)\r')
++
++
++def ask(fd, cmd, wait=5):
++    """The lines of the answer, without the echo of the command"""
++    try:
++        while os.read(fd, 4096):
++            pass
++    except BlockingIOError:
++        pass
++    os.write(fd, cmd.encode() + b'\r')
++    got, until = '', time.monotonic() + wait
++    while time.monotonic() < until and not DONE.search(got):
++        if select.select([fd], [], [], 0.2)[0]:
++            try:
++                got += os.read(fd, 4096).decode('latin-1')
++            except BlockingIOError:
++                pass
++    return [x.strip() for x in got.replace('\r', '\n').split('\n') if x.strip() and x.strip() != cmd]
++
++
++def good(lines):
++    return 'OK' in lines
++
++
++def why(lines):
++    return next((x for x in lines if 'ERROR' in x), ' '.join(lines) or 'no answer')
++
++
++def field(lines, name):
++    """The values behind "+NAME:" as a list, or None"""
++    for x in lines:
++        if x.startswith(f'+{name}:'):
++            return [y.strip().strip('"') for y in x.split(':', 1)[1].split(',')]
++    return None
++
++
++def slot():
++    """1 or 2: which SIM card the user has chosen"""
++    try:
++        return 2 if open(SIM).read().strip() == '2' else 1
++    except OSError:
++        return 1
++
++
++def apn_file():
++    return APN + ('2' if slot() == 2 else '')
++
++
++def sim(fd):
++    lines = ask(fd, 'AT+CPIN?')
++    return (field(lines, 'CPIN') or [why(lines)])[0]
++
++
++def step(text):
++    log(text)
++    with open(STEP, 'a') as f:
++        f.write(text + '\n')
++
++
++def online():
++    """The SIM card and the radio, until ModemManager can take over.  The last line of the
++    steps ends with a dot."""
++    if not os.path.exists(PLUGIN):
++        step('Radio stays off: the package modemmanager-agate is missing.')
++        return False
++    fd = os.open('/dev/ttyC0', os.O_RDWR | os.O_NONBLOCK | os.O_CLOEXEC)
++
++    def run(cmd):
++        log(f'{cmd} -> {" | ".join(ask(fd, cmd, 10)) or "no answer"}')
++
++    def radio():
++        return (field(ask(fd, 'AT+CFUN?'), 'CFUN') or ['?'])[0]
++
++    try:
++        for cmd in ('ATE0', 'AT+CMEE=2'):
++            ask(fd, cmd)
++        # Each SIM card has a half of the modem of its own; all commands go to this one now,
++        # those of ModemManager, too, for it uses the same port.
++        run(f'AT+ESUO={slot() + 3}')
++        # Only from the full off state: repeating it to a running modem may stop it.
++        if radio() in '0?':
++            ask(fd, 'AT+CFUN=4', 20)
++
++        def wait():
++            for _ in range(15):
++                card = sim(fd)
++                if card in ('READY', 'SIM PIN', 'SIM PUK'):
++                    break
++                time.sleep(1)
++            return card
++
++        card = wait()
++        if slot() == 2 and card not in ('READY', 'SIM PIN', 'SIM PUK'):
++            # the second half has not looked at its card yet: on, and off again for the APN
++            run('AT+EFUN=2')
++            card = wait()
++            run('AT+CFUN=4')
++        # The modem opens the APN later only if it joined the network with it, and takes it
++        # only while the radio is off.  After the SIM card, which brings its own settings.
++        if os.path.exists(apn_file()) and radio() != '1':
++            apn = open(apn_file()).read().strip()
++            run(f'AT+EIAAPN="{apn}",0')
++            run(f'AT+CGDCONT=1,"IP","{apn}"')
++        step(f'SIM card {slot()}: {card}')
++        if card != 'READY':
++            step('ModemManager asks for the rest.')
++            return True
++        if radio() != '1':
++            out = ask(fd, 'AT+EFUN=2' if slot() == 2 else 'AT+CFUN=1', 30)
++            if not good(out):
++                step(f'Radio: {why(out)}.')
++                return False
++        for cmd in ('AT+CGEREP=2,1', 'AT+EIFCONFIG=3', 'AT+EIAREG=1', 'AT+EDALLOW=1', 'ATS0=0'):
++            run(cmd)
++        step('Radio on, the rest is up to ModemManager.')
++        return True
++    except OSError as e:
++        step(f'Stopped: {e.strerror}.')
++        return False
++    finally:
++        os.close(fd)
++
++
++def boot_mode():
++    """How the bootloader started the phone: the kernel says it once"""
++    r = subprocess.run(['journalctl', '-k', '-b', '-o', 'cat', '--grep', 'AGATE: LK boot mode'],
++                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True).stdout
++    m = re.search(r'LK boot mode (\d+)', r)
++    return {'2': 'recovery', '8': 'charging while switched off',
++            '9': 'charging while switched off'}.get(m[1]) if m else None
++
++
++def no_modem():
++    mode = boot_mode()
++    return ('The bootloader did not load the modem this time' + (f': {mode}.' if mode else '.') +
++            '\nRestart the phone (sudo reboot) and do not touch the volume keys. To switch it off, '
++            'take the\ncable out first: with a cable it starts again by itself, without the modem.')
++
++
++def cmd_status():
++    print('modem:', state())
++    if state() == 'no driver':
++        print(no_modem())
++    print('starts with the phone:', 'yes' if subprocess.run(
++        ['systemctl', '-q', 'is-enabled', UNIT], stderr=subprocess.DEVNULL).returncode == 0 else 'no')
++    print('SIM card:', slot())
++    if state() != 'ready':
++        return
++    if os.path.exists(FLAG):
++        mm_status()
++    else:
++        print('ModemManager does not have it: journalctl -b -u agate-modem')
++
++
++# ---- ModemManager --------------------------------------------------------------------
++
++def mm_status():
++    """Without the numbers of the SIM card and of the phone, which mmcli shows, too"""
++    r = subprocess.run(['mmcli', '-m', 'any', '-K'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
++    print('ModemManager has it' + (':' if r.returncode == 0 else ', but: ' + r.stdout.strip()))
++    want = ('state', 'state-failed-reason', 'power-state', 'access-technologies.value[1]',
++            'signal-quality.value', '3gpp.operator-name', '3gpp.registration-state', 'plugin', 'primary-port')
++    for x in r.stdout.splitlines():
++        key, _, value = x.partition(':')
++        name = key.strip().removeprefix('modem.').removeprefix('generic.')
++        if name in want and value.strip() != '--':
++            print(f'  {name}: {value.strip()}')
++    subprocess.run(['nmcli', '-f', 'NAME,TYPE,DEVICE,STATE', 'c', 'show', '--active'])
++
++
++def cmd_phosh(args):
++    if not os.path.exists(PLUGIN):
++        sys.exit('First build and install the package modemmanager-agate (see its PKGBUILD).')
++    if not os.path.isdir(KEEP + '/nvdata/md'):
++        cmd_copy()
++    apn = args[0] if args else open(apn_file()).read().strip() if os.path.exists(apn_file()) else 'internet'
++    if not re.fullmatch(r'[A-Za-z0-9._-]{1,99}', apn) or apn in ('on', 'off'):
++        sys.exit('An APN has letters, digits, dots and dashes only.')
++    put(apn_file(), apn + '\n')
++    unit()
++    put(MM_FILE, MM_TEXT)
++    subprocess.run(['systemctl', 'daemon-reload'], check=True)
++    subprocess.run(['systemctl', '-q', 'enable', UNIT, 'ModemManager.service'], check=True)
++    # behind Wi-Fi, which has 600
++    conn = ['gsm.apn', apn, 'ipv4.route-metric', '650', 'ipv6.method', 'disabled',
++            'connection.autoconnect', 'yes']
++    if subprocess.run(['nmcli', 'c', 'show', CONN], stdout=subprocess.DEVNULL,
++                      stderr=subprocess.DEVNULL).returncode == 0:
++        subprocess.run(['nmcli', 'c', 'modify', CONN, *conn], check=True)
++    else:
++        subprocess.run(['nmcli', 'c', 'add', 'type', 'gsm', 'ifname', '*', 'con-name', CONN, *conn], check=True)
++    if subprocess.run(['systemctl', '-q', 'is-active', UNIT]).returncode:
++        print('Set up. The modem starts with the phone; to start it now: agate-modem start')
++        return
++    # The network was joined without this APN, and the modem would refuse it (error 5873)
++    print('Starting the modem anew')
++    subprocess.run(['systemctl', 'restart', 'ModemManager.service'], check=True)
++    subprocess.run(['systemctl', 'restart', UNIT], check=True)
++    print('Give it a minute, then: agate-modem status')
++
++
++def cmd_sim(args):
++    if not args:
++        print(f'SIM card {slot()}')
++        return
++    put(SIM, args[0] + '\n')
++    cmd_phosh(args[1:])
++
++
++def main():
++    cmd, args = (sys.argv[1], sys.argv[2:]) if len(sys.argv) > 1 else ('', [])
++    if not (cmd in ('copy', 'start', 'stop', 'status', 'serve') and not args or cmd == 'phosh' and len(args) < 2 or
++            cmd == 'sim' and (not args or args[0] in ('1', '2') and len(args) < 3)):
++        sys.exit(__doc__.strip())
++    if os.geteuid():
++        sys.exit(f'Needs root: sudo agate-modem {cmd}')
++    try:
++        {'copy': cmd_copy, 'start': cmd_start, 'stop': cmd_stop, 'status': cmd_status, 'serve': cmd_serve,
++         'sim': lambda: cmd_sim(args), 'phosh': lambda: cmd_phosh(args)}[cmd]()
++    except KeyboardInterrupt:
++        sys.exit(130)
++
++
++if __name__ == '__main__':
++    main()
+-- 
+2.43.0
+

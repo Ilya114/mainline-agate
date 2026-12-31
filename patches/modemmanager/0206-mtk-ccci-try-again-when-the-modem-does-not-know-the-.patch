@@ -1,0 +1,42 @@
+From d2a8ec78ae10a903bd28e23578bf8cb7cdb2cbb5 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 30 Dec 2026 20:19:22 +0200
+Subject: [PATCH] mtk-ccci: try again when the modem does not know the APN yet
+
+Right after the registration the modem of the Xiaomi 11T (MT6893) answered one
+activation with +CME ERROR: 5841 and took the next one.  NetworkManager gives up
+for minutes after four such failures, which take less than a second.
+---
+ src/plugins/mtk-ccci/mm-broadband-bearer-mtk-ccci.c | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/src/plugins/mtk-ccci/mm-broadband-bearer-mtk-ccci.c b/src/plugins/mtk-ccci/mm-broadband-bearer-mtk-ccci.c
+index a3edc2f..442bc8d 100644
+--- a/src/plugins/mtk-ccci/mm-broadband-bearer-mtk-ccci.c
++++ b/src/plugins/mtk-ccci/mm-broadband-bearer-mtk-ccci.c
+@@ -185,6 +185,7 @@ typedef struct {
+     /* The only interface reported is confirmed already */
+     gboolean          confirmed;
+     guint             lookups;
++    guint             activations;
+     /* Waiting for one after the reply */
+     guint             ifup_wait_id;
+     guint             ifup_wait_ticks;
+@@ -361,6 +362,14 @@ eapnact_ready (MMBaseModem  *modem,
+             connect_step (task);
+             return;
+         }
++        /* 5841: right after the registration the modem does not know the APN of
++         * the context yet */
++        if (ctx->activations++ < 5 && strstr (error->message, "5841")) {
++            g_error_free (error);
++            ctx->step = CONNECT_STEP_CONTEXT;
++            g_timeout_add_seconds (1, (GSourceFunc) connect_step_again, task);
++            return;
++        }
+         g_prefix_error (&error, "PDN activation failed: ");
+         g_task_return_error (task, error);
+         g_object_unref (task);
+-- 
+2.43.0
+

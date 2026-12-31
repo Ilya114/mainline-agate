@@ -1,0 +1,38 @@
+# GPS for the Xiaomi 11T: OpenGPS for the MT6885 with this phone, its MT6893 and NMEA for
+# GeoClue.  Used by builders/build-arch.sh, which puts the patched sources into the folder
+# "source" beside this file.
+#
+# The program for the signal processor is not free and not in here.  It comes from the phone
+# itself:  sudo agate-wifi-files --gps, then sudo systemctl enable --now opengps-agate.socket
+_url=https://github.com/mt6889-mainline/opengps-mt6889
+_tag=
+_commit=ed5e95d0a3c1222209844419246853405b538b37
+pkgname=opengps-agate
+pkgver=0.3.2
+pkgrel=2
+pkgdesc='GPS receiver for the MT6893 of the Xiaomi 11T'
+arch=(aarch64)
+url='https://github.com/mt6889-mainline/opengps-mt6889'
+license=(GPL-2.0-or-later)
+depends=(geoclue gcc-libs glibc systemd)
+makedepends=(rust)
+options=(!debug)
+
+build() {
+  cd "$startdir/source"
+  cargo build --locked --release
+}
+
+check() {
+  cd "$startdir/source"
+  cargo test --locked --release
+}
+
+package() {
+  cd "$startdir"
+  install -Dm755 source/target/release/opengps-mt6885 "$pkgdir/usr/lib/$pkgname/opengps"
+  install -Dm644 -t "$pkgdir/usr/lib/systemd/system" $pkgname.socket $pkgname.service
+  install -Dm644 -t "$pkgdir/etc/geoclue/conf.d" 95-$pkgname.conf
+  install -Dm644 -t "$pkgdir/usr/share/doc/$pkgname" source/README.md
+  install -Dm644 -t "$pkgdir/usr/share/licenses/$pkgname" source/LICENSE
+}

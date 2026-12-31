@@ -1,0 +1,124 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: miyoubiix <dayesofficial@gmail.com>
+Date: Sun, 27 Dec 2026 19:46:10 +0800
+Subject: [PATCH] clk: mediatek: provide MT6885 CAMSYS capture gates
+
+Use the runtime-managed clock provider for LARB14, CAM, CAMTG,
+SENINF and CAMSV0 so register accesses occur with CAM powered.
+
+Assisted-by: OpenAI Codex
+---
+ drivers/clk/mediatek/Kconfig                  |  7 +++
+ drivers/clk/mediatek/Makefile                 |  1 +
+ drivers/clk/mediatek/clk-mt6885-cam.c         | 50 +++++++++++++++++++
+ .../dt-bindings/clock/mediatek,mt6885-cam.h   | 11 ++++
+ 4 files changed, 69 insertions(+)
+ create mode 100644 drivers/clk/mediatek/clk-mt6885-cam.c
+ create mode 100644 include/dt-bindings/clock/mediatek,mt6885-cam.h
+
+diff --git a/drivers/clk/mediatek/Kconfig b/drivers/clk/mediatek/Kconfig
+index efd40f17b..e77d23f2c 100644
+--- a/drivers/clk/mediatek/Kconfig
++++ b/drivers/clk/mediatek/Kconfig
+@@ -382,6 +382,13 @@ config COMMON_CLK_MT6893
+ 	help
+ 	  This driver supports MediaTek Dimensity 1200 MT6893 basic clocks.
+ 
++config COMMON_CLK_MT6893_CAMSYS
++	tristate "Clock driver for MediaTek MT6893 camsys"
++	depends on COMMON_CLK_MT6893
++	help
++	  The clocks of the camera block that the sensor receiver and the raw
++	  capture engine need.
++
+ config COMMON_CLK_MT6893_IMP_IIC_WRAP
+ 	tristate "Clock driver for MediaTek MT6893 imp_iic_wrap"
+ 	depends on COMMON_CLK_MT6893
+diff --git a/drivers/clk/mediatek/Makefile b/drivers/clk/mediatek/Makefile
+index 273a1b79b..49e5507c3 100644
+--- a/drivers/clk/mediatek/Makefile
++++ b/drivers/clk/mediatek/Makefile
+@@ -53,6 +53,7 @@ obj-$(CONFIG_COMMON_CLK_MT2712_VDECSYS) += clk-mt2712-vdec.o
+ obj-$(CONFIG_COMMON_CLK_MT2712_VENCSYS) += clk-mt2712-venc.o
+ obj-$(CONFIG_COMMON_CLK_MT6893) += clk-mt6893-apmixedsys.o clk-mt6893-topckgen.o \
+ 				   clk-mt6893-infra_ao.o
++obj-$(CONFIG_COMMON_CLK_MT6893_CAMSYS) += clk-mt6885-cam.o
+ obj-$(CONFIG_COMMON_CLK_MT6893_IMP_IIC_WRAP) += clk-mt6893-imp_iic_wrap.o
+ obj-$(CONFIG_COMMON_CLK_MT6893_MCUCFG) += clk-mt6893-mcucfg.o
+ obj-$(CONFIG_COMMON_CLK_MT6893_MDPSYS) += clk-mt6893-mdp.o
+diff --git a/drivers/clk/mediatek/clk-mt6885-cam.c b/drivers/clk/mediatek/clk-mt6885-cam.c
+new file mode 100644
+index 000000000..1387f7bab
+--- /dev/null
++++ b/drivers/clk/mediatek/clk-mt6885-cam.c
+@@ -0,0 +1,50 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* MediaTek MT6885 CAMSYS main gates used by SENINF and CAMSV. */
++#include <linux/clk-provider.h>
++#include <linux/platform_device.h>
++#include <dt-bindings/clock/mediatek,mt6885-cam.h>
++
++#include "clk-gate.h"
++#include "clk-mtk.h"
++
++static const struct mtk_gate_regs cam_cg = {
++	.sta_ofs = 0x0,
++	.set_ofs = 0x4,
++	.clr_ofs = 0x8,
++};
++
++#define GATE_CAM(_id, _name, _bit) \
++	GATE_MTK(_id, _name, "cam_sel", &cam_cg, _bit, &mtk_clk_gate_ops_setclr)
++
++static const struct mtk_gate cam_clks[] = {
++	GATE_CAM(CLK_CAM_M_LARB14, "cam_larb14", 2),
++	GATE_CAM(CLK_CAM_M_CAM, "cam_cam", 6),
++	GATE_CAM(CLK_CAM_M_CAMTG, "cam_camtg", 7),
++	GATE_CAM(CLK_CAM_M_SENINF, "cam_seninf", 8),
++	GATE_CAM(CLK_CAM_M_CAMSV0, "cam_camsv0", 9),
++};
++
++static const struct mtk_clk_desc cam_desc = {
++	.clks = cam_clks,
++	.num_clks = ARRAY_SIZE(cam_clks),
++	.need_runtime_pm = true,
++};
++
++static const struct of_device_id mt6885_cam_ids[] = {
++	{ .compatible = "mediatek,mt6885-camsys", .data = &cam_desc },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, mt6885_cam_ids);
++
++static struct platform_driver mt6885_cam_driver = {
++	.probe = mtk_clk_simple_probe,
++	.remove = mtk_clk_simple_remove,
++	.driver = {
++		.name = "clk-mt6885-cam",
++		.of_match_table = mt6885_cam_ids,
++	},
++};
++module_platform_driver(mt6885_cam_driver);
++
++MODULE_DESCRIPTION("MediaTek MT6885 camera clocks");
++MODULE_LICENSE("GPL");
+diff --git a/include/dt-bindings/clock/mediatek,mt6885-cam.h b/include/dt-bindings/clock/mediatek,mt6885-cam.h
+new file mode 100644
+index 000000000..d9c4aa473
+--- /dev/null
++++ b/include/dt-bindings/clock/mediatek,mt6885-cam.h
+@@ -0,0 +1,11 @@
++/* SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause */
++#ifndef _DT_BINDINGS_CLK_MT6885_CAM_H
++#define _DT_BINDINGS_CLK_MT6885_CAM_H
++
++#define CLK_CAM_M_LARB14	0
++#define CLK_CAM_M_CAM		1
++#define CLK_CAM_M_CAMTG		2
++#define CLK_CAM_M_SENINF	3
++#define CLK_CAM_M_CAMSV0	4
++
++#endif
+-- 
+2.43.0
+

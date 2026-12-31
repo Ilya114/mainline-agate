@@ -1,0 +1,31 @@
+# Snapshot (the camera application) with a button for the flash of the Xiaomi 11T.
+# Used by builders/build-arch.sh, which puts the patched sources into the folder
+# "source" beside this file.  cargo downloads the libraries that Cargo.lock names.
+_url=https://github.com/GNOME/snapshot.git
+_tag=51.0
+_commit=5ab13afd453f50bf8d3c41eb1e4f6bb8974c567c
+pkgname=snapshot-agate
+pkgver=51.0
+pkgrel=1
+pkgdesc='Take pictures and videos, with the flash of the phone'
+arch=(aarch64)
+url='https://apps.gnome.org/Snapshot/'
+license=(GPL-3.0-or-later)
+depends=(dconf glib2 glibc glycin glycin-gtk4 gst-plugin-gtk4 gst-plugin-pipewire gst-plugins-bad-libs
+         gst-plugins-base gst-plugins-base-libs gst-plugins-good gstreamer gtk4 hicolor-icon-theme
+         lcms2 libadwaita libgcc libseccomp pango)
+makedepends=(glib2-devel meson rust)
+provides=("snapshot=$pkgver")
+conflicts=(snapshot)
+options=(!debug !lto)
+
+build() {
+  # link-time optimisation takes long and much memory
+  export CARGO_PROFILE_RELEASE_LTO=off
+  meson setup "$startdir/source" build --prefix=/usr --buildtype=plain -D x11=disabled
+  meson compile -C build
+}
+
+package() {
+  meson install -C build --destdir "$pkgdir" --no-rebuild
+}

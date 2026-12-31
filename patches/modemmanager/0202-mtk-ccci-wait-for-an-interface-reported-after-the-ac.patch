@@ -1,0 +1,173 @@
+From eb9f1d50374a1d07311e1d339e2cffb784459b11 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 30 Dec 2026 19:42:48 +0200
+Subject: [PATCH] mtk-ccci: wait for an interface reported after the activation
+
+The modem of the Xiaomi 11T (MT6893, MD6297) answers AT+EAPNACT with OK first
+and sends +EIF: <id>, ifup only then.  The bearer had given up by that time, and
+the NetAgent took the interface.  Wait up to 20 s and leave the interface to the
+bearer.
+---
+ .../mtk-ccci/mm-broadband-bearer-mtk-ccci.c   | 71 ++++++++++++++++++-
+ .../mtk-ccci/mm-broadband-modem-mtk-ccci.c    | 19 +++++
+ .../mtk-ccci/mm-broadband-modem-mtk-ccci.h    |  9 +++
+ 3 files changed, 96 insertions(+), 3 deletions(-)
+
+diff --git a/src/plugins/mtk-ccci/mm-broadband-bearer-mtk-ccci.c b/src/plugins/mtk-ccci/mm-broadband-bearer-mtk-ccci.c
+index 72b7208..e277599 100644
+--- a/src/plugins/mtk-ccci/mm-broadband-bearer-mtk-ccci.c
++++ b/src/plugins/mtk-ccci/mm-broadband-bearer-mtk-ccci.c
+@@ -177,6 +177,9 @@ typedef struct {
+     GPtrArray        *dns6;
+     /* The +EIF: ifup lines in the activation's reply */
+     GPtrArray        *ifups;
++    /* Waiting for one after the reply */
++    guint             ifup_wait_id;
++    guint             ifup_wait_ticks;
+     /* NR17 modems (MT6858) dropped +EDALLOW */
+     gboolean          no_edallow;
+ } ConnectContext;
+@@ -260,6 +263,67 @@ attach_apn_ready (MMBaseModem  *modem,
+     connect_step (task);
+ }
+ 
++/* The MD6297 of the MT6893 replies OK first and reports the interface with a
++ * +EIF: ifup some time later. */
++#define IFUP_WAIT_TICK_S 2
++#define IFUP_WAIT_TICKS  10
++
++static gboolean
++ifup_wait_done_idle (GTask *task)
++{
++    connect_step (task);
++    return G_SOURCE_REMOVE;
++}
++
++static void
++ifup_wait_received (guint        id,
++                    guint        type,
++                    const gchar *address,
++                    gpointer     user_data)
++{
++    GTask          *task = user_data;
++    ConnectContext *ctx;
++    GPtrArray      *fields;
++
++    ctx = g_task_get_task_data (task);
++    g_source_remove (ctx->ifup_wait_id);
++
++    /* As in the reply: <id>, ifup, <type>, <address> */
++    fields = g_ptr_array_new_with_free_func (g_free);
++    g_ptr_array_add (fields, g_strdup_printf ("%u", id));
++    g_ptr_array_add (fields, g_strdup ("ifup"));
++    g_ptr_array_add (fields, g_strdup_printf ("%u", type));
++    g_ptr_array_add (fields, g_strdup (address));
++    g_ptr_array_add (ctx->ifups, fields);
++
++    ctx->step++;
++    /* Not from inside the port's parser */
++    ctx->ifup_wait_id = g_idle_add ((GSourceFunc) ifup_wait_done_idle, task);
++}
++
++static gboolean
++ifup_wait_tick (GTask *task)
++{
++    ConnectContext *ctx;
++
++    ctx = g_task_get_task_data (task);
++    if (ctx->ifup_wait_ticks++ < IFUP_WAIT_TICKS &&
++        !g_cancellable_is_cancelled (g_task_get_cancellable (task))) {
++        /* A report that came together with the reply stays in the port's buffer
++         * until there is something new to read */
++        mm_base_modem_at_command (ctx->modem, "+CGCONTRDP", 10, FALSE, NULL, NULL);
++        return G_SOURCE_CONTINUE;
++    }
++
++    mm_broadband_modem_mtk_ccci_wait_ifup (MM_BROADBAND_MODEM_MTK_CCCI (ctx->modem), NULL, NULL);
++    ctx->ifup_wait_id = 0;
++    if (!g_task_return_error_if_cancelled (task))
++        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_FAILED,
++                                 "PDN activated but the modem reported no interface");
++    g_object_unref (task);
++    return G_SOURCE_REMOVE;
++}
++
+ static void
+ eapnact_ready (MMBaseModem  *modem,
+                GAsyncResult *res,
+@@ -297,9 +361,10 @@ eapnact_ready (MMBaseModem  *modem,
+             g_ptr_array_unref (fields);
+     }
+     if (!ctx->ifups->len) {
+-        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_FAILED,
+-                                 "PDN activated but the modem reported no interface");
+-        g_object_unref (task);
++        mm_obj_dbg (g_task_get_source_object (task), "PDN activated, waiting for its interface");
++        ctx->ifup_wait_ticks = 0;
++        ctx->ifup_wait_id = g_timeout_add_seconds (IFUP_WAIT_TICK_S, (GSourceFunc) ifup_wait_tick, task);
++        mm_broadband_modem_mtk_ccci_wait_ifup (MM_BROADBAND_MODEM_MTK_CCCI (modem), ifup_wait_received, task);
+         return;
+     }
+ 
+diff --git a/src/plugins/mtk-ccci/mm-broadband-modem-mtk-ccci.c b/src/plugins/mtk-ccci/mm-broadband-modem-mtk-ccci.c
+index 09d2f33..1600da3 100644
+--- a/src/plugins/mtk-ccci/mm-broadband-modem-mtk-ccci.c
++++ b/src/plugins/mtk-ccci/mm-broadband-modem-mtk-ccci.c
+@@ -74,6 +74,9 @@ struct _MMBroadbandModemMtkCcciPrivate {
+     MMNetagentMtkCcci *netagent;
+     GHashTable        *pdns;
+     guint              ifup_holds;
++    /* A bearer whose interface comes after the activation's reply */
++    MMBroadbandModemMtkCcciIfupFn ifup_wait_callback;
++    gpointer                      ifup_wait_user_data;
+     /* Call control on modems with a MIPC port (NR modems, e.g. MT6858) */
+     MMPortMipc        *mipc;
+     guint              mipc_handlers[3];
+@@ -306,9 +309,25 @@ eif_ifup_received (MMPortSerialAt          *port,
+         !mm_get_uint_from_match_info (match_info, 2, &type))
+         return;
+     address = g_match_info_fetch (match_info, 3);
++    if (self->priv->ifup_wait_callback) {
++        MMBroadbandModemMtkCcciIfupFn callback = self->priv->ifup_wait_callback;
++
++        self->priv->ifup_wait_callback = NULL;
++        callback (id, type, address, self->priv->ifup_wait_user_data);
++        return;
++    }
+     mm_broadband_modem_mtk_ccci_netagent_ifup (self, id, type, address);
+ }
+ 
++void
++mm_broadband_modem_mtk_ccci_wait_ifup (MMBroadbandModemMtkCcci       *self,
++                                       MMBroadbandModemMtkCcciIfupFn  callback,
++                                       gpointer                       user_data)
++{
++    self->priv->ifup_wait_callback = callback;
++    self->priv->ifup_wait_user_data = user_data;
++}
++
+ /* An address the PDN gained later, e.g. its IPv4 one */
+ static void
+ eif_ifchg_received (MMPortSerialAt          *port,
+diff --git a/src/plugins/mtk-ccci/mm-broadband-modem-mtk-ccci.h b/src/plugins/mtk-ccci/mm-broadband-modem-mtk-ccci.h
+index 3317111..fa21fd9 100644
+--- a/src/plugins/mtk-ccci/mm-broadband-modem-mtk-ccci.h
++++ b/src/plugins/mtk-ccci/mm-broadband-modem-mtk-ccci.h
+@@ -56,5 +56,14 @@ void mm_broadband_modem_mtk_ccci_netagent_ifup (MMBroadbandModemMtkCcci *self,
+ /* A bearer activating a PDN keeps its +EIF: ifup in the activation's reply */
+ void mm_broadband_modem_mtk_ccci_hold_ifup     (MMBroadbandModemMtkCcci *self,
+                                                 gboolean                 hold);
++/* The modem may report it only after the reply: the next one goes to callback.
++ * NULL stops waiting. */
++typedef void (*MMBroadbandModemMtkCcciIfupFn) (guint        id,
++                                               guint        type,
++                                               const gchar *address,
++                                               gpointer     user_data);
++void mm_broadband_modem_mtk_ccci_wait_ifup     (MMBroadbandModemMtkCcci       *self,
++                                                MMBroadbandModemMtkCcciIfupFn  callback,
++                                                gpointer                       user_data);
+ 
+ #endif /* MM_BROADBAND_MODEM_MTK_CCCI_H */
+-- 
+2.43.0
+

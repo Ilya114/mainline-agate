@@ -1,0 +1,2380 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 31 Dec 2026 18:45:19 +0200
+Subject: [PATCH] power: supply: charging of the Xiaomi 11T, up to 18 W
+
+Three parts, with the numbers of the vendor tree for this phone and 18 W as the limit of the whole.
+
+mt6360_charger: the limits come from the PD contract, the Rp of the cable or the charger detector,
+and from the temperature of the battery: zones from -10 to 60 C with their currents and voltages,
+floors of the input voltage and the 12 h timer as in the vendor tree.  1 A in sleep, where nobody
+reads the temperature.  The watchdog of the chip brings back the 500 mA default when the kernel
+hangs.  At 68 C of the battery the phone switches off, like Android.  The driver also gives the 5 V
+for USB devices, at most 1.1 A.
+
+xmusb350: the charger detector on D+ and D-, which the T-PHY hands over for the time of the
+detection.  Tells a computer from a wall charger and climbs to 9 V with Quick Charge, in steps with
+version 3; the voltage is read from the ADC of the MT6360.  A cable with an A plug takes CC from
+VBUS, and 9 V there look like a 1.5 A supply, so Quick Charge goes before the Rp.
+
+agate_pump: the LN8000 that halves the voltage, one of two as with Xiaomi.  It starts three seconds
+after a Quick Charge 3 supply is there, keeps the supply 0.4 to 0.8 V over twice the battery, and
+after a fault stays off until the cable has been out.  All protections of the chip stay on.
+---
+ drivers/phy/mediatek/phy-mtk-tphy.c   |  10 +-
+ drivers/power/supply/Kconfig          |  14 +
+ drivers/power/supply/Makefile         |   2 +
+ drivers/power/supply/agate_pump.c     | 931 ++++++++++++++++++++++++++
+ drivers/power/supply/mt6360_charger.c | 554 ++++++++++++++-
+ drivers/power/supply/xmusb350.c       | 582 ++++++++++++++++
+ include/linux/phy/phy-mtk-bc11.h      |  12 +
+ include/linux/power/agate_charge.h    |  23 +
+ 8 files changed, 2120 insertions(+), 8 deletions(-)
+ create mode 100644 drivers/power/supply/agate_pump.c
+ create mode 100644 drivers/power/supply/xmusb350.c
+ create mode 100644 include/linux/phy/phy-mtk-bc11.h
+ create mode 100644 include/linux/power/agate_charge.h
+
+diff --git a/drivers/phy/mediatek/phy-mtk-tphy.c b/drivers/phy/mediatek/phy-mtk-tphy.c
+index 2e1e05eca..3dfa5c69e 100644
+--- a/drivers/phy/mediatek/phy-mtk-tphy.c
++++ b/drivers/phy/mediatek/phy-mtk-tphy.c
+@@ -16,6 +16,7 @@
+ #include <linux/of.h>
+ #include <linux/of_address.h>
+ #include <linux/phy/phy.h>
++#include <linux/phy/phy-mtk-bc11.h>
+ #include <linux/platform_device.h>
+ #include <linux/regmap.h>
+ 
+@@ -1489,7 +1490,14 @@ static int mtk_phy_set_mode(struct phy *phy, enum phy_mode mode, int submode)
+ 	struct mtk_phy_instance *instance = phy_get_drvdata(phy);
+ 	struct mtk_tphy *tphy = dev_get_drvdata(phy->dev.parent);
+ 
+-	if (instance->type == PHY_TYPE_USB2)
++	if (instance->type != PHY_TYPE_USB2)
++		return 0;
++
++	if (submode == PHY_MODE_BC11_SET)
++		mtk_phy_set_bits(instance->u2_banks.com + U3P_USBPHYACR6, PA6_RG_U2_BC11_SW_EN);
++	else if (submode == PHY_MODE_BC11_CLR)
++		mtk_phy_clear_bits(instance->u2_banks.com + U3P_USBPHYACR6, PA6_RG_U2_BC11_SW_EN);
++	else
+ 		u2_phy_instance_set_mode(tphy, instance, mode);
+ 
+ 	return 0;
+diff --git a/drivers/power/supply/Kconfig b/drivers/power/supply/Kconfig
+index 9c90bacd0..2eb5c9d5f 100644
+--- a/drivers/power/supply/Kconfig
++++ b/drivers/power/supply/Kconfig
+@@ -705,6 +705,20 @@ config CHARGER_MP2629
+ 	  Battery charger. This driver provides Battery charger power management
+ 	  functions on the systems.
+ 
++config CHARGER_XMUSB350
++	tristate "XMUSB350 charger detector of Xiaomi phones"
++	depends on I2C && GENERIC_PHY && IIO
++	help
++	  Say Y here for the controller that tells USB ports from wall
++	  chargers on the Xiaomi 11T and asks Quick Charge ones for 9 V.
++
++config CHARGER_AGATE_PUMP
++	bool "Charge pump of the Xiaomi 11T (LN8000)"
++	depends on I2C && CHARGER_XMUSB350=y && CHARGER_MT6360=y
++	help
++	  Say Y here to try the charge pump that lets the Xiaomi 11T charge
++	  with 18 W from a Quick Charge 3 supply. It only runs when asked to.
++
+ config CHARGER_MT6360
+ 	tristate "Mediatek MT6360 Charger Driver"
+ 	depends on MFD_MT6360
+diff --git a/drivers/power/supply/Makefile b/drivers/power/supply/Makefile
+index c9f393437..1b47319f0 100644
+--- a/drivers/power/supply/Makefile
++++ b/drivers/power/supply/Makefile
+@@ -93,6 +93,8 @@ obj-$(CONFIG_CHARGER_MAX8997)	+= max8997_charger.o
+ obj-$(CONFIG_CHARGER_MAX8998)	+= max8998_charger.o
+ obj-$(CONFIG_CHARGER_MP2629)	+= mp2629_charger.o
+ obj-$(CONFIG_CHARGER_MT6360)	+= mt6360_charger.o
++obj-$(CONFIG_CHARGER_XMUSB350)	+= xmusb350.o
++obj-$(CONFIG_CHARGER_AGATE_PUMP)	+= agate_pump.o
+ obj-$(CONFIG_CHARGER_MT6370)	+= mt6370-charger.o
+ obj-$(CONFIG_CHARGER_QCOM_SMBB)	+= qcom_smbb.o
+ obj-$(CONFIG_BATTERY_PM8916_BMS_VM)	+= pm8916_bms_vm.o
+diff --git a/drivers/power/supply/agate_pump.c b/drivers/power/supply/agate_pump.c
+new file mode 100644
+index 000000000..c5e1255c9
+--- /dev/null
++++ b/drivers/power/supply/agate_pump.c
+@@ -0,0 +1,931 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * The charge pump of the Xiaomi 11T: LN8000 of Lion Semiconductor.
++ *
++ * It halves the voltage of the supply and doubles its current, with next to no loss, and
++ * regulates little: the supply has to give twice the voltage of the battery and somewhat
++ * more, and how much more decides on the current.  So this driver turns the voltage of a
++ * Quick Charge 3 supply, in steps of 200 mV, and watches.
++ *
++ * Registers, protections, thresholds and the order of the steps follow ln8000_charger.c
++ * (Copyright (C) 2021 Lion Semiconductor Inc.) and cp_qc30.c (Copyright (C) 2020 Texas
++ * Instruments) of the Xiaomi kernel for this phone, GPL-2.0.  Where Xiaomi switches a
++ * protection of the chip off and does without, it stays on here.  The phone has two such
++ * chips; Xiaomi uses one with Quick Charge, and so does this driver.
++ *
++ * It starts by itself with a Quick Charge 3 supply and leaves the last part of the charge
++ * to the switching charger.  A fault ends it until the cable has been out.  As root:
++ *	echo 0 > automatic	only by hand; agate_pump.automatic=0 for the kernel
++ *	echo "1000 60" > test	at most 1000 mA from the supply, for 60 s
++ *	echo 0 > test		stop, until the cable has been out
++ *	cat status		what it does and measures, or why it has stopped
++ */
++#include <linux/bitfield.h>
++#include <linux/delay.h>
++#include <linux/i2c.h>
++#include <linux/jiffies.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/power/agate_charge.h>
++#include <linux/power_supply.h>
++#include <linux/property.h>
++#include <linux/suspend.h>
++#include <linux/workqueue.h>
++
++#define LN_DEVICE_ID		0x00
++#define LN_ID			0x42
++#define LN_INT1			0x01	/* reading forgets */
++#define LN_INT1_MSK		0x02
++#define LN_SYS_STS		0x03
++#define   LN_IIN_LOOP		BIT(7)
++#define   LN_VFLOAT_LOOP	BIT(6)
++#define   LN_SWITCHING		BIT(2)
++#define LN_SAFETY_STS		0x04
++#define   LN_TEMP_MAX		BIT(6)
++#define LN_FAULT1_STS		0x05
++#define   LN_VFAULTS		GENMASK(6, 0)
++#define LN_FAULT2_STS		0x06
++#define   LN_IIN_OC		BIT(7)
++#define   LN_VOLT_FAULT		BIT(5)
++#define LN_ADC01_STS		0x09	/* input current */
++#define LN_ADC03_STS		0x0b	/* input voltage */
++#define LN_ADC06_STS		0x0e	/* battery voltage */
++#define LN_ADC07_STS		0x0f	/* die temperature */
++#define LN_IIN_CTRL		0x1b
++#define LN_REGULATION_CTRL	0x1c
++#define   LN_VFLOAT_INT		BIT(7)
++#define   LN_IIN_INT		BIT(6)
++#define   LN_NO_VFLOAT_LOOP	BIT(5)
++#define   LN_NO_IIN_LOOP	BIT(4)
++#define   LN_NTC_SHUTDOWN	GENMASK(3, 2)
++#define   LN_TEMP_MAX_EN	BIT(2)
++#define   LN_TEMP_REG_EN	BIT(1)
++#define LN_SYS_CTRL		0x1e
++#define   LN_STANDBY		BIT(3)
++#define   LN_REV_IIN_DET	BIT(2)
++#define   LN_1TO1		BIT(0)
++#define LN_GLITCH_CTRL		0x20
++#define   LN_VAC_OVP		GENMASK(3, 2)
++#define   LN_VAC_OVP_13V	3
++#define LN_FAULT_CTRL		0x21
++#define   LN_NO_IIN_OCP		BIT(6)
++#define   LN_NO_VBAT_OV		BIT(5)
++#define   LN_NO_VAC_OV		BIT(4)
++#define LN_ADC_CTRL		0x23
++#define   LN_ADC_MODE		GENMASK(7, 5)
++#define   LN_ADC_AUTO_HIB	0
++#define   LN_ADC_SHUTDOWN	2
++#define   LN_ADC_NORMAL		6
++#define   LN_ADC_HIB_DELAY	GENMASK(4, 3)
++#define LN_ADC_CFG		0x24
++#define LN_RECOVERY_CTRL	0x25
++#define LN_TIMER_CTRL		0x26
++#define   LN_WDT_EN		BIT(7)
++#define   LN_ADC_PAUSE		BIT(1)
++#define LN_THRESHOLD_CTRL	0x27
++#define LN_V_FLOAT_CTRL		0x28
++#define LN_CHARGE_CTRL		0x29
++#define LN_LION_CTRL		0x30	/* 0xaa opens the two below */
++#define LN_PRODUCT_ID		0x31
++#define LN_BC_OP_1		0x41
++
++/* mV, mA, tenths of a degree */
++#define VBAT_MIN		3500
++#define VBAT_START_MAX		4300	/* 150 below the end, as the vendor */
++#define VBAT_FULL		4450
++#define VBAT_EASE		4410
++#define VBUS_ABOVE		400	/* over twice the battery */
++#define VBUS_ABOVE_MAX		800
++#define VBUS_ALARM		9500
++#define VBUS_STOP		10500
++#define IBUS_MIN		500
++#define IBUS_CLASS_A		1500
++#define IBUS_CLASS_B		2100
++#define IBAT_CLASS_A		3400
++#define IBAT_CLASS_B		3600
++#define TBAT_COOL		110	/* below it the battery may have 3430 mA */
++#define IBAT_STOP		4200
++#define OVER_LIMIT		700	/* over the limit of the current: at once off */
++#define POWER_MAX_MW		17500	/* the current may be 3 % above what is set: 18 W */
++#define TBAT_MIN		50
++#define TBAT_MAX		480
++#define TBAT_HYST		20
++#define TDIE_MAX		1000
++#define SOC_MAX			97
++
++#define TICK_FAST		100
++#define TICK			500
++#define SETTLE			3000	/* from the news of a supply to the first look at it */
++#define POLL			10000	/* a supply is there, the conditions are not */
++#define TRIES_MAX		5	/* for one supply */
++#define REPORT			(300 * HZ)
++
++static bool automatic = true;
++module_param(automatic, bool, 0444);
++MODULE_PARM_DESC(automatic, "start with a Quick Charge 3 supply without being asked");
++
++/* May it start again? */
++enum pump_again {
++	AGAIN,		/* yes, once the conditions are right */
++	AGAIN_FEW,	/* a few times */
++	AGAIN_REPLUG,	/* after the cable has been out */
++};
++
++enum pump_state { PUMP_IDLE, PUMP_TUNE, PUMP_RUN, PUMP_STUCK };
++
++struct pump {
++	struct device *dev;
++	struct i2c_client *master, *slave;
++	struct notifier_block pm_nb, psy_nb;
++	struct delayed_work work;
++	struct mutex lock;
++	enum pump_state state;
++	bool sleepy;
++	bool rcp;
++	bool automatic;
++	bool timed;		/* a test */
++	bool blocked;		/* until the cable has been out */
++	int tries;
++	unsigned long until, started, stepped, reported;
++	int limit;		/* asked for, mA */
++	int iin_set;		/* in the chip, mA */
++	int steps;
++	int ticks, idle_ticks, full_ticks, differs, errors;
++	/* the last measurement */
++	int vin, iin, vout, tdie, vbat, ibat, tbat, soc, vbus;
++	u8 sts[4];
++	char why[96];
++};
++
++/* ---- the chip ---- */
++
++static int ln_update(struct i2c_client *c, u8 reg, u8 mask, u8 val)
++{
++	int old = i2c_smbus_read_byte_data(c, reg);
++
++	if (old < 0)
++		return old;
++	return i2c_smbus_write_byte_data(c, reg, (old & ~mask) | (val & mask));
++}
++
++struct ln_step {
++	u8 reg, mask, val;
++};
++
++static int ln_steps(struct i2c_client *c, const struct ln_step *s, int n)
++{
++	int ret = 0;
++
++	for (; n && !ret; n--, s++)
++		ret = s->mask == 0xff ? i2c_smbus_write_byte_data(c, s->reg, s->val) :
++					ln_update(c, s->reg, s->mask, s->val);
++	return ret;
++}
++
++static int ln_standby(struct i2c_client *c)
++{
++	int try, ret;
++
++	for (try = 0; try < 5; try++) {
++		ret = ln_update(c, LN_SYS_CTRL, LN_STANDBY | LN_REV_IIN_DET, LN_STANDBY);
++		if (!ret)
++			ret = i2c_smbus_read_byte_data(c, LN_SYS_CTRL);
++		if (ret >= 0 && ret & LN_STANDBY)
++			return 0;
++	}
++	return ret < 0 ? ret : -EIO;
++}
++
++static int ln_set_iin(struct pump *p, int mA)
++{
++	int ret;
++
++	mA = clamp(mA, IBUS_MIN, IBUS_CLASS_B) / 50 * 50;
++	if (mA == p->iin_set)
++		return 0;
++	ret = ln_update(p->master, LN_IIN_CTRL, 0x7f, mA / 50);
++	if (!ret)
++		p->iin_set = mA;
++	return ret;
++}
++
++/*
++ * As ln8000_init_device(), but the loops for the current and the voltage, the current and
++ * the temperature protection are on, and the battery voltage ends at 4.45 V, not 4.57 V.
++ * The chip cuts off by itself at 1.02 times that.
++ */
++static int ln_init(struct pump *p, struct i2c_client *c, bool master)
++{
++	const struct ln_step common[] = {
++		{ LN_SYS_CTRL, LN_STANDBY | LN_REV_IIN_DET | LN_1TO1, LN_STANDBY },
++		{ LN_V_FLOAT_CTRL, 0xff, (VBAT_FULL - 3725) / 5 },
++		{ LN_GLITCH_CTRL, LN_VAC_OVP, FIELD_PREP(LN_VAC_OVP, LN_VAC_OVP_13V) },
++		{ LN_RECOVERY_CTRL, 0xf0, 0 },		/* no restart after a fault */
++		{ LN_FAULT_CTRL, LN_NO_IIN_OCP | LN_NO_VBAT_OV | LN_NO_VAC_OV, 0 },
++		{ LN_REGULATION_CTRL, LN_NO_VFLOAT_LOOP | LN_NO_IIN_LOOP | LN_VFLOAT_INT |
++		  LN_IIN_INT | LN_NTC_SHUTDOWN | LN_TEMP_REG_EN,
++		  LN_VFLOAT_INT | LN_IIN_INT | LN_TEMP_MAX_EN | LN_TEMP_REG_EN },
++		{ LN_TIMER_CTRL, LN_WDT_EN, 0 },
++		{ LN_ADC_CTRL, LN_ADC_MODE, FIELD_PREP(LN_ADC_MODE, LN_ADC_SHUTDOWN) },
++		{ LN_ADC_CTRL, LN_ADC_HIB_DELAY, LN_ADC_HIB_DELAY },
++		{ LN_ADC_CFG, 0xff, 0x3e },
++		{ LN_RECOVERY_CTRL, 0x03, 0 },		/* thermistors: not connected */
++		{ LN_ADC_CTRL, LN_ADC_MODE, FIELD_PREP(LN_ADC_MODE, LN_ADC_AUTO_HIB) },
++		{ LN_CHARGE_CTRL, BIT(7), BIT(7) },
++		{ LN_THRESHOLD_CTRL, 0xff, 0x0e },
++		{ LN_INT1_MSK, 0xff, 0xff },		/* nobody listens: this driver asks */
++	};
++	const struct ln_step pair[] = {
++		{ LN_LION_CTRL, 0xff, 0xaa },
++		{ LN_BC_OP_1, 0x07, master ? 0x05 : 0x07 },
++		{ LN_PRODUCT_ID, BIT(5), master ? 0 : BIT(5) },
++		{ LN_LION_CTRL, 0xff, 0x00 },
++	};
++	int ret;
++
++	ret = i2c_smbus_read_byte_data(c, LN_DEVICE_ID);
++	if (ret != LN_ID)
++		return ret < 0 ? ret : -ENODEV;
++	ret = ln_steps(c, common, ARRAY_SIZE(common));
++	ret = ret ?: ln_steps(c, pair, ARRAY_SIZE(pair));
++	if (ret)
++		return ret;
++
++	/* What protects the battery is read back. */
++	if (i2c_smbus_read_byte_data(c, LN_V_FLOAT_CTRL) != (VBAT_FULL - 3725) / 5)
++		return -EIO;
++	ret = i2c_smbus_read_byte_data(c, LN_FAULT_CTRL);
++	if (ret < 0 || ret & (LN_NO_IIN_OCP | LN_NO_VBAT_OV | LN_NO_VAC_OV))
++		return -EIO;
++	ret = i2c_smbus_read_byte_data(c, LN_REGULATION_CTRL);
++	if (ret < 0 || ret & (LN_NO_VFLOAT_LOOP | LN_NO_IIN_LOOP) || !(ret & LN_TEMP_MAX_EN))
++		return -EIO;
++	ret = i2c_smbus_read_byte_data(c, LN_SYS_CTRL);
++	if (ret < 0 || !(ret & LN_STANDBY))
++		return -EIO;
++	return 0;
++}
++
++static int ln_adc(struct pump *p, u8 reg)
++{
++	int ret = i2c_smbus_read_word_data(p->master, reg);	/* low byte first */
++
++	if (ret < 0)
++		p->errors++;
++	return ret < 0 ? 0 : ret;
++}
++
++static int pump_measure_chip(struct pump *p)
++{
++	int i, ret;
++
++	p->errors = 0;
++	for (i = 0; i < ARRAY_SIZE(p->sts); i++) {
++		ret = i2c_smbus_read_byte_data(p->master, LN_SYS_STS + i);
++		if (ret < 0)
++			return ret;
++		p->sts[i] = ret;
++	}
++	ret = ln_update(p->master, LN_TIMER_CTRL, LN_ADC_PAUSE, LN_ADC_PAUSE);
++	if (ret)
++		return ret;
++	p->iin = (ln_adc(p, LN_ADC01_STS) & 0x3ff) * 489 / 100;
++	p->vin = (ln_adc(p, LN_ADC03_STS) >> 4 & 0x3ff) * 16;
++	p->vout = (ln_adc(p, LN_ADC06_STS) & 0x3ff) * 5;
++	p->tdie = (935 - (ln_adc(p, LN_ADC07_STS) >> 2 & 0x3ff)) * 435 / 100;
++	ret = ln_update(p->master, LN_TIMER_CTRL, LN_ADC_PAUSE, 0);
++	return ret ?: p->errors ? -EIO : 0;
++}
++
++/* ---- the rest of the phone ---- */
++
++static int pump_gauge(struct pump *p, enum power_supply_property psp, int *value)
++{
++	union power_supply_propval val;
++	struct power_supply *psy;
++	int ret;
++
++	psy = power_supply_get_by_reference(dev_fwnode(p->dev), "xiaomi,fuel-gauge");
++	if (IS_ERR_OR_NULL(psy))
++		return -ENODEV;
++	ret = power_supply_get_property(psy, psp, &val);
++	if (!ret)
++		*value = val.intval;
++	power_supply_put(psy);
++	return ret;
++}
++
++static int pump_measure_battery(struct pump *p)
++{
++	int uV, uA, ret;
++
++	ret = pump_gauge(p, POWER_SUPPLY_PROP_VOLTAGE_NOW, &uV);
++	ret = ret ?: pump_gauge(p, POWER_SUPPLY_PROP_CURRENT_NOW, &uA);
++	ret = ret ?: pump_gauge(p, POWER_SUPPLY_PROP_TEMP, &p->tbat);
++	ret = ret ?: pump_gauge(p, POWER_SUPPLY_PROP_CAPACITY, &p->soc);
++	if (ret)
++		return ret;
++	p->vbat = uV / 1000;
++	p->ibat = uA / 1000;
++	return 0;
++}
++
++static int pump_measure(struct pump *p)
++{
++	int ret = pump_measure_battery(p);
++
++	if (ret)
++		return ret;
++	p->vbus = xmusb350_vbus_mv();
++	if (p->vbus < 0)
++		return p->vbus;
++	return pump_measure_chip(p);
++}
++
++static int pump_turn(struct pump *p, int steps)
++{
++	int ret = xmusb350_qc3_steps(steps);
++
++	if (!ret)
++		p->steps += steps;
++	p->stepped = jiffies;
++	return ret;
++}
++
++/* ---- the course of it ---- */
++
++/* The pump is off: back to the 9 V the switching charger works with, and to that one */
++static void pump_finish(struct pump *p)
++{
++	int i, mv;
++
++	p->state = PUMP_IDLE;
++	ln_update(p->master, LN_ADC_CTRL, LN_ADC_MODE, FIELD_PREP(LN_ADC_MODE, LN_ADC_AUTO_HIB));
++	for (i = 0; i < 25; i++) {
++		mv = xmusb350_vbus_mv();
++		if (mv < 4500 || (mv >= 8700 && mv <= 9300) || pump_turn(p, mv < 8700 ? 1 : -1))
++			break;
++		msleep(150);
++	}
++	if (p->sleepy)
++		mt6360_agate_mode_later(AGATE_CHARGER_FULL);
++	else
++		mt6360_agate_mode(AGATE_CHARGER_FULL);
++}
++
++/*
++ * The chip does not answer.  Without enough voltage it cannot pump either, and the
++ * supply is told so over another bus.
++ */
++static bool pump_unstick(struct pump *p)
++{
++	int mv = xmusb350_vbus_mv();
++
++	if (mv > 5500)
++		pump_turn(p, -min(5, (mv - 5000) / 200));
++	msleep(100);
++	return !ln_standby(p->master);
++}
++
++static __printf(3, 4) void pump_stop(struct pump *p, enum pump_again again, const char *fmt, ...)
++{
++	int try, ret = ln_standby(p->master);	/* first of all */
++	int ran = p->state == PUMP_RUN ? jiffies_to_msecs(jiffies - p->started) / 1000 : 0;
++	va_list args;
++
++	va_start(args, fmt);
++	vscnprintf(p->why, sizeof(p->why), fmt, args);
++	va_end(args);
++	dev_info(p->dev, "stop after %u s: %s; %d mV %d mA in, battery %d mV %d mA, status %4ph\n",
++		 ran, p->why, p->vin, p->iin,
++		 p->vbat, p->ibat, p->sts);
++	if (ran >= 60)
++		p->tries = 0;
++	if (!xmusb350_qc3_watts())
++		p->tries = 0;			/* the cable is out */
++	else if (again == AGAIN_REPLUG || (again == AGAIN_FEW && ++p->tries >= TRIES_MAX))
++		p->blocked = true;
++	if (ret) {
++		dev_err(p->dev, "the pump does not take the order to stop: pull the cable out\n");
++		p->state = PUMP_STUCK;
++		/* on the way to sleep there is no later */
++		for (try = 0; p->sleepy && try < 10; try++)
++			if (pump_unstick(p))
++				break;
++		if (!p->sleepy)
++			return;
++	}
++	pump_finish(p);
++}
++
++/* What is no reason to be afraid, but to leave it to the switching charger */
++static const char *pump_unfit(struct pump *p)
++{
++	int margin = p->state == PUMP_IDLE ? TBAT_HYST : 0;
++
++	if (!xmusb350_qc3_watts())
++		return "no Quick Charge 3 supply";
++	if (p->tbat <= TBAT_MIN + margin || p->tbat >= TBAT_MAX - margin)
++		return "the temperature of the battery";
++	if (p->soc >= SOC_MAX)
++		return "the battery is nearly full";
++	if (p->vbat < VBAT_MIN)
++		return "the battery is too empty";
++	if (p->state != PUMP_RUN && p->vbat > VBAT_START_MAX)
++		return "the voltage of the battery is too high to begin";
++	return NULL;
++}
++
++/* Without a time it is no test and goes on as long as it can. */
++static void pump_begin(struct pump *p, int seconds)
++{
++	const char *no;
++	int ret;
++
++	p->vin = p->iin = 0;
++	p->timed = seconds;
++	ret = ln_init(p, p->slave, false);
++	ret = ret ?: ln_init(p, p->master, true);
++	if (ret) {
++		scnprintf(p->why, sizeof(p->why), "the chips do not take their settings: %d", ret);
++		ln_standby(p->master);
++		return;
++	}
++	i2c_smbus_read_byte_data(p->master, LN_INT1);
++	p->iin_set = 0;
++	ret = ln_set_iin(p, p->limit);
++	ret = ret ?: ln_update(p->master, LN_ADC_CTRL, LN_ADC_MODE,
++			       FIELD_PREP(LN_ADC_MODE, LN_ADC_NORMAL));
++	msleep(100);
++	ret = ret ?: pump_measure(p);
++	if (ret) {
++		scnprintf(p->why, sizeof(p->why), "no measurement: %d", ret);
++		return;
++	}
++	no = pump_unfit(p);
++	if (no) {
++		strscpy(p->why, no);
++		return;
++	}
++	if (p->sts[0] & LN_SWITCHING) {
++		pump_stop(p, AGAIN_FEW, "it was on already");
++		return;
++	}
++	ret = mt6360_agate_mode(AGATE_CHARGER_LOW);
++	if (ret) {
++		scnprintf(p->why, sizeof(p->why), "the charger does not give way: %d", ret);
++		mt6360_agate_mode(AGATE_CHARGER_FULL);
++		return;
++	}
++	strscpy(p->why, "-");
++	p->state = PUMP_TUNE;
++	p->ticks = p->idle_ticks = p->full_ticks = p->differs = p->steps = 0;
++	p->rcp = false;
++	p->until = jiffies + secs_to_jiffies(seconds);
++	dev_info(p->dev, "begin%s: at most %d mA; %d mV, battery %d mV %d.%d C %d%%\n",
++		 seconds ? " a test" : "", p->iin_set, p->vbus, p->vbat, p->tbat / 10, p->tbat % 10, p->soc);
++	mod_delayed_work(system_long_wq, &p->work, msecs_to_jiffies(TICK));
++}
++
++static void pump_tune(struct pump *p)
++{
++	int target = 2 * p->vbat + VBUS_ABOVE, ret;
++
++	const char *no = pump_unfit(p);
++
++	if (no) {
++		pump_stop(p, AGAIN, "%s", no);
++		return;
++	}
++	if (++p->ticks > 40) {
++		pump_stop(p, AGAIN_FEW, "the supply does not find %d mV", target);
++		return;
++	}
++	/* two instruments, one voltage */
++	if (abs(p->vbus - p->vin) > 400) {
++		if (++p->differs > 6)
++			pump_stop(p, AGAIN_FEW, "charger and pump measure %d and %d mV", p->vbus, p->vin);
++		return;
++	}
++	p->differs = 0;
++	if (p->vin < target || p->vin > target + 250) {
++		ret = pump_turn(p, p->vin < target ? 1 : -1);
++		if (ret)
++			pump_stop(p, AGAIN_FEW, "the supply cannot be turned: %d", ret);
++		return;
++	}
++
++	/* The vendor, too, takes the other charger off before. */
++	ret = mt6360_agate_mode(AGATE_CHARGER_OFF);
++	if (ret) {
++		pump_stop(p, AGAIN_FEW, "the charger does not switch off: %d", ret);
++		return;
++	}
++	msleep(100);
++	ret = pump_measure(p);
++	if (ret || p->sts[2] & LN_VFAULTS || p->vin < 2 * p->vbat + VBUS_ABOVE / 2 ||
++	    p->vin > 2 * p->vbat + VBUS_ABOVE_MAX) {
++		pump_stop(p, AGAIN_FEW, "not ready: %d", ret);
++		return;
++	}
++	ret = ln_update(p->master, LN_SYS_CTRL, LN_STANDBY | LN_REV_IIN_DET | LN_1TO1, 0);
++	p->state = PUMP_RUN;
++	p->started = p->stepped = p->reported = jiffies;
++	p->ticks = 0;
++	if (ret)
++		pump_stop(p, AGAIN_FEW, "it does not switch on: %d", ret);
++}
++
++static void pump_run(struct pump *p)
++{
++	int above = p->vin - 2 * p->vbat, limit, ret = 0;
++	int ibat_max = xmusb350_qc3_watts() >= 27 && p->tbat >= TBAT_COOL ? IBAT_CLASS_B :
++									    IBAT_CLASS_A;
++	const char *no = pump_unfit(p);
++
++	p->ticks++;
++	/*
++	 * Anything unusual is the end of it.  When the current turns round, the chip switches
++	 * itself off; the note it makes of that may outlive the event and says nothing.
++	 */
++	if (!xmusb350_qc3_watts()) {
++		pump_stop(p, AGAIN, "the supply has gone");
++	} else if (!(p->sts[0] & LN_SWITCHING)) {
++		pump_stop(p, AGAIN_FEW, "the chip has switched itself off");
++	} else if (p->sts[1] & LN_TEMP_MAX || p->sts[3] & LN_IIN_OC ||
++		   /* what is left of the last time the cable was out, needs a moment */
++		   (p->ticks > 3 && (p->sts[2] & LN_VFAULTS || p->sts[3] & LN_VOLT_FAULT))) {
++		pump_stop(p, AGAIN_REPLUG, "the chip reports a fault");
++	} else if (p->tdie >= TDIE_MAX) {
++		pump_stop(p, AGAIN_REPLUG, "the chip is at %d C", p->tdie / 10);
++	} else if (p->iin > p->iin_set + OVER_LIMIT) {
++		pump_stop(p, AGAIN_REPLUG, "too much current from the supply");
++	} else if (p->ibat > IBAT_STOP) {
++		pump_stop(p, AGAIN_REPLUG, "too much current into the battery");
++	} else if (p->vin > VBUS_STOP) {
++		pump_stop(p, AGAIN_REPLUG, "too much voltage from the supply");
++	} else if (!p->rcp && above < 100) {
++		pump_stop(p, AGAIN_FEW, "the supply is too low: the current would turn round");
++	} else if (p->timed && time_after(jiffies, p->until)) {
++		pump_stop(p, AGAIN, "the time is over");
++	} else if (no) {
++		pump_stop(p, AGAIN, "%s", no);
++	}
++	if (p->state != PUMP_RUN)
++		return;
++
++	/* The current must not turn round when the cable is pulled out. */
++	if (!p->rcp && p->iin > 200 && above > 300) {
++		ret = ln_update(p->master, LN_SYS_CTRL, LN_REV_IIN_DET, LN_REV_IIN_DET);
++		p->rcp = !ret;
++	}
++	p->idle_ticks = p->iin < 100 ? p->idle_ticks + 1 : 0;
++	p->full_ticks = p->vbat >= VBAT_FULL || (p->vbat >= VBAT_FULL - 50 && p->ibat < 1500) ?
++			p->full_ticks + 1 : 0;
++	if (p->idle_ticks > 40) {
++		pump_stop(p, AGAIN_FEW, "no current flows");
++		return;
++	}
++	if (p->full_ticks > 10) {
++		pump_stop(p, AGAIN_REPLUG, "the rest is for the other charger");
++		return;
++	}
++
++	limit = min(p->limit, POWER_MAX_MW * 1000 / max(p->vin, 5000));
++	ret = ret ?: ln_set_iin(p, limit);
++	if (!ret && time_after(jiffies, p->stepped + HZ)) {
++		if (p->iin > limit + 200 || p->ibat > ibat_max || p->vbat > VBAT_FULL ||
++		    p->vin > VBUS_ALARM || above > VBUS_ABOVE_MAX)
++			ret = pump_turn(p, -1);
++		else if (p->iin < limit - 350 && above < VBUS_ABOVE_MAX - 200 &&
++			 p->vin < VBUS_ALARM - 200 && p->vbat < VBAT_EASE &&
++			 p->ibat < ibat_max - 600 &&
++			 !(p->sts[0] & (LN_IIN_LOOP | LN_VFLOAT_LOOP)))
++			ret = pump_turn(p, 1);
++	}
++	if (ret) {
++		pump_stop(p, AGAIN_FEW, "an order was not taken: %d", ret);
++	} else if (time_after(jiffies, p->reported + REPORT)) {
++		p->reported = jiffies;
++		dev_info(p->dev, "%d mV %d mA in, chip %d C; battery %d mV %d mA %d.%d C %d%%\n",
++			 p->vin, p->iin, p->tdie / 10, p->vbat, p->ibat, p->tbat / 10,
++			 p->tbat % 10, p->soc);
++	}
++}
++
++static int pump_class(void)
++{
++	return xmusb350_qc3_watts() >= 27 ? IBUS_CLASS_B : IBUS_CLASS_A;
++}
++
++/* Off.  Is there something to do, or something to wait for? */
++static bool pump_idle(struct pump *p)
++{
++	const char *no;
++
++	if (!xmusb350_qc3_watts()) {
++		p->blocked = false;
++		p->tries = 0;
++		return false;
++	}
++	if (p->sleepy || p->blocked || !p->automatic)
++		return false;
++	if (pump_measure_battery(p))
++		return true;
++	no = pump_unfit(p);
++	if (no) {
++		strscpy(p->why, no);
++		return true;
++	}
++	p->limit = pump_class();
++	pump_begin(p, 0);
++	if (p->state == PUMP_IDLE) {
++		dev_info(p->dev, "no begin: %s\n", p->why);
++		p->blocked = ++p->tries >= TRIES_MAX;
++	}
++	return !p->blocked;
++}
++
++static void pump_work(struct work_struct *work)
++{
++	struct pump *p = container_of(work, struct pump, work.work);
++	int ret;
++
++	guard(mutex)(&p->lock);
++	if (p->state == PUMP_IDLE) {
++		if (pump_idle(p) && p->state == PUMP_IDLE)
++			mod_delayed_work(system_long_wq, &p->work, msecs_to_jiffies(POLL));
++		return;
++	}
++	if (p->state == PUMP_STUCK) {
++		if (pump_unstick(p)) {
++			dev_info(p->dev, "the pump is off now\n");
++			p->blocked = true;
++			pump_finish(p);
++		} else {
++			mod_delayed_work(system_long_wq, &p->work, msecs_to_jiffies(TICK));
++		}
++		return;
++	}
++	ret = pump_measure(p);
++	if (ret)
++		pump_stop(p, AGAIN_FEW, "no measurement: %d", ret);
++	else if (p->state == PUMP_TUNE)
++		pump_tune(p);
++	else
++		pump_run(p);
++	mod_delayed_work(system_long_wq, &p->work, msecs_to_jiffies(
++			 p->state == PUMP_IDLE ? POLL :
++			 p->state == PUMP_RUN && p->ticks < 30 ? TICK_FAST : TICK));
++}
++
++/* The detector publishes what it has found, and that the cable is out. */
++static int pump_psy_event(struct notifier_block *nb, unsigned long event, void *data)
++{
++	struct pump *p = container_of(nb, struct pump, psy_nb);
++	struct power_supply *psy = data;
++
++	if (event != PSY_EVENT_PROP_CHANGED || psy->desc->type != POWER_SUPPLY_TYPE_USB)
++		return NOTIFY_OK;
++	if (!xmusb350_qc3_watts())
++		mod_delayed_work(system_long_wq, &p->work, 0);
++	else if (READ_ONCE(p->state) == PUMP_IDLE)
++		queue_delayed_work(system_long_wq, &p->work, msecs_to_jiffies(SETTLE));
++	return NOTIFY_OK;
++}
++
++/* ---- sysfs ---- */
++
++static ssize_t test_store(struct device *dev, struct device_attribute *attr,
++			  const char *buf, size_t count)
++{
++	struct pump *p = dev_get_drvdata(dev);
++	int mA, seconds = 60, n;
++
++	n = sscanf(buf, "%d %d", &mA, &seconds);
++	if (n < 1)
++		return -EINVAL;
++	guard(mutex)(&p->lock);
++	if (!mA) {
++		if (p->state == PUMP_TUNE || p->state == PUMP_RUN)
++			pump_stop(p, AGAIN_REPLUG, "asked to");
++		p->blocked = xmusb350_qc3_watts();
++		return p->state == PUMP_STUCK ? -EIO : count;
++	}
++	if (mA < IBUS_MIN || mA > pump_class() || seconds < 5 || seconds > 7200)
++		return -ERANGE;
++	if (!p->sleepy && !p->timed && (p->state == PUMP_TUNE || p->state == PUMP_RUN))
++		pump_stop(p, AGAIN, "a test comes");
++	if (p->sleepy || p->state != PUMP_IDLE)
++		return -EBUSY;
++	p->limit = mA;
++	pump_begin(p, seconds);
++	return p->state == PUMP_IDLE ? -EIO : count;
++}
++static DEVICE_ATTR_WO(test);
++
++static ssize_t automatic_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	struct pump *p = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%d\n", p->automatic);
++}
++
++static ssize_t automatic_store(struct device *dev, struct device_attribute *attr,
++			       const char *buf, size_t count)
++{
++	struct pump *p = dev_get_drvdata(dev);
++	bool on;
++	int ret = kstrtobool(buf, &on);
++
++	if (ret)
++		return ret;
++	guard(mutex)(&p->lock);
++	p->automatic = on;
++	p->tries = 0;
++	p->blocked = false;
++	if (!on && !p->timed && (p->state == PUMP_TUNE || p->state == PUMP_RUN))
++		pump_stop(p, AGAIN, "only by hand from now on");
++	if (p->state == PUMP_IDLE)
++		mod_delayed_work(system_long_wq, &p->work, 0);
++	return p->state == PUMP_STUCK ? -EIO : count;
++}
++static DEVICE_ATTR_ADMIN_RW(automatic);
++
++static ssize_t status_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	static const char * const names[] = { "off", "tuning", "on", "STUCK" };
++	struct pump *p = dev_get_drvdata(dev);
++	int ret = 0, left = 0;
++
++	guard(mutex)(&p->lock);
++	if (p->state == PUMP_IDLE)
++		ret = pump_measure(p);
++	if (p->state != PUMP_IDLE && p->timed && time_before(jiffies, p->until))
++		left = jiffies_to_msecs(p->until - jiffies) / 1000;
++	return sysfs_emit(buf,
++		"state=%s left=%d supply=%dW limit=%d steps=%d vbus=%d vin=%d iin=%d vout=%d tdie=%d.%d "
++		"vbat=%d ibat=%d tbat=%d.%d soc=%d sts=%4phN rcp=%d error=%d auto=%d tries=%d blocked=%d\nlast stop: %s\n",
++		names[p->state], left, xmusb350_qc3_watts(), p->iin_set, p->steps, p->vbus, p->vin,
++		p->iin, p->vout, p->tdie / 10, abs(p->tdie % 10), p->vbat, p->ibat, p->tbat / 10,
++		abs(p->tbat % 10), p->soc, p->sts, p->rcp, ret, p->automatic,
++		p->tries, p->blocked, p->why);
++}
++static DEVICE_ATTR_ADMIN_RO(status);
++
++static ssize_t registers_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	struct pump *p = dev_get_drvdata(dev);
++	struct i2c_client *c[] = { p->master, p->slave };
++	int i, reg, val, n = 0;
++
++	guard(mutex)(&p->lock);
++	for (i = 0; i < ARRAY_SIZE(c); i++) {
++		n += sysfs_emit_at(buf, n, "%02x:", c[i]->addr);
++		for (reg = 0; reg <= 0x4d; reg++) {
++			if (reg == LN_LION_CTRL + 2)
++				reg = LN_BC_OP_1;
++			if (reg == LN_INT1)
++				continue;
++			val = i2c_smbus_read_byte_data(c[i], reg);
++			n += val < 0 ? sysfs_emit_at(buf, n, " %02x=--", reg) :
++				       sysfs_emit_at(buf, n, " %02x=%02x", reg, val);
++		}
++		n += sysfs_emit_at(buf, n, "\n");
++	}
++	return n;
++}
++static DEVICE_ATTR_ADMIN_RO(registers);
++
++static struct attribute *pump_attrs[] = {
++	&dev_attr_automatic.attr,
++	&dev_attr_test.attr,
++	&dev_attr_status.attr,
++	&dev_attr_registers.attr,
++	NULL
++};
++ATTRIBUTE_GROUPS(pump);
++
++/* ---- the driver ---- */
++
++static int pump_pm_event(struct notifier_block *nb, unsigned long event, void *data)
++{
++	struct pump *p = container_of(nb, struct pump, pm_nb);
++
++	guard(mutex)(&p->lock);
++	if (event == PM_SUSPEND_PREPARE || event == PM_HIBERNATION_PREPARE) {
++		if (p->state != PUMP_IDLE)
++			pump_stop(p, AGAIN, "the phone goes to sleep");
++		if (p->state != PUMP_IDLE)
++			return NOTIFY_BAD;	/* not with a pump that is out of control */
++		p->sleepy = true;
++	} else if (event == PM_POST_SUSPEND || event == PM_POST_HIBERNATION) {
++		p->sleepy = false;
++		mod_delayed_work(system_long_wq, &p->work, msecs_to_jiffies(SETTLE));
++	}
++	return NOTIFY_OK;
++}
++
++static void pump_release(void *data)
++{
++	struct pump *p = data;
++
++	power_supply_unreg_notifier(&p->psy_nb);
++	unregister_pm_notifier(&p->pm_nb);
++	scoped_guard(mutex, &p->lock) {
++		p->sleepy = true;
++		if (p->state != PUMP_IDLE)
++			pump_stop(p, AGAIN, "the driver goes");
++	}
++	cancel_delayed_work_sync(&p->work);
++}
++
++static int pump_probe(struct i2c_client *client)
++{
++	struct device *dev = &client->dev;
++	struct pump *p;
++	u32 addr[2];
++	int ret;
++
++	p = devm_kzalloc(dev, sizeof(*p), GFP_KERNEL);
++	if (!p)
++		return -ENOMEM;
++	p->dev = dev;
++	p->master = client;
++	strscpy(p->why, "-");
++	INIT_DELAYED_WORK(&p->work, pump_work);
++	ret = devm_mutex_init(dev, &p->lock);
++	if (ret)
++		return ret;
++
++	ret = device_property_read_u32_array(dev, "reg", addr, 2);
++	if (ret)
++		return dev_err_probe(dev, ret, "the second chip has no address\n");
++	p->slave = devm_i2c_new_dummy_device(dev, client->adapter, addr[1]);
++	if (IS_ERR(p->slave))
++		return dev_err_probe(dev, PTR_ERR(p->slave), "the second chip\n");
++
++	ret = i2c_smbus_read_byte_data(p->master, LN_DEVICE_ID);
++	if (ret == LN_ID)
++		ret = i2c_smbus_read_byte_data(p->slave, LN_DEVICE_ID);
++	if (ret != LN_ID)
++		return dev_err_probe(dev, ret < 0 ? ret : -ENODEV, "no LN8000 there\n");
++
++	/* A kernel that died may have left them on. */
++	ret = i2c_smbus_read_byte_data(p->master, LN_SYS_STS);
++	if (ret < 0 || ret & LN_SWITCHING) {
++		dev_warn(dev, "the pump was on\n");
++		ret = ln_standby(p->master);
++		if (ret)
++			return dev_err_probe(dev, ret, "the pump does not stop\n");
++	}
++
++	p->automatic = automatic;
++	i2c_set_clientdata(client, p);
++	p->pm_nb.notifier_call = pump_pm_event;
++	ret = register_pm_notifier(&p->pm_nb);
++	if (ret)
++		return ret;
++	p->psy_nb.notifier_call = pump_psy_event;
++	ret = power_supply_reg_notifier(&p->psy_nb);
++	if (ret) {
++		unregister_pm_notifier(&p->pm_nb);
++		return ret;
++	}
++	ret = devm_add_action_or_reset(dev, pump_release, p);
++	if (ret)
++		return ret;
++	dev_info(dev, "two LN8000, both off%s\n", automatic ? "" : "; only by hand");
++	mod_delayed_work(system_long_wq, &p->work, msecs_to_jiffies(SETTLE));
++	return 0;
++}
++
++static void pump_shutdown(struct i2c_client *client)
++{
++	struct pump *p = i2c_get_clientdata(client);
++
++	guard(mutex)(&p->lock);
++	p->sleepy = true;
++	if (p->state != PUMP_IDLE)
++		pump_stop(p, AGAIN, "the phone goes down");
++}
++
++static const struct of_device_id pump_of_match[] = {
++	{ .compatible = "xiaomi,agate-charge-pump" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, pump_of_match);
++
++static struct i2c_driver pump_driver = {
++	.driver = {
++		.name = "agate-pump",
++		.of_match_table = pump_of_match,
++		.dev_groups = pump_groups,
++	},
++	.probe = pump_probe,
++	.shutdown = pump_shutdown,
++};
++module_i2c_driver(pump_driver);
++
++MODULE_DESCRIPTION("Charge pump of the Xiaomi 11T");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/power/supply/mt6360_charger.c b/drivers/power/supply/mt6360_charger.c
+index b4d462343..6bdb74f16 100644
+--- a/drivers/power/supply/mt6360_charger.c
++++ b/drivers/power/supply/mt6360_charger.c
+@@ -3,6 +3,7 @@
+  * Copyright (c) 2021 MediaTek Inc.
+  */
+ 
++#include <linux/bitfield.h>
+ #include <linux/devm-helpers.h>
+ #include <linux/init.h>
+ #include <linux/interrupt.h>
+@@ -11,10 +12,14 @@
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
++#include <linux/pm.h>
++#include <linux/power/agate_charge.h>
+ #include <linux/power_supply.h>
+ #include <linux/property.h>
++#include <linux/reboot.h>
+ #include <linux/regmap.h>
+ #include <linux/regulator/driver.h>
++#include <linux/workqueue.h>
+ 
+ #define MT6360_PMU_CHG_CTRL1	0x311
+ #define MT6360_PMU_CHG_CTRL2	0x312
+@@ -26,6 +31,8 @@
+ #define MT6360_PMU_CHG_CTRL8	0x318
+ #define MT6360_PMU_CHG_CTRL9	0x319
+ #define MT6360_PMU_CHG_CTRL10	0x31A
++#define MT6360_PMU_CHG_CTRL12	0x31C
++#define MT6360_PMU_CHG_CTRL13	0x31D
+ #define MT6360_PMU_DEVICE_TYPE	0x322
+ #define MT6360_PMU_USB_STATUS1	0x327
+ #define MT6360_PMU_CHG_STAT	0x34A
+@@ -40,6 +47,8 @@
+ /* MT6360_PMU_CHG_CTRL2 */
+ #define MT6360_IINLMTSEL_SHFT	(2)
+ #define MT6360_IINLMTSEL_MASK	GENMASK(3, 2)
++#define MT6360_TE_EN_MASK	BIT(4)
++#define MT6360_CHG_EN_MASK	BIT(0)
+ /* MT6360_PMU_CHG_CTRL3 */
+ #define MT6360_IAICR_SHFT	(2)
+ #define MT6360_IAICR_MASK	GENMASK(7, 2)
+@@ -63,6 +72,13 @@
+ #define MT6360_IEOC_MASK	GENMASK(7, 4)
+ /* MT6360_PMU_CHG_CTRL10 */
+ #define MT6360_OTG_OC_MASK	GENMASK(3, 0)
++#define MT6360_OTG_OC_FIELD	GENMASK(2, 0)
++#define MT6360_OTG_OC_1100MA	2
++/* MT6360_PMU_CHG_CTRL12 */
++#define MT6360_CHG_TMR_MASK	GENMASK(7, 5)
++#define MT6360_CHG_TMR_EN_MASK	BIT(1)
++/* MT6360_PMU_CHG_CTRL13 */
++#define MT6360_CHG_WDT_EN_MASK	BIT(7)
+ /* MT6360_PMU_DEVICE_TYPE */
+ #define MT6360_USBCHGEN_MASK	BIT(7)
+ /* MT6360_PMU_USB_STATUS1 */
+@@ -122,6 +138,79 @@ static const struct linear_range mt6360_chg_range[MT6360_RANGE_MAX] = {
+ 	LINEAR_RANGE_IDX(MT6360_RANGE_IEOC, 100000, 0, 0x0F, 50000),
+ };
+ 
++/*
++ * The policy for the Xiaomi 11T.  Currents, voltages and temperatures are those of its
++ * vendor tree and kernel (mtk_charger.c, mtk_switch_charging2.c, mtk_pdc.c) for charging
++ * through this chip alone.  Only the input power has a limit of its own: 18 W.
++ */
++#define AGATE_INPUT_MAX_UW	18000000ULL
++#define AGATE_INPUT_MAX_UA	3000000
++#define AGATE_CV_UV		4450000
++#define AGATE_CV_HOT_UV		4100000
++#define AGATE_CV_FROST_UV	4200000
++#define AGATE_CV_HYST_UV	10000
++#define AGATE_ICHG_FROST_A	1000000
++#define AGATE_ICHG_FROST_B	735000
++#define AGATE_IEOC_UA		200000
++/* 12 hours */
++#define AGATE_SAFETY_TIMER	4
++/* what the bootloader sets; for unknown sources, too */
++#define AGATE_SAFE_UA		500000
++#define AGATE_SAFE_CV_UV	4350000
++#define AGATE_MIVR_UV		4500000
++#define AGATE_PD_DROP_UV	1200000
++/* The vendor kernel wakes up to look at the battery.  Here nobody does in sleep. */
++#define AGATE_SLEEP_UA		1000000
++#define AGATE_POLL_MS		10000
++/* So hot the battery may get, charging or not, 0.1 C.  Android switches off there, too. */
++#define AGATE_HEAT_MAX		680
++#define AGATE_HEAT_TIMES	3
++/* next to a charge pump, as the vendor does it; above any supply: no current at all */
++#define AGATE_LOW_UA		100000
++#define AGATE_MIVR_OFF_UV	13400000
++
++/*
++ * With QC 3 the vendor gives this chip only 2 A, because the pumps bring the rest, up to
++ * 3.6 A together.  Not above what it may have with PD.
++ */
++static uint qc3_ichg_ua = 2000000;
++module_param(qc3_ichg_ua, uint, 0644);
++MODULE_PARM_DESC(qc3_ichg_ua, "Xiaomi 11T: battery current with QC 3, uA, 2000000 to 3000000");
++
++struct agate_source {
++	const char *name;
++	int usb_type;
++	int uV;
++	int uA;
++	int ichg;
++	int mivr;
++};
++
++/*
++ * Battery temperature, C.  A zone starts at "from".  Coming from the colder side it is
++ * entered above "rise", from the warmer side below "fall".
++ */
++struct agate_zone {
++	int from;
++	int rise;
++	int fall;
++	int ichg;
++	int cv;
++};
++
++enum { AGATE_FROST = 1, AGATE_NORMAL = 5 };
++
++static const struct agate_zone agate_zones[] = {
++	{ INT_MIN, INT_MIN, INT_MAX, 0,		AGATE_CV_FROST_UV },
++	{ -10,	-9,	INT_MAX, AGATE_ICHG_FROST_A, AGATE_CV_FROST_UV },
++	{ 0,	1,	INT_MAX, 2450000,	AGATE_CV_UV },
++	{ 5,	6,	INT_MAX, 3430000,	AGATE_CV_UV },
++	{ 10,	11,	INT_MAX, 5880000,	AGATE_CV_UV },
++	{ 15,	17,	47,	 12400000,	AGATE_CV_UV },
++	{ 49,	49,	58,	 2450000,	AGATE_CV_HOT_UV },
++	{ 60,	60,	INT_MAX, 0,		AGATE_CV_HOT_UV },
++};
++
+ struct mt6360_chg_info {
+ 	struct device *dev;
+ 	struct regmap *regmap;
+@@ -132,6 +221,18 @@ struct mt6360_chg_info {
+ 	u32 vinovp;
+ 	bool pwr_rdy;
+ 	bool bc12_en;
++	bool watch_only;
++	bool policy;
++	int zone;
++	int last_stat;
++	struct agate_source last;
++	int last_ichg;
++	struct notifier_block psy_nb;
++	struct delayed_work policy_work;
++	struct delayed_work heat_work;
++	int hot;
++	enum agate_charger_mode mode;
++	int mode_err;
+ 	int psy_usb_type;
+ 	struct work_struct chrdet_work;
+ };
+@@ -154,7 +255,7 @@ enum mt6360_pmu_chg_type {
+ 	MT6360_CHG_TYPE_MAX,
+ };
+ 
+-static int mt6360_get_chrdet_ext_stat(struct mt6360_chg_info *mci,
++static int mt6360_get_vbus_stat(struct mt6360_chg_info *mci,
+ 					     bool *pwr_rdy)
+ {
+ 	int ret;
+@@ -167,6 +268,24 @@ static int mt6360_get_chrdet_ext_stat(struct mt6360_chg_info *mci,
+ 	return 0;
+ }
+ 
++/* Somebody else feeds the port: with the 5 V of our own on, that is not a charger. */
++static int mt6360_get_chrdet_ext_stat(struct mt6360_chg_info *mci, bool *pwr_rdy)
++{
++	unsigned int regval;
++	int ret;
++
++	ret = mt6360_get_vbus_stat(mci, pwr_rdy);
++	if (ret < 0 || !mci->watch_only)
++		return ret;
++
++	ret = regmap_read(mci->regmap, MT6360_PMU_CHG_CTRL1, &regval);
++	if (ret < 0)
++		return ret;
++	if (regval & MT6360_OPA_MODE_MASK)
++		*pwr_rdy = false;
++	return 0;
++}
++
+ static int mt6360_charger_get_online(struct mt6360_chg_info *mci,
+ 				     union power_supply_propval *val)
+ {
+@@ -414,7 +533,7 @@ static int mt6360_charger_set_mivr(struct mt6360_chg_info *mci,
+ 
+ 	linear_range_get_selector_within(&mt6360_chg_range[MT6360_RANGE_VMIVR], val->intval, &sel);
+ 	return regmap_update_bits(mci->regmap,
+-				  MT6360_PMU_CHG_CTRL3,
++				  MT6360_PMU_CHG_CTRL6,
+ 				  MT6360_VMIVR_MASK,
+ 				  sel << MT6360_VMIVR_SHFT);
+ }
+@@ -500,6 +619,9 @@ static int mt6360_charger_set_property(struct power_supply *psy,
+ 	struct mt6360_chg_info *mci = power_supply_get_drvdata(psy);
+ 	int ret;
+ 
++	if (mci->watch_only)
++		return -EPERM;
++
+ 	switch (psp) {
+ 	case POWER_SUPPLY_PROP_ONLINE:
+ 		ret = mt6360_charger_set_online(mci, val);
+@@ -539,7 +661,7 @@ static int mt6360_charger_property_is_writeable(struct power_supply *psy,
+ 	case POWER_SUPPLY_PROP_INPUT_VOLTAGE_LIMIT:
+ 	case POWER_SUPPLY_PROP_PRECHARGE_CURRENT:
+ 	case POWER_SUPPLY_PROP_CHARGE_TERM_CURRENT:
+-		return 1;
++		return !((struct mt6360_chg_info *)power_supply_get_drvdata(psy))->watch_only;
+ 	default:
+ 		return 0;
+ 	}
+@@ -570,12 +692,32 @@ static const struct power_supply_desc mt6360_charger_desc = {
+ 	.usb_types		= BIT(POWER_SUPPLY_USB_TYPE_SDP) |
+ 				  BIT(POWER_SUPPLY_USB_TYPE_CDP) |
+ 				  BIT(POWER_SUPPLY_USB_TYPE_DCP) |
++				  BIT(POWER_SUPPLY_USB_TYPE_C) |
++				  BIT(POWER_SUPPLY_USB_TYPE_PD) |
+ 				  BIT(POWER_SUPPLY_USB_TYPE_UNKNOWN),
+ };
+ 
++static int mt6360_chg_otg_enable(struct regulator_dev *rdev)
++{
++	struct mt6360_chg_info *mci = rdev_get_drvdata(rdev);
++	bool vbus;
++	int ret;
++
++	/* never against the 5 V of a charger or a computer */
++	ret = mt6360_get_chrdet_ext_stat(mci, &vbus);
++	if (ret < 0)
++		return ret;
++	if (vbus) {
++		dev_warn(mci->dev, "the port has a supply already, no 5 V from here\n");
++		return -EBUSY;
++	}
++
++	return regulator_enable_regmap(rdev);
++}
++
+ static const struct regulator_ops mt6360_chg_otg_ops = {
+ 	.list_voltage = regulator_list_voltage_linear,
+-	.enable = regulator_enable_regmap,
++	.enable = mt6360_chg_otg_enable,
+ 	.disable = regulator_disable_regmap,
+ 	.is_enabled = regulator_is_enabled_regmap,
+ 	.set_voltage_sel = regulator_set_voltage_sel_regmap,
+@@ -667,6 +809,14 @@ static void mt6360_handle_chrdet_ext_evt(struct mt6360_chg_info *mci)
+ 	}
+ 	mci->pwr_rdy = pwr_rdy;
+ 	dev_dbg(mci->dev, "Received vbus interrupt, pwr_rdy = %d\n", pwr_rdy);
++	if (mci->watch_only) {
++		if (!pwr_rdy)
++			mci->psy_usb_type = POWER_SUPPLY_USB_TYPE_UNKNOWN;
++		if (mci->policy)
++			mod_delayed_work(system_freezable_wq, &mci->policy_work, 0);
++		power_supply_changed(mci->psy);
++		goto out;
++	}
+ 	if (!pwr_rdy) {
+ 		mci->psy_usb_type = POWER_SUPPLY_USB_TYPE_UNKNOWN;
+ 		power_supply_changed(mci->psy);
+@@ -775,6 +925,369 @@ static int mt6360_chg_init_setting(struct mt6360_chg_info *mci)
+ 	return 0;
+ }
+ 
++static int agate_psy_get(struct mt6360_chg_info *mci, const char *ref,
++			 enum power_supply_property psp, int *value)
++{
++	union power_supply_propval val;
++	struct power_supply *psy;
++	int ret;
++
++	psy = power_supply_get_by_reference(dev_fwnode(mci->dev), ref);
++	if (IS_ERR_OR_NULL(psy))
++		return -ENODEV;
++	ret = power_supply_get_property(psy, psp, &val);
++	if (!ret)
++		*value = val.intval;
++	power_supply_put(psy);
++	return ret;
++}
++
++/* What may be drawn: a PD contract first, then the Rp of the cable, then D+ and D- */
++static void agate_get_source(struct mt6360_chg_info *mci, struct agate_source *src)
++{
++	static const char typec[] = "mediatek,typec-port", detector[] = "mediatek,port-detector";
++	int type = 0, online = 0, uV = 0, uA = 0, rp = 0;
++	bool found = false;
++
++	*src = (struct agate_source) {
++		"unknown", POWER_SUPPLY_USB_TYPE_UNKNOWN, 5000000, AGATE_SAFE_UA, AGATE_SAFE_UA,
++		AGATE_MIVR_UV
++	};
++
++	if (!agate_psy_get(mci, typec, POWER_SUPPLY_PROP_ONLINE, &online) && online &&
++	    !agate_psy_get(mci, typec, POWER_SUPPLY_PROP_USB_TYPE, &type) &&
++	    !agate_psy_get(mci, typec, POWER_SUPPLY_PROP_VOLTAGE_NOW, &uV) &&
++	    !agate_psy_get(mci, typec, POWER_SUPPLY_PROP_CURRENT_NOW, &uA)) {
++		if (type == POWER_SUPPLY_USB_TYPE_PD && uV >= 5000000 && uA > 0) {
++			*src = (struct agate_source) {
++				"PD", type, uV, uA, 3000000,
++				max(uV - AGATE_PD_DROP_UV, AGATE_MIVR_UV)
++			};
++			goto limit;
++		}
++		rp = uA;
++	}
++
++	if (!agate_psy_get(mci, detector, POWER_SUPPLY_PROP_ONLINE, &online) && online &&
++	    !agate_psy_get(mci, detector, POWER_SUPPLY_PROP_USB_TYPE, &type) &&
++	    !agate_psy_get(mci, detector, POWER_SUPPLY_PROP_VOLTAGE_MAX, &uV) &&
++	    !agate_psy_get(mci, detector, POWER_SUPPLY_PROP_CURRENT_MAX, &uA) &&
++	    uV >= 5000000 && uA > 0)
++		found = true;
++
++	/*
++	 * An A-to-C cable has a resistor from VBUS to CC.  At the 9 V of Quick Charge it
++	 * looks like a Type-C supply with 1.5 A, so Rp only counts at 5 V.
++	 */
++	if (rp >= 1500000 && !(found && uV > 5000000)) {
++		*src = (struct agate_source) {
++			"Type-C", POWER_SUPPLY_USB_TYPE_C, 5000000, 1500000, 2000000,
++			AGATE_MIVR_UV
++		};
++		return;
++	}
++
++	if (found) {
++		src->name = uV > 5000000 ? "QC" : type == POWER_SUPPLY_USB_TYPE_SDP ? "USB" :
++			    type == POWER_SUPPLY_USB_TYPE_CDP ? "CDP" :
++			    type == POWER_SUPPLY_USB_TYPE_DCP ? "DCP" : "unknown";
++		src->usb_type = type;
++		src->uV = uV;
++		src->uA = uA;
++		/* QC 2, QC 3, a plain wall charger, the rest */
++		src->ichg = uV > 5000000 ? (uA > 1500000 ?
++				(int)clamp(qc3_ichg_ua, 2000000U, 3000000U) : 2500000) :
++			    uA > 1500000 ? 2000000 : uA;
++	}
++limit:
++	src->uA = min3((u64)src->uA, (u64)AGATE_INPUT_MAX_UA,
++		       div_u64(AGATE_INPUT_MAX_UW * 1000000, src->uV));
++}
++
++/* The current and the voltage the battery may have at its temperature */
++static int agate_battery_limit(struct mt6360_chg_info *mci, int *temp, int *cv)
++{
++	int i, now, uV;
++
++	*cv = AGATE_CV_UV;
++	/* the least, when the gauge does not answer */
++	if (agate_psy_get(mci, "mediatek,fuel-gauge", POWER_SUPPLY_PROP_TEMP, &now)) {
++		*temp = INT_MIN;
++		*cv = AGATE_CV_HOT_UV;
++		return AGATE_SAFE_UA;
++	}
++	*temp = now;
++	/* the vendor thresholds are whole degrees */
++	now = DIV_ROUND_CLOSEST(now, 10);
++
++	for (i = ARRAY_SIZE(agate_zones) - 1; i && now < agate_zones[i].from; i--)
++		;
++	/* stay in the old zone until the temperature is clearly out of it */
++	while (i > mci->zone && i <= AGATE_NORMAL && now <= agate_zones[i].rise)
++		i--;
++	while (i < mci->zone && i >= AGATE_NORMAL && now >= agate_zones[i].fall)
++		i++;
++	mci->zone = i;
++
++	*cv = agate_zones[i].cv;
++	if (i == AGATE_FROST &&
++	    !agate_psy_get(mci, "mediatek,fuel-gauge", POWER_SUPPLY_PROP_VOLTAGE_NOW, &uV) &&
++	    uV > AGATE_CV_FROST_UV - AGATE_CV_HYST_UV) {
++		*cv = AGATE_CV_UV;
++		return AGATE_ICHG_FROST_B;
++	}
++	return agate_zones[i].ichg;
++}
++
++static int agate_apply(struct mt6360_chg_info *mci, int mivr, int aicr, int cv, int ichg)
++{
++	union power_supply_propval val;
++	unsigned int ctrl;
++	int ret;
++
++	ret = regmap_read(mci->regmap, MT6360_PMU_CHG_CTRL2, &ctrl);
++	if (ret)
++		return ret;
++
++	/* the chip must obey the number set here, not a pin or its own detection */
++	ret = regmap_update_bits(mci->regmap, MT6360_PMU_CHG_CTRL2, MT6360_IINLMTSEL_MASK,
++				 MT6360_IINLMTSEL_AICR << MT6360_IINLMTSEL_SHFT);
++	val.intval = mivr;
++	ret = ret ?: mt6360_charger_set_mivr(mci, &val);
++	val.intval = aicr;
++	ret = ret ?: mt6360_charger_set_aicr(mci, &val);
++	val.intval = cv;
++	ret = ret ?: mt6360_charger_set_cv(mci, &val);
++	val.intval = AGATE_IEOC_UA;
++	ret = ret ?: mt6360_charger_set_ieoc(mci, &val);
++	val.intval = ichg ?: AGATE_SAFE_UA;
++	ret = ret ?: mt6360_charger_set_ichg(mci, &val);
++	if (ret)
++		return ret;
++
++	/* The vendor lets the current fall first, or the system voltage jumps. */
++	if (!ichg && (ctrl & MT6360_CHG_EN_MASK))
++		msleep(100);
++	return regmap_update_bits(mci->regmap, MT6360_PMU_CHG_CTRL2,
++				  MT6360_CHG_EN_MASK | MT6360_TE_EN_MASK,
++				  (ichg ? MT6360_CHG_EN_MASK : 0) | MT6360_TE_EN_MASK);
++}
++
++/* With the timer on, the chip goes back to its defaults (500 mA) when the kernel hangs. */
++static int agate_watchdog(struct mt6360_chg_info *mci, bool on)
++{
++	return regmap_update_bits(mci->regmap, MT6360_PMU_CHG_CTRL13, MT6360_CHG_WDT_EN_MASK,
++				  on ? MT6360_CHG_WDT_EN_MASK : 0);
++}
++
++/* There is one in the phone */
++static struct mt6360_chg_info *agate_mci;
++
++void mt6360_agate_mode_later(enum agate_charger_mode mode)
++{
++	struct mt6360_chg_info *mci = READ_ONCE(agate_mci);
++
++	if (!mci)
++		return;
++	WRITE_ONCE(mci->mode, mode);
++	mod_delayed_work(system_freezable_wq, &mci->policy_work, 0);
++}
++EXPORT_SYMBOL_GPL(mt6360_agate_mode_later);
++
++int mt6360_agate_mode(enum agate_charger_mode mode)
++{
++	struct mt6360_chg_info *mci = READ_ONCE(agate_mci);
++
++	if (!mci)
++		return -ENODEV;
++	mt6360_agate_mode_later(mode);
++	flush_delayed_work(&mci->policy_work);
++	return READ_ONCE(mci->mode_err);
++}
++EXPORT_SYMBOL_GPL(mt6360_agate_mode);
++
++static void agate_policy_work(struct work_struct *work)
++{
++	struct mt6360_chg_info *mci = container_of(work, struct mt6360_chg_info,
++						   policy_work.work);
++	struct agate_source src;
++	unsigned int stat;
++	bool online;
++	int ret, temp, ichg, cv;
++
++	/* reading any register kicks the watchdog of the chip */
++	ret = mt6360_get_chrdet_ext_stat(mci, &online);
++	if (ret)
++		goto again;
++	if (!online) {
++		WRITE_ONCE(mci->mode, AGATE_CHARGER_FULL);
++		mci->mode_err = -ENODEV;
++		ret = agate_apply(mci, AGATE_MIVR_UV, AGATE_SAFE_UA, AGATE_SAFE_CV_UV,
++				  AGATE_SAFE_UA);
++		ret = ret ?: agate_watchdog(mci, false);
++		if (ret)
++			goto again;
++		if (mci->last.name)
++			dev_info(mci->dev, "no supply\n");
++		memset(&mci->last, 0, sizeof(mci->last));
++		mci->psy_usb_type = POWER_SUPPLY_USB_TYPE_UNKNOWN;
++		return;
++	}
++
++	agate_get_source(mci, &src);
++	ichg = min(src.ichg, agate_battery_limit(mci, &temp, &cv));
++	/* a weak supply is loaded until it falls to this voltage and no further */
++	switch (READ_ONCE(mci->mode)) {
++	case AGATE_CHARGER_LOW:
++		ret = agate_apply(mci, src.mivr, AGATE_LOW_UA, cv, ichg);
++		break;
++	case AGATE_CHARGER_OFF:
++		ret = agate_apply(mci, AGATE_MIVR_OFF_UV, AGATE_LOW_UA, cv, 0);
++		break;
++	default:
++		ret = agate_apply(mci, src.mivr, src.uA, cv, ichg);
++		break;
++	}
++	ret = ret ?: agate_watchdog(mci, true);
++	if (ret)
++		goto again;
++
++	ret = regmap_read(mci->regmap, MT6360_PMU_CHG_STAT, &stat);
++	if (ret)
++		goto again;
++	stat &= MT6360_CHG_STAT_MASK;
++	if (!mci->last.name || mci->last.uV != src.uV || mci->last.uA != src.uA ||
++	    mci->last.usb_type != src.usb_type || mci->last_ichg != ichg) {
++		dev_info(mci->dev, "%s: %d mV, up to %d mA; battery at %d.%d C, up to %d mA, %d mV\n",
++			 src.name, src.uV / 1000, src.uA / 1000,
++			 temp == INT_MIN ? -99 : temp / 10, temp == INT_MIN ? 0 : abs(temp % 10),
++			 ichg / 1000, cv / 1000);
++		mci->last_stat = -1;
++	}
++	mci->last = src;
++	mci->last_ichg = ichg;
++	mci->psy_usb_type = src.usb_type;
++	if (mci->last_stat != stat) {
++		mci->last_stat = stat;
++		power_supply_changed(mci->psy);
++	}
++again:
++	WRITE_ONCE(mci->mode_err, ret);
++	if (ret)
++		dev_err_ratelimited(mci->dev, "charging policy: %d\n", ret);
++	queue_delayed_work(system_freezable_wq, &mci->policy_work, msecs_to_jiffies(AGATE_POLL_MS));
++}
++
++/* The thermal zones look after the chips; nobody else looks after the battery. */
++static void agate_heat_work(struct work_struct *work)
++{
++	struct mt6360_chg_info *mci = container_of(work, struct mt6360_chg_info, heat_work.work);
++	int temp;
++
++	/* without an answer, keep the count: three in a row is for a wrong one */
++	if (!agate_psy_get(mci, "mediatek,fuel-gauge", POWER_SUPPLY_PROP_TEMP, &temp))
++		mci->hot = temp >= AGATE_HEAT_MAX ? mci->hot + 1 : 0;
++	if (mci->hot >= AGATE_HEAT_TIMES) {
++		dev_emerg(mci->dev, "the battery has %d C, switching off\n", temp / 10);
++		__hw_protection_trigger("battery too hot", 15000, HWPROT_ACT_SHUTDOWN);
++		return;
++	}
++	queue_delayed_work(system_freezable_wq, &mci->heat_work, msecs_to_jiffies(AGATE_POLL_MS));
++}
++
++static int agate_psy_event(struct notifier_block *nb, unsigned long event, void *data)
++{
++	struct mt6360_chg_info *mci = container_of(nb, struct mt6360_chg_info, psy_nb);
++	struct power_supply *psy = data;
++
++	/* the port and its detector; the gauge is read in time anyway */
++	if (event == PSY_EVENT_PROP_CHANGED && psy != mci->psy &&
++	    psy->desc->type == POWER_SUPPLY_TYPE_USB)
++		mod_delayed_work(system_freezable_wq, &mci->policy_work, 0);
++	return NOTIFY_OK;
++}
++
++static void agate_policy_stop(void *data)
++{
++	struct mt6360_chg_info *mci = data;
++
++	WRITE_ONCE(agate_mci, NULL);
++	power_supply_unreg_notifier(&mci->psy_nb);
++	cancel_delayed_work_sync(&mci->policy_work);
++	cancel_delayed_work_sync(&mci->heat_work);
++}
++
++static int agate_policy_start(struct mt6360_chg_info *mci)
++{
++	int ret;
++
++	mci->zone = AGATE_NORMAL;
++	ret = regmap_update_bits(mci->regmap, MT6360_PMU_CHG_CTRL12,
++				 MT6360_CHG_TMR_MASK | MT6360_CHG_TMR_EN_MASK,
++				 FIELD_PREP(MT6360_CHG_TMR_MASK, AGATE_SAFETY_TIMER) |
++				 MT6360_CHG_TMR_EN_MASK);
++	if (ret)
++		return ret;
++	/* 14.5 V as in the vendor tree; without this the chip stops at 6.5 V */
++	ret = regmap_update_bits(mci->regmap, MT6360_PMU_CHG_CTRL19, MT6360_VINOVP_MASK,
++				 mt6360_vinovp_trans_to_sel(mci->vinovp) << MT6360_VINOVP_SHFT);
++	if (ret)
++		return ret;
++
++	mci->psy_nb.notifier_call = agate_psy_event;
++	ret = power_supply_reg_notifier(&mci->psy_nb);
++	if (ret)
++		return ret;
++	ret = devm_add_action_or_reset(mci->dev, agate_policy_stop, mci);
++	if (ret)
++		return ret;
++	WRITE_ONCE(agate_mci, mci);
++	mod_delayed_work(system_freezable_wq, &mci->policy_work, 0);
++	queue_delayed_work(system_freezable_wq, &mci->heat_work, msecs_to_jiffies(AGATE_POLL_MS));
++	return 0;
++}
++
++static int mt6360_charger_suspend(struct device *dev)
++{
++	struct mt6360_chg_info *mci = dev_get_drvdata(dev);
++	union power_supply_propval val = { .intval = AGATE_SLEEP_UA };
++	int ret = 0;
++
++	if (!mci->policy)
++		return 0;
++	cancel_delayed_work_sync(&mci->policy_work);
++	if (mci->last.name && mci->last_ichg > AGATE_SLEEP_UA)
++		ret = mt6360_charger_set_ichg(mci, &val);
++	return ret ?: agate_watchdog(mci, false);
++}
++
++static int mt6360_charger_resume(struct device *dev)
++{
++	struct mt6360_chg_info *mci = dev_get_drvdata(dev);
++
++	if (mci->policy)
++		mod_delayed_work(system_freezable_wq, &mci->policy_work, 0);
++	return 0;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(mt6360_charger_pm, mt6360_charger_suspend, mt6360_charger_resume);
++
++/* The bootloader finds what it has set itself. */
++static void mt6360_charger_shutdown(struct platform_device *pdev)
++{
++	struct mt6360_chg_info *mci = platform_get_drvdata(pdev);
++
++	if (!mci || !mci->policy)
++		return;
++	WRITE_ONCE(agate_mci, NULL);
++	power_supply_unreg_notifier(&mci->psy_nb);
++	mci->policy = false;
++	cancel_delayed_work_sync(&mci->policy_work);
++	cancel_delayed_work_sync(&mci->heat_work);
++	agate_apply(mci, AGATE_MIVR_UV, AGATE_SAFE_UA, AGATE_SAFE_CV_UV, AGATE_SAFE_UA);
++	agate_watchdog(mci, false);
++}
++
+ static int mt6360_charger_probe(struct platform_device *pdev)
+ {
+ 	struct mt6360_chg_info *mci;
+@@ -802,9 +1315,18 @@ static int mt6360_charger_probe(struct platform_device *pdev)
+ 	if (!mci->regmap)
+ 		return dev_err_probe(&pdev->dev, -ENODEV, "Failed to get parent regmap\n");
+ 
+-	ret = mt6360_chg_init_setting(mci);
+-	if (ret)
+-		return dev_err_probe(&pdev->dev, ret, "Failed to initial setting\n");
++	/*
++	 * On the Xiaomi 11T user space only watches: the limits come from the policy above,
++	 * which asks the Type-C port and the charger detector what is plugged in.
++	 */
++	mci->watch_only = of_machine_is_compatible("xiaomi,agate");
++	INIT_DELAYED_WORK(&mci->policy_work, agate_policy_work);
++	INIT_DEFERRABLE_WORK(&mci->heat_work, agate_heat_work);
++	if (!mci->watch_only) {
++		ret = mt6360_chg_init_setting(mci);
++		if (ret)
++			return dev_err_probe(&pdev->dev, ret, "Failed to initial setting\n");
++	}
+ 
+ 	memcpy(&mci->psy_desc, &mt6360_charger_desc, sizeof(mci->psy_desc));
+ 	mci->psy_desc.name = dev_name(&pdev->dev);
+@@ -821,13 +1343,29 @@ static int mt6360_charger_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		return dev_err_probe(&pdev->dev, ret, "Failed to register irqs\n");
+ 
++	/* 5 V for a device at the port draw on the battery: enough for a disk, no more */
++	if (mci->watch_only) {
++		ret = regmap_update_bits(mci->regmap, MT6360_PMU_CHG_CTRL10,
++					 MT6360_OTG_OC_FIELD, MT6360_OTG_OC_1100MA);
++		if (ret)
++			return dev_err_probe(&pdev->dev, ret, "Failed to limit the otg current\n");
++	}
++
+ 	config.dev = &pdev->dev;
+ 	config.regmap = mci->regmap;
++	config.driver_data = mci;
+ 	mci->otg_rdev = devm_regulator_register(&pdev->dev, &mt6360_otg_rdesc,
+ 						&config);
+ 	if (IS_ERR(mci->otg_rdev))
+ 		return PTR_ERR(mci->otg_rdev);
+ 
++	if (mci->watch_only && device_property_present(&pdev->dev, "mediatek,fuel-gauge")) {
++		ret = agate_policy_start(mci);
++		if (ret)
++			return dev_err_probe(&pdev->dev, ret, "Failed to start charging\n");
++		mci->policy = true;
++	}
++
+ 	schedule_work(&mci->chrdet_work);
+ 
+ 	return 0;
+@@ -849,8 +1387,10 @@ static struct platform_driver mt6360_charger_driver = {
+ 	.driver = {
+ 		.name = "mt6360-chg",
+ 		.of_match_table = mt6360_charger_of_id,
++		.pm = pm_sleep_ptr(&mt6360_charger_pm),
+ 	},
+ 	.probe = mt6360_charger_probe,
++	.shutdown = mt6360_charger_shutdown,
+ 	.id_table = mt6360_charger_id,
+ };
+ module_platform_driver(mt6360_charger_driver);
+diff --git a/drivers/power/supply/xmusb350.c b/drivers/power/supply/xmusb350.c
+new file mode 100644
+index 000000000..e76fcc356
+--- /dev/null
++++ b/drivers/power/supply/xmusb350.c
+@@ -0,0 +1,582 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * XMUSB350, the charger detector of the Xiaomi 11T: a small controller on D+ and D- that
++ * tells a computer from a wall charger (BC1.2) and asks a Quick Charge one for 9 V.
++ *
++ * The registers and the order of the steps follow xmusb350.c of the Xiaomi kernel for
++ * this phone (GPL-2.0).  This driver only finds out what may be drawn; the charger driver
++ * reads it from here and sets the limits.
++ * Copyright (c) 2015 The Linux Foundation. All rights reserved.
++ *
++ * D+ and D- are shared with USB.  They belong to USB all the time, but for the seconds
++ * of the detection, and as long as a wall charger is plugged in.  When a computer has
++ * already configured the phone, there is nothing left to detect.
++ */
++#include <linux/completion.h>
++#include <linux/delay.h>
++#include <linux/gpio/consumer.h>
++#include <linux/i2c.h>
++#include <linux/iio/consumer.h>
++#include <linux/interrupt.h>
++#include <linux/module.h>
++#include <linux/phy/phy.h>
++#include <linux/phy/phy-mtk-bc11.h>
++#include <linux/pinctrl/consumer.h>
++#include <linux/pm.h>
++#include <linux/power/agate_charge.h>
++#include <linux/power_supply.h>
++#include <linux/property.h>
++#include <linux/workqueue.h>
++
++#define XM_REG_RERUN		0x01
++#define XM_REG_QC_MODE		0x02
++#define XM_REG_HVDCP_EN		0x05
++#define XM_REG_TYPE		0x11	/* low byte type, high byte error */
++#define XM_REG_VERSION		0x14
++#define XM_REG_QC3_PULSES	0x73	/* high byte first */
++#define XM_PULSE_UP		BIT(15)
++
++#define XM_QC_5V		0x01
++#define XM_QC_9V		0x02
++#define XM_QC_STEPS		0x04
++
++#define XM_TYPE_MASK		0x1f
++enum xm_type {
++	XM_TYPE_NONE		= 0x00,
++	XM_TYPE_OCP		= 0x01,
++	XM_TYPE_FLOAT		= 0x02,
++	XM_TYPE_SDP		= 0x03,
++	XM_TYPE_CDP		= 0x04,
++	XM_TYPE_DCP		= 0x05,
++	XM_TYPE_QC20		= 0x06,
++	XM_TYPE_QC30		= 0x07,
++	XM_TYPE_QC3P_18		= 0x08,
++	XM_TYPE_QC3P_27		= 0x09,
++	XM_TYPE_QC30_18		= 0x0a,
++	XM_TYPE_QC30_27		= 0x0b,
++	XM_TYPE_HVDCP		= 0x10,	/* knows Quick Charge, which one is still open */
++	XM_TYPE_UNKNOWN		= 0x11,
++};
++
++/* PD has the first say: let the Type-C port finish. */
++#define XM_PD_MS		1500
++#define XM_BC12_MS		2500
++#define XM_QC_MS		2000
++#define XM_QC_TRIES		6
++
++struct xmusb350 {
++	struct i2c_client *client;
++	struct device *dev;
++	struct phy *phy;
++	struct iio_channel *vbus;
++	struct power_supply *psy;
++	struct notifier_block nb;
++	struct delayed_work work;
++	struct completion event;
++	bool plugged;
++	bool done;
++	bool taken;
++	bool host;
++	int usb_type;
++	int uV;
++	int uA;
++	int qc3_watts;
++};
++
++/* There is one in the phone */
++static struct xmusb350 *xm_agate;
++
++static int xm_get(struct xmusb350 *xm, const char *ref, enum power_supply_property psp)
++{
++	union power_supply_propval val = { };
++	struct power_supply *psy;
++	int ret;
++
++	psy = power_supply_get_by_reference(dev_fwnode(xm->dev), ref);
++	if (IS_ERR_OR_NULL(psy))
++		return 0;
++	ret = power_supply_get_property(psy, psp, &val);
++	power_supply_put(psy);
++	return ret ? 0 : val.intval;
++}
++
++static bool xm_vbus(struct xmusb350 *xm)
++{
++	return xm_get(xm, "xiaomi,charger", POWER_SUPPLY_PROP_ONLINE) > 0;
++}
++
++/* The cable or a PD contract has said already what may be drawn. */
++static bool xm_typec_knows(struct xmusb350 *xm)
++{
++	return xm_get(xm, "xiaomi,typec-port", POWER_SUPPLY_PROP_ONLINE) > 0 &&
++	       (xm_get(xm, "xiaomi,typec-port", POWER_SUPPLY_PROP_USB_TYPE) ==
++		POWER_SUPPLY_USB_TYPE_PD ||
++		xm_get(xm, "xiaomi,typec-port", POWER_SUPPLY_PROP_CURRENT_NOW) >= 1500000);
++}
++
++static void xm_take_lines(struct xmusb350 *xm, bool take)
++{
++	if (xm->taken == take)
++		return;
++	if (phy_set_mode_ext(xm->phy, PHY_MODE_USB_DEVICE,
++			     take ? PHY_MODE_BC11_SET : PHY_MODE_BC11_CLR))
++		dev_warn(xm->dev, "D+ and D- not switched\n");
++	xm->taken = take;
++}
++
++static int xm_type(struct xmusb350 *xm)
++{
++	int ret = i2c_smbus_read_word_data(xm->client, XM_REG_TYPE);
++
++	return ret < 0 ? ret : ret & XM_TYPE_MASK;
++}
++
++static bool xm_is_qc(int type)
++{
++	return type >= XM_TYPE_QC20 && type <= XM_TYPE_QC30_27;
++}
++
++/* Wait until the controller knows, or knows better, as long as the cable is in. */
++static int xm_wait(struct xmusb350 *xm, bool qc, unsigned int ms)
++{
++	unsigned long end = jiffies + msecs_to_jiffies(ms);
++	bool event = false;
++	int type;
++
++	do {
++		if (wait_for_completion_timeout(&xm->event, msecs_to_jiffies(200)))
++			event = true;
++		if (!xm_vbus(xm))
++			return -ENODEV;
++		type = xm_type(xm);
++		if (type < 0)
++			continue;
++		if (qc ? xm_is_qc(type) || event :
++		    event && type != XM_TYPE_NONE && type != XM_TYPE_UNKNOWN)
++			return type;
++	} while (time_before(jiffies, end));
++	/* no interrupt: the last answer has to do */
++	return type;
++}
++
++static void xm_publish(struct xmusb350 *xm, int usb_type, int uV, int uA)
++{
++	xm->usb_type = usb_type;
++	xm->uV = uV;
++	xm->uA = uA;
++	power_supply_changed(xm->psy);
++}
++
++/* What is at the port, from the ADC of the charger: the controller knows no better. */
++static int xm_vbus_mv(struct xmusb350 *xm)
++{
++	int uv, ret = iio_read_channel_processed(xm->vbus, &uv);
++
++	return ret < 0 ? ret : uv / 1000;
++}
++
++static int xm_ask_9v(struct xmusb350 *xm)
++{
++	int ret = i2c_smbus_write_byte_data(xm->client, XM_REG_QC_MODE, XM_QC_9V);
++
++	msleep(500);
++	return ret ?: xm_vbus_mv(xm);
++}
++
++/* Quick Charge 3 climbs in steps of 200 mV, 20 of them from 5 to 9 V. */
++static int xm_step_to_9v(struct xmusb350 *xm, int *pulses)
++{
++	int mv, ret;
++
++	/* start at 5 V, as the vendor does */
++	ret = i2c_smbus_write_byte_data(xm->client, XM_REG_QC_MODE, XM_QC_5V);
++	msleep(200);
++	ret = ret ?: i2c_smbus_write_byte_data(xm->client, XM_REG_QC_MODE, XM_QC_STEPS);
++	msleep(200);
++	if (ret)
++		return ret;
++
++	for (mv = xm_vbus_mv(xm); mv > 0 && mv < 8800 && *pulses < 20; mv = xm_vbus_mv(xm)) {
++		if (!xm_vbus(xm))
++			return -ENODEV;
++		ret = i2c_smbus_write_word_swapped(xm->client, XM_REG_QC3_PULSES,
++						   XM_PULSE_UP | 2);
++		if (ret)
++			return ret;
++		*pulses += 2;
++		msleep(100);
++	}
++	return mv;
++}
++
++static void xm_quick_charge(struct xmusb350 *xm)
++{
++	int type = XM_TYPE_NONE, try, mv, pulses = 0;
++
++	/*
++	 * As long as the controller only knows that it is some Quick Charge, the vendor
++	 * asks again, up to six times, and then takes it for version 2.
++	 */
++	for (try = 1; try <= XM_QC_TRIES; try++) {
++		msleep(500);
++		if (!xm_vbus(xm) || xm_typec_knows(xm))
++			return;
++		reinit_completion(&xm->event);
++		if (i2c_smbus_write_byte_data(xm->client, XM_REG_HVDCP_EN, 1))
++			return;
++		type = xm_wait(xm, true, XM_QC_MS);
++		if (type == -ENODEV)
++			return;
++		/* a plain charger is asked once */
++		if (xm_is_qc(type) || type == XM_TYPE_DCP)
++			break;
++	}
++	dev_info(xm->dev, "Quick Charge: type %#x, status %#x, tries %d\n", type,
++		 i2c_smbus_read_word_data(xm->client, XM_REG_TYPE), min(try, XM_QC_TRIES));
++	if (type == XM_TYPE_HVDCP)
++		type = XM_TYPE_QC20;
++	if (!xm_is_qc(type))
++		return;
++
++	if (xm_typec_knows(xm))
++		return;
++	mv = type == XM_TYPE_QC20 ? xm_ask_9v(xm) : xm_step_to_9v(xm, &pulses);
++	dev_info(xm->dev, "asked for 9 V, %d mV after %d steps\n", mv, pulses);
++	if (mv < 8000 || mv > 9800) {
++		i2c_smbus_write_byte_data(xm->client, XM_REG_QC_MODE, XM_QC_5V);
++		return;
++	}
++	xm_publish(xm, POWER_SUPPLY_USB_TYPE_DCP, 9000000,
++		   type == XM_TYPE_QC20 ? 1500000 : 2000000);
++	/* Version 3 plus steps by 20 mV: that is for later */
++	if (type == XM_TYPE_QC30_27)
++		WRITE_ONCE(xm->qc3_watts, 27);
++	else if (type == XM_TYPE_QC30 || type == XM_TYPE_QC30_18)
++		WRITE_ONCE(xm->qc3_watts, 18);
++}
++
++int xmusb350_qc3_watts(void)
++{
++	struct xmusb350 *xm = READ_ONCE(xm_agate);
++
++	return xm ? READ_ONCE(xm->qc3_watts) : 0;
++}
++EXPORT_SYMBOL_GPL(xmusb350_qc3_watts);
++
++int xmusb350_qc3_steps(int steps)
++{
++	struct xmusb350 *xm = READ_ONCE(xm_agate);
++
++	if (!xm || !READ_ONCE(xm->qc3_watts))
++		return -ENODEV;
++	if (!steps || abs(steps) > 5)
++		return -EINVAL;
++	return i2c_smbus_write_word_swapped(xm->client, XM_REG_QC3_PULSES,
++					    (steps > 0 ? XM_PULSE_UP : 0) | abs(steps));
++}
++EXPORT_SYMBOL_GPL(xmusb350_qc3_steps);
++
++int xmusb350_vbus_mv(void)
++{
++	struct xmusb350 *xm = READ_ONCE(xm_agate);
++
++	return xm ? xm_vbus_mv(xm) : -ENODEV;
++}
++EXPORT_SYMBOL_GPL(xmusb350_vbus_mv);
++
++static void xm_detect(struct xmusb350 *xm)
++{
++	int type;
++
++	xm_take_lines(xm, true);
++	msleep(50);
++	reinit_completion(&xm->event);
++	if (i2c_smbus_write_byte_data(xm->client, XM_REG_HVDCP_EN, 0) ||
++	    i2c_smbus_write_byte_data(xm->client, XM_REG_RERUN, 1)) {
++		dev_warn(xm->dev, "no answer, 500 mA it is\n");
++		goto usb;
++	}
++	type = xm_wait(xm, false, XM_BC12_MS);
++	dev_info(xm->dev, "charger type %#x\n", type);
++
++	switch (type) {
++	case XM_TYPE_CDP:
++		xm_publish(xm, POWER_SUPPLY_USB_TYPE_CDP, 5000000, 1500000);
++		goto usb;
++	case XM_TYPE_FLOAT:
++		/* neither a computer nor a proper charger */
++		xm_publish(xm, POWER_SUPPLY_USB_TYPE_UNKNOWN, 5000000, 1000000);
++		goto usb;
++	case XM_TYPE_DCP:
++	case XM_TYPE_HVDCP:
++	case XM_TYPE_QC20 ... XM_TYPE_QC30_27:
++		xm_publish(xm, POWER_SUPPLY_USB_TYPE_DCP, 5000000, 1800000);
++		xm_quick_charge(xm);
++		return;
++	case XM_TYPE_SDP:
++		xm_publish(xm, POWER_SUPPLY_USB_TYPE_SDP, 5000000, 500000);
++		goto usb;
++	default:
++		break;
++	}
++usb:
++	xm_take_lines(xm, false);
++}
++
++static void xm_work(struct work_struct *work)
++{
++	struct xmusb350 *xm = container_of(work, struct xmusb350, work.work);
++
++	if (!xm_vbus(xm)) {
++		WRITE_ONCE(xm->qc3_watts, 0);
++		xm_take_lines(xm, false);
++		if (xm->plugged)
++			i2c_smbus_write_byte_data(xm->client, XM_REG_HVDCP_EN, 0);
++		xm->plugged = false;
++		xm->done = false;
++		xm->host = false;
++		if (xm->uA)
++			xm_publish(xm, POWER_SUPPLY_USB_TYPE_UNKNOWN, 0, 0);
++		return;
++	}
++	if (!xm->plugged) {
++		xm->plugged = true;
++		mod_delayed_work(system_freezable_wq, &xm->work, msecs_to_jiffies(XM_PD_MS));
++		return;
++	}
++	if (xm->done)
++		return;
++	xm->done = true;
++	if (xm->host)
++		xm_publish(xm, POWER_SUPPLY_USB_TYPE_SDP, 5000000, 500000);
++	else if (!xm_typec_knows(xm))
++		xm_detect(xm);
++	/* the cable may be out by now */
++	mod_delayed_work(system_freezable_wq, &xm->work, 0);
++}
++
++static int xm_psy_event(struct notifier_block *nb, unsigned long event, void *data)
++{
++	struct xmusb350 *xm = container_of(nb, struct xmusb350, nb);
++	struct power_supply *psy = data;
++
++	/* Only plugging in and out counts; do not cut the wait for PD short. */
++	if (event == PSY_EVENT_PROP_CHANGED && psy != xm->psy &&
++	    psy->desc->type == POWER_SUPPLY_TYPE_USB)
++		queue_delayed_work(system_freezable_wq, &xm->work, msecs_to_jiffies(100));
++	return NOTIFY_OK;
++}
++
++static irqreturn_t xm_irq(int irq, void *data)
++{
++	struct xmusb350 *xm = data;
++
++	complete(&xm->event);
++	return IRQ_HANDLED;
++}
++
++static const enum power_supply_property xm_properties[] = {
++	POWER_SUPPLY_PROP_ONLINE,
++	POWER_SUPPLY_PROP_USB_TYPE,
++	POWER_SUPPLY_PROP_VOLTAGE_MAX,
++	POWER_SUPPLY_PROP_CURRENT_MAX,
++};
++
++static int xm_get_property(struct power_supply *psy, enum power_supply_property psp,
++			   union power_supply_propval *val)
++{
++	struct xmusb350 *xm = power_supply_get_drvdata(psy);
++
++	switch (psp) {
++	case POWER_SUPPLY_PROP_ONLINE:
++		val->intval = xm->uA > 0;
++		return 0;
++	case POWER_SUPPLY_PROP_USB_TYPE:
++		val->intval = xm->usb_type;
++		return 0;
++	case POWER_SUPPLY_PROP_VOLTAGE_MAX:
++		val->intval = xm->uV;
++		return 0;
++	case POWER_SUPPLY_PROP_CURRENT_MAX:
++		val->intval = xm->uA;
++		return 0;
++	default:
++		return -EINVAL;
++	}
++}
++
++/*
++ * From the USB controller: what a host has granted.  A quiet bus, as at a wall charger,
++ * looks suspended to it and gives 2 mA, a reset at most 100.
++ */
++static int xm_set_property(struct power_supply *psy, enum power_supply_property psp,
++			   const union power_supply_propval *val)
++{
++	struct xmusb350 *xm = power_supply_get_drvdata(psy);
++
++	if (psp != POWER_SUPPLY_PROP_CURRENT_MAX)
++		return -EINVAL;
++	if (val->intval > 100000)
++		xm->host = true;
++	return 0;
++}
++
++static const struct power_supply_desc xm_desc = {
++	.name		= "xmusb350",
++	.type		= POWER_SUPPLY_TYPE_USB,
++	.properties	= xm_properties,
++	.num_properties	= ARRAY_SIZE(xm_properties),
++	.get_property	= xm_get_property,
++	.set_property	= xm_set_property,
++	.usb_types	= BIT(POWER_SUPPLY_USB_TYPE_UNKNOWN) | BIT(POWER_SUPPLY_USB_TYPE_SDP) |
++			  BIT(POWER_SUPPLY_USB_TYPE_CDP) | BIT(POWER_SUPPLY_USB_TYPE_DCP),
++};
++
++static void xm_stop(void *data)
++{
++	struct xmusb350 *xm = data;
++
++	WRITE_ONCE(xm_agate, NULL);
++	power_supply_unreg_notifier(&xm->nb);
++	cancel_delayed_work_sync(&xm->work);
++	xm_take_lines(xm, false);
++}
++
++static int xm_version(struct xmusb350 *xm, unsigned int tries)
++{
++	int ret;
++
++	do {
++		ret = i2c_smbus_read_word_data(xm->client, XM_REG_VERSION);
++		if (ret >= 0)
++			break;
++		msleep(50);
++	} while (--tries);
++	return ret;
++}
++
++static int xm_wake(struct xmusb350 *xm, struct gpio_desc *reset)
++{
++	int ret = xm_version(xm, 5);
++
++	if (ret >= 0)
++		return ret;
++	dev_info(xm->dev, "no answer (%d), resetting\n", ret);
++	gpiod_set_value_cansleep(reset, 1);
++	msleep(20);
++	gpiod_set_value_cansleep(reset, 0);
++	return xm_version(xm, 20);
++}
++
++/* Who else answers here?  Tells a sleeping controller from a dead bus. */
++static void xm_scan(struct xmusb350 *xm)
++{
++	struct i2c_adapter *adapter = xm->client->adapter;
++	int addr, found = 0;
++	u8 byte;
++
++	for (addr = 0x08; addr < 0x78; addr++) {
++		struct i2c_msg msg = { .addr = addr, .flags = I2C_M_RD, .len = 1, .buf = &byte };
++
++		if (i2c_transfer(adapter, &msg, 1) == 1) {
++			dev_info(xm->dev, "address %#x answers\n", addr);
++			found++;
++		}
++	}
++	dev_info(xm->dev, "%d answers on the bus\n", found);
++}
++
++static int xm_probe(struct i2c_client *client)
++{
++	struct power_supply_config cfg = { };
++	struct device *dev = &client->dev;
++	struct gpio_desc *reset;
++	struct xmusb350 *xm;
++	int ret;
++
++	xm = devm_kzalloc(dev, sizeof(*xm), GFP_KERNEL);
++	if (!xm)
++		return -ENOMEM;
++	xm->client = client;
++	xm->dev = dev;
++	xm->usb_type = POWER_SUPPLY_USB_TYPE_UNKNOWN;
++	init_completion(&xm->event);
++	INIT_DELAYED_WORK(&xm->work, xm_work);
++	i2c_set_clientdata(client, xm);
++
++	xm->phy = devm_phy_get(dev, NULL);
++	if (IS_ERR(xm->phy))
++		return dev_err_probe(dev, PTR_ERR(xm->phy), "no USB PHY\n");
++	xm->vbus = devm_iio_channel_get(dev, "vbus");
++	if (IS_ERR(xm->vbus))
++		return dev_err_probe(dev, PTR_ERR(xm->vbus), "no VBUS channel\n");
++	reset = devm_gpiod_get(dev, "reset", GPIOD_OUT_LOW);
++	if (IS_ERR(reset))
++		return dev_err_probe(dev, PTR_ERR(reset), "no reset line\n");
++
++	/* The bootloader has used it already: reset it only if it is silent. */
++	ret = xm_wake(xm, reset);
++	if (ret < 0) {
++		struct pinctrl *pinctrl = devm_pinctrl_get(dev);
++		struct pinctrl_state *strong = IS_ERR(pinctrl) ? ERR_CAST(pinctrl) :
++					       pinctrl_lookup_state(pinctrl, "strong");
++
++		if (!IS_ERR(strong) && !pinctrl_select_state(pinctrl, strong)) {
++			dev_info(dev, "trying a stronger pull-up\n");
++			ret = xm_wake(xm, reset);
++		}
++	}
++	if (ret < 0) {
++		xm_scan(xm);
++		return dev_err_probe(dev, ret, "the controller does not answer\n");
++	}
++	dev_info(dev, "version %04x\n", ret);
++
++	cfg.drv_data = xm;
++	cfg.fwnode = dev_fwnode(dev);
++	xm->psy = devm_power_supply_register(dev, &xm_desc, &cfg);
++	if (IS_ERR(xm->psy))
++		return dev_err_probe(dev, PTR_ERR(xm->psy), "no power supply\n");
++
++	ret = devm_request_threaded_irq(dev, client->irq, NULL, xm_irq,
++					IRQF_TRIGGER_FALLING | IRQF_ONESHOT, "xmusb350", xm);
++	if (ret)
++		return dev_err_probe(dev, ret, "no interrupt\n");
++
++	xm->nb.notifier_call = xm_psy_event;
++	ret = power_supply_reg_notifier(&xm->nb);
++	if (ret)
++		return ret;
++	ret = devm_add_action_or_reset(dev, xm_stop, xm);
++	if (ret)
++		return ret;
++	WRITE_ONCE(xm_agate, xm);
++	queue_delayed_work(system_freezable_wq, &xm->work, 0);
++	return 0;
++}
++
++/* The bootloader wants a USB port it can talk through. */
++static void xm_shutdown(struct i2c_client *client)
++{
++	xm_stop(i2c_get_clientdata(client));
++}
++
++static const struct of_device_id xm_of_match[] = {
++	{ .compatible = "xiaomi,xmusb350" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, xm_of_match);
++
++static struct i2c_driver xm_driver = {
++	.driver = {
++		.name = "xmusb350",
++		.of_match_table = xm_of_match,
++		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
++	},
++	.probe = xm_probe,
++	.shutdown = xm_shutdown,
++};
++module_i2c_driver(xm_driver);
++
++MODULE_DESCRIPTION("XMUSB350 charger detector");
++MODULE_LICENSE("GPL");
+diff --git a/include/linux/phy/phy-mtk-bc11.h b/include/linux/phy/phy-mtk-bc11.h
+new file mode 100644
+index 000000000..bf26ab169
+--- /dev/null
++++ b/include/linux/phy/phy-mtk-bc11.h
+@@ -0,0 +1,12 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef __PHY_MTK_BC11_H
++#define __PHY_MTK_BC11_H
++
++/*
++ * Submodes for phy_set_mode_ext() of the MediaTek T-PHY: who has D+ and D-, a charger
++ * detector or USB.  The names and numbers are those of the vendor kernels.
++ */
++#define PHY_MODE_BC11_SET	1
++#define PHY_MODE_BC11_CLR	2
++
++#endif
+diff --git a/include/linux/power/agate_charge.h b/include/linux/power/agate_charge.h
+new file mode 100644
+index 000000000..cacdcd83b
+--- /dev/null
++++ b/include/linux/power/agate_charge.h
+@@ -0,0 +1,23 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/* What the parts of the charging circuit of the Xiaomi 11T ask of each other. */
++#ifndef _LINUX_POWER_AGATE_CHARGE_H
++#define _LINUX_POWER_AGATE_CHARGE_H
++
++enum agate_charger_mode {
++	AGATE_CHARGER_FULL,	/* the switching charger does all of it, as always */
++	AGATE_CHARGER_LOW,	/* it takes 100 mA: the supply is about to change its voltage */
++	AGATE_CHARGER_OFF,	/* it takes nothing: the charge pump has the supply */
++};
++
++/* mt6360_charger: returns when it is done. Not while the freezer is at work. */
++int mt6360_agate_mode(enum agate_charger_mode mode);
++/* the same for when there is no time, for example on the way to a shutdown */
++void mt6360_agate_mode_later(enum agate_charger_mode mode);
++
++/* xmusb350: the power class of a Quick Charge 3 supply in watts, 0 without one */
++int xmusb350_qc3_watts(void);
++/* 200 mV each, up or down */
++int xmusb350_qc3_steps(int steps);
++int xmusb350_vbus_mv(void);
++
++#endif
+-- 
+2.43.0
+

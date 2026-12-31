@@ -1,0 +1,757 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 31 Dec 2026 18:45:30 +0200
+Subject: [PATCH] tools: agate: calls and sleep
+
+agate-call takes the place of callaudiod: it connects the direct line of the modem to microphone and
+speakers.  The messages follow t2-speechd of Serlk (github.com/Serlk/titan2-tools, GPL-2.0-or-later).
+agate-sleep lets the phone sleep on after the modem has had its answer.
+---
+ tools/agate/arch/agate-call  | 646 +++++++++++++++++++++++++++++++++++
+ tools/agate/arch/agate-sleep |  81 +++++
+ 2 files changed, 727 insertions(+)
+ create mode 100755 tools/agate/arch/agate-call
+ create mode 100755 tools/agate/arch/agate-sleep
+
+diff --git a/tools/agate/arch/agate-call b/tools/agate/arch/agate-call
+new file mode 100755
+index 000000000..83d0156f5
+--- /dev/null
++++ b/tools/agate/arch/agate-call
+@@ -0,0 +1,646 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: GPL-2.0-or-later
++"""The sound of voice calls.  The calls themselves are up to ModemManager and the dialer.
++
++  agate-call status             what the modem says, and the sound of the call
++  agate-call speaker | ear      both speakers, or the upper one, quietly
++  agate-call mute on | off      the microphone
++  agate-call test               the path between modem, microphone and speakers without a
++                                call: it is set up for two seconds and taken down again
++  agate-call serve              the service, run by systemd for the user of the desktop
++
++In a call the buttons of the dialer and the volume keys do all this.  The dialer talks to
++callaudiod, whose place on D-Bus this service takes: callaudiod knows nothing of our modem.
++
++The samples never pass through Linux: the modem has a direct line to the audio front end.
++Somebody has to connect it to the microphone and the speakers, to keep it running and to
++tell the modem when to talk.  That is all this does.
++
++The messages of the modem and their order follow t2-speechd of Serlk
++(github.com/Serlk/titan2-tools, GPL-2.0-or-later).
++"""
++import ctypes
++import fcntl
++import json
++import os
++import re
++import select
++import signal
++import socket
++import struct
++import subprocess
++import sys
++import time
++
++PORT = '/dev/ccci_aud'
++SOCK = os.environ.get('XDG_RUNTIME_DIR', f'/run/user/{os.getuid()}') + '/agate-call.sock'
++KEPT = os.path.expanduser('~/.local/state/agate-call.json')
++GET_MD_STATE = 0x80044301	# _IOR('C', 1, unsigned int); 2 is "ready"
++RATE = 48000
++TX_CHANNEL = 5
++MAILBOX = 0xffffffff
++DL_GAIN, UL_GAIN, UL_MUTE, DL_MUTE = 0x2f00, 0x2f01, 0x2f02, 0x2f03
++SPEECH_ON, SPEECH_OFF, ROUTING = 0x2f20, 0x2f21, 0x2f2b
++ALIVE, CODEC, STOPPING, BAND = 0xafa0, 0xaf90, 0xaf78, 0xaf75
++DL_ATTENUATION = 16
++MIC_GAIN = 23 * 4
++COMMON = (0, 0xdabd, 0x7918, 0x2a00, 0x8001) + (0,) * 7
++# dialing, ringing at the other side, active, on hold
++TALKING = {1, 2, 4, 5}
++
++TO_MODEM = ('PCM_2_PB_CH1 ADDA_UL_CH1', 'PCM_2_PB_CH2 ADDA_UL_CH2')
++UPPER, LOWER = 'I2S3_CH1 PCM_2_CAP_CH1', 'I2S3_CH2 PCM_2_CAP_CH1'
++LOUDNESS = 'Left Digital PCM Volume', 'Right Digital PCM Volume'	# steps of 1/8 dB
++FULL = 817			# 0 dB, never more
++RANGE = {False: (-36, -6), True: (-24, 0)}	# dB at 0 and at 100 %: ear, speakers
++
++
++def log(*a):
++    print(*a, flush=True)
++
++
++# ---- the audio front end -------------------------------------------------------------
++
++class Sound:
++    def __init__(self):
++        lib = self.lib = ctypes.CDLL('libasound.so.2')
++        lib.snd_strerror.restype = ctypes.c_char_p
++        lib.snd_ctl_elem_value_get_integer.restype = ctypes.c_long
++        lib.snd_ctl_elem_value_set_integer.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_long]
++        self.ctl, self.pcms = None, []
++
++    def call(self, name, *args):
++        ret = getattr(self.lib, 'snd_' + name)(*args)
++        if ret < 0:
++            raise OSError(-ret, f'{name}: {self.lib.snd_strerror(ret).decode()}')
++        return ret
++
++    def new(self, kind):
++        p = ctypes.c_void_p()
++        self.call(kind + '_malloc', ctypes.byref(p))
++        return p
++
++    def device(self):
++        for line in open('/proc/asound/pcm'):
++            if 'Hostless_Speech' in line:
++                card, dev = line.split(':')[0].split('-')
++                return int(card), int(dev)
++        raise OSError('no Hostless_Speech in /proc/asound/pcm')
++
++    def value(self, name, new=None):
++        """Read a control, or set it: both channels the same.  Returns what it was"""
++        if not self.ctl:
++            ctl = ctypes.c_void_p()
++            self.call('ctl_open', ctypes.byref(ctl), b'hw:%d' % self.device()[0], 0)
++            self.ctl = ctl
++        v = self.new('ctl_elem_value')
++        try:
++            self.lib.snd_ctl_elem_value_set_interface(v, 2)	# mixer
++            self.lib.snd_ctl_elem_value_set_name(v, name.encode())
++            try:
++                self.call('ctl_elem_read', self.ctl, v)
++                old = self.lib.snd_ctl_elem_value_get_integer(v, 0)
++                if new is not None and new != old:
++                    self.lib.snd_ctl_elem_value_set_integer(v, 0, new)
++                    self.call('ctl_elem_write', self.ctl, v)
++            except OSError as e:
++                raise OSError(e.errno, f'"{name}": {e.strerror}') from None
++            return old
++        finally:
++            self.lib.snd_ctl_elem_value_free(v)
++
++    def level(self, speaker, volume):
++        """The amplifiers do it: the gain of the modem moves too little to be heard"""
++        low, high = RANGE[speaker]
++        db = low + (high - low) * min(1.0, max(0.0, volume))
++        for name in LOUDNESS:
++            self.value(name, FULL + round(min(0, db) * 8))
++
++    def output(self, speaker, volume):
++        """Quiet first, loud last"""
++        self.level(False, 0)
++        self.value(LOWER, int(speaker))
++        self.value(UPPER, 1)
++        self.level(speaker, volume)
++
++    def start(self, speaker, volume):
++        for name in TO_MODEM:
++            self.value(name, 1)
++        self.output(speaker, volume)
++        for direction in 0, 1:		# playback, capture
++            self.open(direction)
++
++    def open(self, direction):
++        pcm = ctypes.c_void_p()
++        name = b'hw:%d,%d' % self.device()
++        self.call('pcm_open', ctypes.byref(pcm), name, direction, 0)
++        self.pcms.append(pcm)
++        # interleaved, S16_LE, two channels
++        hw, sw = self.new('pcm_hw_params'), self.new('pcm_sw_params')
++        try:
++            self.call('pcm_hw_params_any', pcm, hw)
++            self.call('pcm_hw_params_set_access', pcm, hw, 3)
++            self.call('pcm_hw_params_set_format', pcm, hw, 2)
++            self.call('pcm_hw_params_set_channels', pcm, hw, 2)
++            self.call('pcm_hw_params_set_rate', pcm, hw, RATE, 0)
++            size = ctypes.c_ulong(1024)
++            self.call('pcm_hw_params_set_period_size_near', pcm, hw, ctypes.byref(size), None)
++            size = ctypes.c_ulong(2048)
++            self.call('pcm_hw_params_set_buffer_size_near', pcm, hw, ctypes.byref(size))
++            self.call('pcm_hw_params', pcm, hw)
++            # nothing is ever written or read: that must not count as an underrun
++            self.call('pcm_sw_params_current', pcm, sw)
++            end = ctypes.c_ulong()
++            self.call('pcm_sw_params_get_boundary', sw, ctypes.byref(end))
++            self.call('pcm_sw_params_set_stop_threshold', pcm, sw, end)
++            self.call('pcm_sw_params', pcm, sw)
++            self.call('pcm_prepare', pcm)
++            self.call('pcm_start', pcm)
++        finally:
++            self.lib.snd_pcm_hw_params_free(hw)
++            self.lib.snd_pcm_sw_params_free(sw)
++
++    def close(self):
++        while self.pcms:
++            pcm = self.pcms.pop()
++            self.lib.snd_pcm_drop(pcm)
++            self.lib.snd_pcm_close(pcm)
++
++    def stop(self):
++        self.close()
++        for name, value in (UPPER, 0), (LOWER, 0), *((n, 0) for n in (*TO_MODEM,)), *((n, FULL) for n in LOUDNESS):
++            try:
++                self.value(name, value)
++            except OSError as e:
++                log(e.strerror)
++
++
++# ---- the modem -----------------------------------------------------------------------
++
++class Modem:
++    def __init__(self, fd):
++        self.fd = fd
++        self.alive = self.band = self.codec = None
++        self.restarted = False
++
++    def ready(self):
++        try:
++            return struct.unpack('I', fcntl.ioctl(self.fd, GET_MD_STATE, b'\0' * 4))[0] == 2
++        except OSError:
++            return False
++
++    def send(self, msg, value=0, info=None, wait=0.0):
++        """True when the modem has confirmed, where it does that"""
++        if not self.ready():
++            log(f'{msg:#06x} not sent: the modem is not ready')
++            return False
++        if info is None:
++            packet = struct.pack('<IHHII', MAILBOX, value & 0xffff, msg, TX_CHANNEL, 0)
++        else:
++            n = len(info)
++            packet = struct.pack('<IIIHHHHH', 0, n + 6, TX_CHANNEL, n + 6, msg, 0xa2a2, 0x19, n) + info
++        os.write(self.fd, packet)
++        end = time.monotonic() + wait
++        while wait and (left := end - time.monotonic()) > 0:
++            if select.select([self.fd], [], [], left)[0] and self.receive() == msg | 0x8000:
++                return True
++        if wait:
++            log(f'{msg:#06x}: no answer in {wait} s')
++        return not wait
++
++    def receive(self):
++        """Take one message; returns its number"""
++        try:
++            p = os.read(self.fd, 4096)
++        except BlockingIOError:
++            return None
++        if len(p) < 16:
++            return None
++        first, a, b, _, extra = struct.unpack('<IHHII', p[:16])
++        data = b''
++        if first == MAILBOX:
++            msg, value = b, a
++        else:
++            msg, value = extra >> 16, 0
++            if len(p) >= 26:
++                sync, _, size = struct.unpack('<HHH', p[16:22])
++                if sync == 0x1234 and size <= len(p) - 26:
++                    data = p[26:26 + size]
++        if msg == ALIVE:
++            log('the speech part of the modem is up')
++            self.alive = data[:4].hex() or 'yes'
++            self.restarted = True
++            self.send(ALIVE & 0x7fff)
++        elif msg == STOPPING:
++            log('the modem switches off')
++            self.send(STOPPING & 0x7fff)
++        elif msg == CODEC:
++            text = re.sub(rb'[^ -~]+', b' ', data).decode().strip()
++            if text != self.codec:
++                log('codec:', text or data.hex())
++            self.codec = text
++            self.send(CODEC & 0x7fff)
++        elif msg == BAND:
++            band = value >> 4 & 3 if value & 0x8000 else value >> 3 & 7
++            self.band = {0: 'narrow', 1: 'wide', 2: 'super wide', 3: 'full'}.get(band, hex(value))
++            log('band of the call:', self.band)
++        elif msg in (0xaf60, 0xaf62, 0xaf64, 0xaf66, 0xafb5):
++            self.send(msg & 0x7fff)
++        elif msg & 0x7fff not in (UL_MUTE, DL_MUTE, SPEECH_ON, SPEECH_OFF, ROUTING):
++            log(f'modem: {msg:#06x} {value:#x}')
++        return msg
++
++
++# ---- D-Bus ---------------------------------------------------------------------------
++
++MM, MM_CALL = 'org.freedesktop.ModemManager1', 'org.freedesktop.ModemManager1.Call'
++AUDIO, AUDIO_PATH = 'org.mobian_project.CallAudio', '/org/mobian_project/CallAudio'
++PROPS = 'org.freedesktop.DBus.Properties'
++XML = f'''<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS Object Introspection 1.0//EN"
++"http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd">
++<node><interface name="{AUDIO}">
++<method name="SelectMode"><arg name="mode" type="u" direction="in"/><arg name="success" type="b" direction="out"/></method>
++<method name="EnableSpeaker"><arg name="enable" type="b" direction="in"/><arg name="success" type="b" direction="out"/></method>
++<method name="MuteMic"><arg name="mute" type="b" direction="in"/><arg name="success" type="b" direction="out"/></method>
++<property name="AudioMode" type="u" access="read"/>
++<property name="SpeakerState" type="u" access="read"/>
++<property name="MicState" type="u" access="read"/>
++</interface></node>'''
++
++
++class Bus:
++    """The little of libsystemd that is needed; a "u" and a "b" are passed as int"""
++    lib = ctypes.CDLL('libsystemd.so.0')
++    for name in 'path', 'interface', 'member':
++        getattr(lib, 'sd_bus_message_get_' + name).restype = ctypes.c_char_p
++
++    def __init__(self, kind):
++        self.bus = ctypes.c_void_p()
++        self.call(f'open_{kind}', ctypes.byref(self.bus))
++        self.fd = self.call('get_fd', self.bus)
++
++    def call(self, name, *args):
++        args = [x.encode() if isinstance(x, str) else x for x in args]
++        ret = getattr(self.lib, 'sd_bus_' + name)(*args)
++        if ret < 0:
++            raise OSError(-ret, f'D-Bus {name}: {os.strerror(-ret)}')
++        return ret
++
++    def match(self, rule):
++        self.call('call_method', self.bus, 'org.freedesktop.DBus', '/org/freedesktop/DBus',
++                  'org.freedesktop.DBus', 'AddMatch', None, None, 's', rule)
++
++    def messages(self):
++        """All that has arrived: message, path, interface, member"""
++        while True:
++            m = ctypes.c_void_p()
++            if not self.call('process', self.bus, ctypes.byref(m)):
++                self.call('flush', self.bus)
++                return
++            if m:
++                yield m, *((getattr(self.lib, 'sd_bus_message_get_' + x)(m) or b'').decode()
++                           for x in ('path', 'interface', 'member'))
++                self.lib.sd_bus_message_unref(m)
++
++    def read(self, m, types):
++        out = [ctypes.c_char_p() if t == 's' else ctypes.c_int() for t in types]
++        self.call('message_read', m, types, *(ctypes.byref(x) for x in out))
++        return [(x.value or b'').decode() if t == 's' else x.value for x, t in zip(out, types)]
++
++
++class Dialer:
++    """What the dialer and the lock screen ask of callaudiod"""
++    def __init__(self, call):
++        self.call, self.bus = call, Bus('user')
++        self.told = None
++        self.bus.call('request_name', self.bus.bus, AUDIO, ctypes.c_uint64(1 | 4))	# replace, queue
++
++    def state(self):
++        c = self.call
++        return {'AudioMode': int(c.on), 'SpeakerState': int(c.speaker), 'MicState': int(not c.muted)}
++
++    def tell(self):
++        now = self.state()
++        if now != self.told:
++            self.told = now
++            args = [x for k, v in now.items() for x in (k, 'u', v)]
++            self.bus.call('emit_signal', self.bus.bus, AUDIO_PATH, PROPS, 'PropertiesChanged',
++                          'sa{sv}as', AUDIO, len(now), *args, 0)
++            self.bus.call('flush', self.bus.bus)
++
++    def serve(self):
++        bus = self.bus
++        for m, path, interface, member in bus.messages():
++            if not bus.lib.sd_bus_message_is_method_call(m, None, None):
++                continue
++            reply = 'reply_method_return'
++            if interface == 'org.freedesktop.DBus.Introspectable':
++                bus.call(reply, m, 's', XML)
++            elif interface == PROPS and member == 'GetAll':
++                args = [x for k, v in self.state().items() for x in (k, 'u', v)]
++                bus.call(reply, m, 'a{sv}', len(args) // 3, *args)
++            elif interface == PROPS and member == 'Get' and (name := bus.read(m, 'ss')[1]) in self.state():
++                bus.call(reply, m, 'v', 'u', self.state()[name])
++            elif interface == AUDIO and member in ('SelectMode', 'EnableSpeaker', 'MuteMic'):
++                x = bus.read(m, 'u' if member == 'SelectMode' else 'b')[0]
++                log(f'dialer: {member} {x}')
++                done = True
++                if self.call.on and member == 'EnableSpeaker':
++                    done = self.call.switch(bool(x)) == 'ok'
++                elif self.call.on and member == 'MuteMic':
++                    done = self.call.mute(bool(x))
++                bus.call(reply, m, 'b', int(done))
++            else:
++                bus.call('reply_method_errorf', m, 'org.freedesktop.DBus.Error.UnknownMethod', 'Not here')
++
++
++class Manager:
++    """The calls of ModemManager"""
++    def __init__(self):
++        self.calls, self.bus = {}, Bus('system')
++        self.bus.match(f"type='signal',sender='{MM}',interface='{MM_CALL}',member='StateChanged'")
++        self.bus.match("type='signal',sender='org.freedesktop.DBus',member='NameOwnerChanged',"
++                       f"arg0='{MM}'")
++
++    def serve(self):
++        for m, path, interface, member in self.bus.messages():
++            if interface == MM_CALL and member == 'StateChanged':
++                name, new = path.split('/')[-1], self.bus.read(m, 'ii')[1]
++                log(f'call {name}: state {new}')
++                self.calls[name] = new
++                if new == 7:			# over
++                    del self.calls[name]
++            elif member == 'NameOwnerChanged':
++                self.calls.clear()
++
++    def talking(self):
++        return any(x in TALKING for x in self.calls.values())
++
++
++# ---- the volume of the desktop -------------------------------------------------------
++
++class Volume:
++    """A call has its own volume, one for the ear and one for the speakers, as on any
++    phone.  The slider and the keys of the desktop move it while the call lasts."""
++    SINK = '@DEFAULT_AUDIO_SINK@'
++
++    def __init__(self):
++        self.kept = {'ear': 0.35, 'speaker': 0.7}
++        self.media = None
++        try:
++            for k, v in json.load(open(KEPT)).items():
++                if k in self.kept:
++                    self.kept[k] = min(1.0, max(0.0, float(v)))
++        except (OSError, ValueError, AttributeError, TypeError):
++            pass
++
++    def wpctl(self, *args):
++        try:
++            return subprocess.run(['wpctl', *args], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
++                                  timeout=1, text=True).stdout
++        except (OSError, subprocess.TimeoutExpired):
++            return ''
++
++    def get(self):
++        m = re.search(r'Volume: ([\d.]+)', self.wpctl('get-volume', self.SINK))
++        return float(m[1]) if m else None
++
++    def put(self, x):
++        self.wpctl('set-volume', self.SINK, f'{x:.2f}')
++
++    def begin(self, way):
++        self.media = self.get()
++        self.put(self.kept[way])
++
++    def moved(self, way):
++        """True when somebody has moved it since"""
++        x = self.get()
++        if x is None or abs(x - self.kept[way]) < 0.005:
++            return False
++        self.kept[way] = min(x, 1.0)
++        return True
++
++    def end(self):
++        if self.media is not None:
++            self.put(self.media)
++            self.media = None
++        try:
++            os.makedirs(os.path.dirname(KEPT), exist_ok=True)
++            with open(KEPT, 'w') as f:
++                json.dump(self.kept, f)
++        except OSError as e:
++            log(KEPT + ':', e.strerror)
++
++
++# ---- the call ------------------------------------------------------------------------
++
++class Call:
++    def __init__(self, modem, sound):
++        self.modem, self.sound = modem, sound
++        self.on = self.speaker = self.muted = False
++        self.volume = Volume()
++        self.awake = None
++
++    def way(self):
++        return 'speaker' if self.speaker else 'ear'
++
++    def info(self, mute):
++        block = bytearray(0x80)
++        block[2] = 3			# 48 kHz
++        block[0x11] = mute
++        struct.pack_into('<H', block, 0x12, 3)	# echo and noise are the modem's work
++        struct.pack_into('<12H', block, 0x1c, *COMMON)
++        block[0x54] = 1
++        return bytes(block)
++
++    def gains(self):
++        self.modem.send(DL_GAIN, -DL_ATTENUATION)
++        self.modem.send(UL_GAIN, MIC_GAIN)
++
++    def talk(self):
++        ok = self.modem.send(SPEECH_ON, info=self.info(int(self.muted)), wait=2)
++        self.gains()
++        log('the modem talks' if ok else 'the modem has not confirmed the speech')
++
++    def begin(self):
++        if self.on:
++            return
++        log('a call')
++        self.speaker = self.muted = False
++        self.volume.begin('ear')
++        self.awake = subprocess.Popen(['systemd-inhibit', '--what=sleep:idle', '--who=agate-call',
++                                       '--why=A voice call', 'sleep', 'infinity'])
++        self.on = True
++        self.modem.restarted = False
++        try:
++            self.sound.start(self.speaker, self.volume.kept[self.way()])
++        except OSError as e:
++            log('no sound:', e.strerror or e)
++            self.sound.stop()
++        self.talk()
++
++    def end(self):
++        if not self.on:
++            return
++        self.on = False
++        self.modem.send(UL_MUTE, 1, wait=0.1)
++        self.sound.stop()
++        self.modem.send(SPEECH_OFF, wait=1)
++        self.speaker = self.muted = False
++        self.modem.send(UL_MUTE, 0, wait=0.1)
++        self.volume.end()
++        if self.awake.poll() is not None:
++            log('the phone could have fallen asleep: systemd-inhibit has failed')
++        self.awake.terminate()
++        self.awake.wait()
++        log('the call is over')
++
++    def switch(self, speaker):
++        if not self.on:
++            return 'No call.'
++        if speaker != self.speaker:
++            self.modem.send(DL_MUTE, 1, wait=0.1)
++            self.modem.send(UL_MUTE, 1, wait=0.1)
++            try:
++                self.sound.output(speaker, self.volume.kept['speaker' if speaker else 'ear'])
++            except OSError as e:
++                return str(e.strerror)
++            self.speaker = speaker
++            self.volume.put(self.volume.kept[self.way()])
++            self.modem.send(ROUTING, info=self.info(3), wait=0.5)
++            self.modem.send(DL_MUTE, 0, wait=0.1)
++            self.modem.send(UL_MUTE, int(self.muted), wait=0.1)
++        return 'ok'
++
++    def mute(self, on):
++        self.muted = on
++        return self.modem.send(UL_MUTE, int(on), wait=0.1)
++
++    def test(self):
++        if self.on:
++            return 'Not during a call.'
++        try:
++            self.sound.start(False, 0)
++            time.sleep(2)
++            return 'The path opens. Now a call has to show whether the modem uses it.'
++        except OSError as e:
++            return f'It does not open: {e.strerror or e}'
++        finally:
++            self.sound.stop()
++
++    def command(self, words):
++        match words:
++            case ['speaker']:
++                return self.switch(True)
++            case ['ear']:
++                return self.switch(False)
++            case ['mute', ('on' | 'off') as x]:
++                if not self.on:
++                    return 'No call.'
++                return 'ok' if self.mute(x == 'on') else 'The modem has not confirmed it.'
++            case ['test']:
++                return self.test()
++            case ['status']:
++                m = self.modem
++                return (f'modem: {"ready" if m.ready() else "not ready"}, speech part: {m.alive or "silent so far"}\n'
++                        f'call: {"yes" if self.on else "no"}, path {"open" if self.sound.pcms else "closed"}, '
++                        f'{self.way()}, volume {self.volume.kept[self.way()]:.0%}, '
++                        f'microphone {"off" if self.muted else "on"}\n'
++                        f'last band: {m.band}, codec: {m.codec}')
++        return 'No such command.'
++
++
++def port():
++    """The desktop gets the right to it when the user logs in (70-agate-call.rules)"""
++    told = False
++    while True:
++        try:
++            return os.open(PORT, os.O_RDWR | os.O_NONBLOCK | os.O_CLOEXEC)
++        except OSError as e:
++            if not told:
++                log(f'waiting for {PORT}: {e.strerror}')
++            told = True
++            time.sleep(2)
++
++
++def cmd_serve():
++    def leave(*_):
++        raise KeyboardInterrupt
++    signal.signal(signal.SIGTERM, leave)
++    modem = Modem(port())
++    call = Call(modem, Sound())
++    try:
++        if call.sound.value(LOUDNESS[0]) != FULL:	# left from a call that was cut off
++            call.sound.stop()
++    except OSError as e:
++        log(e.strerror)
++    if os.path.exists(SOCK):
++        os.unlink(SOCK)
++    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
++    server.bind(SOCK)
++    server.listen(4)
++
++    def client():
++        c = server.accept()[0]
++        with c:
++            c.settimeout(2)
++            try:
++                c.sendall(call.command(c.recv(200).decode(errors='replace').split()).encode())
++            except OSError:
++                pass
++
++    dialer, manager = Dialer(call), Manager()
++    poll = select.poll()
++    todo = {modem.fd: modem.receive, server.fileno(): client, dialer.bus.fd: dialer.serve,
++            manager.bus.fd: manager.serve}
++    for fd in todo:
++        poll.register(fd, select.POLLIN)
++    dialer.serve()
++    manager.serve()
++    try:
++        while True:
++            for fd, _ in poll.poll(700 if call.on else None):
++                todo[fd]()
++            # a message may have come while something else was waiting for its answer
++            dialer.serve()
++            manager.serve()
++            if manager.talking():
++                call.begin()
++                if modem.restarted:	# in the middle of a call: its speech part starts anew
++                    modem.restarted = False
++                    call.talk()
++                if call.volume.moved(call.way()):
++                    try:
++                        call.sound.level(call.speaker, call.volume.kept[call.way()])
++                    except OSError as e:
++                        log(e.strerror)
++            else:
++                call.end()
++            dialer.tell()
++    except KeyboardInterrupt:
++        pass
++    finally:
++        call.end()
++        os.unlink(SOCK)
++
++
++def main():
++    args = sys.argv[1:]
++    if not args or args[0] in ('-h', '--help'):
++        sys.exit(__doc__.strip())
++    if not os.geteuid():
++        sys.exit('Without sudo: the service belongs to the user of the desktop')
++    if args == ['serve']:
++        return cmd_serve()
++    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
++    try:
++        s.connect(SOCK)
++    except OSError:
++        sys.exit('The service does not run: journalctl --user -b -u agate-call')
++    s.sendall(' '.join(args).encode())
++    s.settimeout(10)
++    print(s.makefile().read())
++
++
++if __name__ == '__main__':
++    main()
+diff --git a/tools/agate/arch/agate-sleep b/tools/agate/arch/agate-sleep
+new file mode 100755
+index 000000000..f6ef0f14d
+--- /dev/null
++++ b/tools/agate/arch/agate-sleep
+@@ -0,0 +1,81 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: GPL-2.0-or-later
++"""Sleep, and go on sleeping after the modem has had its files.
++
++Run by systemd in place of "systemd-sleep suspend".  The modem has no storage of its own:
++now and then it asks agate-modem to read or write a file, and waits for the answer.  In
++sleep nobody gives it, so the kernel wakes up.  That is over in a moment, but the phone
++would stay awake for the rest of the night.  For the desktop all of this is one sleep.
++
++Anything else ends it: the power button, a call, a message, an alarm, the cable.
++"""
++import glob
++import os
++import re
++import select
++import subprocess
++import sys
++import time
++
++SLEEP = ['/usr/lib/systemd/systemd-sleep', 'suspend']
++WAKEUPS = '/sys/devices/platform/*modem*/wakeups', '/sys/devices/platform/*/*modem*/wakeups'
++KEY_POWER = 116
++
++
++def modem():
++    """How many calls and messages, and how many sleeps ended by a request"""
++    for path in WAKEUPS:
++        for f in glob.glob(path):
++            return [int(x) for x in open(f).read().split()]
++    return None
++
++
++def buttons():
++    """The input devices with a power button.  What is pressed from now on stays readable"""
++    out = []
++    for f in glob.glob('/sys/class/input/event*/device/capabilities/key'):
++        words = open(f).read().split()[::-1]
++        if len(words) > KEY_POWER // 64 and int(words[KEY_POWER // 64], 16) >> KEY_POWER % 64 & 1:
++            out.append(os.open('/dev/input/' + re.search(r'event\d+', f)[0], os.O_RDONLY | os.O_NONBLOCK))
++    return out
++
++
++def forget(keys):
++    """The release of the button that has sent the phone to sleep is no wish to wake up"""
++    for fd in keys:
++        try:
++            while os.read(fd, 4096):
++                pass
++        except BlockingIOError:
++            pass
++
++
++def main():
++    keys = buttons()
++    before, quick, times = modem(), 0, 0
++    while True:
++        forget(keys)
++        start = time.clock_gettime(time.CLOCK_BOOTTIME)
++        ret = subprocess.run(SLEEP).returncode
++        slept = time.clock_gettime(time.CLOCK_BOOTTIME) - start
++        now = modem()
++        print(f'slept {slept:.0f} s', flush=True)	# the clock of dmesg stands still in sleep
++        if not before or not now or now[1] == before[1] or now[0] != before[0]:
++            break
++        times += 1
++        # Time for the answer, and for the call that may be behind the request; more of it
++        # if the modem has a lot to say
++        quick = quick + 1 if slept < 20 else 0
++        if select.select(keys, [], [], min(30, 4 << min(quick, 3)))[0]:
++            break
++        again = modem()
++        if not again or again[0] != before[0]:
++            break
++        before = again
++    if times:
++        print(f'{times} times awake for the modem in between', flush=True)
++    sys.exit(ret)
++
++
++if __name__ == '__main__':
++    main()
+-- 
+2.43.0
+

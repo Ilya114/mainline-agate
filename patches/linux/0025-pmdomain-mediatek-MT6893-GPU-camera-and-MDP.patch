@@ -1,0 +1,681 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 31 Dec 2026 18:45:11 +0200
+Subject: [PATCH] pmdomain: mediatek: MT6893: GPU, camera and MDP
+
+The GPU gets its seven domains; the clock driver that switched its islands is gone.
+
+The camera domain is off until somebody asks.  Its isolation is shared with MDP: if MDP has no
+clock, the handshake ends half way and the registers behind it read as whatever was read before.
+So the isolation bits are owned by both, a failed step is undone and named in the log, and the
+larbs have their clocks for the handshake.  Both domains go off when idle.
+---
+ arch/arm64/configs/chopin_defconfig           |   1 -
+ drivers/clk/mediatek/Makefile                 |   1 -
+ drivers/clk/mediatek/clk-mt6885-cam.c         |  50 +++-
+ drivers/clk/mediatek/clk-mt6893-pg.c          | 213 ------------------
+ drivers/pmdomain/mediatek/mt6893-pm-domains.h | 116 +++++-----
+ drivers/pmdomain/mediatek/mtk-pm-domains.c    |  62 ++++-
+ drivers/pmdomain/mediatek/mtk-pm-domains.h    |  10 +-
+ 7 files changed, 170 insertions(+), 283 deletions(-)
+ delete mode 100644 drivers/clk/mediatek/clk-mt6893-pg.c
+
+diff --git a/arch/arm64/configs/chopin_defconfig b/arch/arm64/configs/chopin_defconfig
+index 041024362..1939c5df7 100644
+--- a/arch/arm64/configs/chopin_defconfig
++++ b/arch/arm64/configs/chopin_defconfig
+@@ -1423,7 +1423,6 @@ CONFIG_EC_LENOVO_THINKPAD_T14S=m
+ CONFIG_COMMON_CLK_APPLE_NCO=m
+ CONFIG_COMMON_CLK_RK808=y
+ CONFIG_COMMON_CLK_SCPI=y
+-CONFIG_COMMON_CLK_MT6893_PG=y
+ CONFIG_COMMON_CLK_MT6893_MCUCFG=y
+ CONFIG_COMMON_CLK_CS2000_CP=y
+ CONFIG_COMMON_CLK_FSL_SAI=y
+diff --git a/drivers/clk/mediatek/Makefile b/drivers/clk/mediatek/Makefile
+index 49e5507c3..4baedbc13 100644
+--- a/drivers/clk/mediatek/Makefile
++++ b/drivers/clk/mediatek/Makefile
+@@ -185,4 +185,3 @@ obj-$(CONFIG_COMMON_CLK_MT8365_VDEC) += clk-mt8365-vdec.o
+ obj-$(CONFIG_COMMON_CLK_MT8365_VENC) += clk-mt8365-venc.o
+ obj-$(CONFIG_COMMON_CLK_MT8516) += clk-mt8516-apmixedsys.o clk-mt8516.o
+ obj-$(CONFIG_COMMON_CLK_MT8516_AUDSYS) += clk-mt8516-aud.o
+-obj-$(CONFIG_COMMON_CLK_MT6893_PG) += clk-mt6893-pg.o
+diff --git a/drivers/clk/mediatek/clk-mt6885-cam.c b/drivers/clk/mediatek/clk-mt6885-cam.c
+index 1387f7bab..d8c401692 100644
+--- a/drivers/clk/mediatek/clk-mt6885-cam.c
++++ b/drivers/clk/mediatek/clk-mt6885-cam.c
+@@ -1,7 +1,9 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ /* MediaTek MT6885 CAMSYS main gates used by SENINF and CAMSV. */
+ #include <linux/clk-provider.h>
++#include <linux/io.h>
+ #include <linux/platform_device.h>
++#include <linux/pm_runtime.h>
+ #include <dt-bindings/clock/mediatek,mt6885-cam.h>
+ 
+ #include "clk-gate.h"
+@@ -36,12 +38,58 @@ static const struct of_device_id mt6885_cam_ids[] = {
+ };
+ MODULE_DEVICE_TABLE(of, mt6885_cam_ids);
+ 
++/*
++ * The larbs answer the request to isolate them only with a clock.  The vendor never stops
++ * these; here it is enough that they run whenever the domain is about to go off.
++ */
++#define CAM_CG_CLR	0x8
++#define CAM_LARBS	(BIT(0) | BIT(2) | BIT(3))
++
++/* the same for the other end of the links, whose domain is the parent of this one */
++#define MDP_CG1_CLR	0x118
++#define MDP_SMI		0x1112	/* SMI0, SMI1, SMI2, APMCU_GALS */
++
++static void __iomem *cam_base;
++static void __iomem *mdp_base;
++
++static int mt6885_cam_probe(struct platform_device *pdev)
++{
++	struct resource *res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "mdp");
++
++	/* also mapped by others */
++	if (res) {
++		mdp_base = devm_ioremap(&pdev->dev, res->start, resource_size(res));
++		if (!mdp_base)
++			return -ENOMEM;
++	}
++
++	cam_base = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(cam_base))
++		return PTR_ERR(cam_base);
++
++	return mtk_clk_simple_probe(pdev);
++}
++
++static int mt6885_cam_larbs_on(struct device *dev)
++{
++	if (mdp_base)
++		writel(MDP_SMI, mdp_base + MDP_CG1_CLR);
++	writel(CAM_LARBS, cam_base + CAM_CG_CLR);
++	readl(cam_base);
++	return 0;
++}
++
++static const struct dev_pm_ops mt6885_cam_pm_ops = {
++	SET_RUNTIME_PM_OPS(mt6885_cam_larbs_on, mt6885_cam_larbs_on, NULL)
++};
++
+ static struct platform_driver mt6885_cam_driver = {
+-	.probe = mtk_clk_simple_probe,
++	.probe = mt6885_cam_probe,
+ 	.remove = mtk_clk_simple_remove,
+ 	.driver = {
+ 		.name = "clk-mt6885-cam",
+ 		.of_match_table = mt6885_cam_ids,
++		.pm = &mt6885_cam_pm_ops,
+ 	},
+ };
+ module_platform_driver(mt6885_cam_driver);
+diff --git a/drivers/clk/mediatek/clk-mt6893-pg.c b/drivers/clk/mediatek/clk-mt6893-pg.c
+deleted file mode 100644
+index c5cadf6d7..000000000
+--- a/drivers/clk/mediatek/clk-mt6893-pg.c
++++ /dev/null
+@@ -1,213 +0,0 @@
+-// SPDX-License-Identifier: GPL-2.0
+-/*
+- * Minimal MT6893 MTCMOS clock provider for the MFG (GPU) power islands.
+- *
+- * The vendor scpsys@10001000 node exposes every MTCMOS power island as a
+- * clock.  Mainline has no MT6893 provider, so the MFG (GPU) subset is
+- * implemented for real here and the remaining indices are exposed as no-op
+- * placeholders.
+- *
+- * The placeholders matter: the display node asks for
+- *   clocks = <&scpsys 20>, <&mmsys 54>, <&mmsys 20>
+- * and with num == 9 that first lookup returned
+- *   of_clk_hw_onecell_get: invalid index 20
+- * so mtk_drm_get_top_clk() failed, the display top clocks were never
+- * programmed, and at 1080x2400@120 Hz the RDMA/OVL FIFO underflowed under a
+- * heavier compositor (mutter) - visible as torn/garbled scanout.
+- *
+- * A no-op is safe for the indices we do not model: the display is already
+- * running on whatever power state the bootloader left, and the point is only
+- * that clk_get()/prepare_enable() must not fail.
+- */
+-
+-#include <linux/clk-provider.h>
+-#include <linux/io.h>
+-#include <linux/module.h>
+-#include <linux/of.h>
+-#include <linux/platform_device.h>
+-#include <linux/delay.h>
+-
+-#define SPM_POWERON_CONFIG_EN	0x0000
+-#define SPM_MFG0_PWR_CON	0x0308
+-#define SPM_MFG_PWR_CON_STEP	0x0004
+-
+-#define SPM_PROJECT_CODE	0xb16
+-#define PWR_ON			BIT(2)
+-#define PWR_ON_2ND		BIT(3)
+-#define PWR_RST_B		BIT(0)
+-#define PWR_ISO			BIT(1)
+-#define PWR_CLK_DIS		BIT(4)
+-#define PWR_SRAM_PDN		BIT(8)
+-
+-#define MT6893_MTCMOS_MFG0	2
+-#define MT6893_MTCMOS_MFG6	8
+-/* Highest index any DT consumer may ask for (vendor numbering has ~35). */
+-#define MT6893_MTCMOS_MAX	40
+-
+-struct mt6893_pg {
+-	void __iomem *spm;
+-	struct clk_hw_onecell_data *clk_data;
+-};
+-
+-static int mt6893_pg_enable(struct clk_hw *hw)
+-{
+-	struct clk_hw *parent = clk_hw_get_parent(hw);
+-	struct mt6893_pg *pg = dev_get_drvdata(clk_hw_get_dev(hw));
+-	unsigned long id = clk_hw_get_flags(hw); /* unused, kept simple */
+-	u32 ctl;
+-
+-	(void)parent;
+-	(void)id;
+-
+-	/* The clock index is encoded in the clock name suffix. */
+-	if (strstr(clk_hw_get_name(hw), "async"))
+-		ctl = SPM_MFG0_PWR_CON;
+-	else if (strstr(clk_hw_get_name(hw), "core7_8"))
+-		ctl = SPM_MFG0_PWR_CON + 6 * SPM_MFG_PWR_CON_STEP;
+-	else if (strstr(clk_hw_get_name(hw), "core5_6"))
+-		ctl = SPM_MFG0_PWR_CON + 5 * SPM_MFG_PWR_CON_STEP;
+-	else if (strstr(clk_hw_get_name(hw), "core3_4"))
+-		ctl = SPM_MFG0_PWR_CON + 4 * SPM_MFG_PWR_CON_STEP;
+-	else if (strstr(clk_hw_get_name(hw), "core1_2"))
+-		ctl = SPM_MFG0_PWR_CON + 3 * SPM_MFG_PWR_CON_STEP;
+-	else if (strstr(clk_hw_get_name(hw), "core0"))
+-		ctl = SPM_MFG0_PWR_CON + 2 * SPM_MFG_PWR_CON_STEP;
+-	else
+-		ctl = SPM_MFG0_PWR_CON + 1 * SPM_MFG_PWR_CON_STEP;
+-
+-	writel((SPM_PROJECT_CODE << 16) | 0x1, pg->spm + SPM_POWERON_CONFIG_EN);
+-	writel(readl(pg->spm + ctl) | PWR_ON | PWR_ON_2ND, pg->spm + ctl);
+-	mdelay(30);
+-
+-	/* Release the island: clock on, isolation off, reset deasserted,
+-	 * SRAM power-down cleared (vendor mtcmos power-on ordering). */
+-	writel(readl(pg->spm + ctl) &
+-	       ~(PWR_CLK_DIS | PWR_ISO | PWR_SRAM_PDN), pg->spm + ctl);
+-	writel(readl(pg->spm + ctl) | PWR_RST_B, pg->spm + ctl);
+-	mdelay(30);
+-	return 0;
+-}
+-
+-static void mt6893_pg_disable(struct clk_hw *hw)
+-{
+-	/* Keep the islands on; vendor gpufreq also leaves the rails up. */
+-}
+-
+-static int mt6893_pg_is_enabled(struct clk_hw *hw)
+-{
+-	return 1;
+-}
+-
+-static int mt6893_pg_stub_enable(struct clk_hw *hw)
+-{
+-	return 0;
+-}
+-
+-static void mt6893_pg_stub_disable(struct clk_hw *hw)
+-{
+-}
+-
+-static int mt6893_pg_stub_is_enabled(struct clk_hw *hw)
+-{
+-	return 1;
+-}
+-
+-static const struct clk_ops mt6893_pg_stub_ops = {
+-	.enable = mt6893_pg_stub_enable,
+-	.disable = mt6893_pg_stub_disable,
+-	.is_enabled = mt6893_pg_stub_is_enabled,
+-};
+-
+-static const struct clk_ops mt6893_pg_ops = {
+-	.enable = mt6893_pg_enable,
+-	.disable = mt6893_pg_disable,
+-	.is_enabled = mt6893_pg_is_enabled,
+-};
+-
+-static const char * const mt6893_pg_names[MT6893_MTCMOS_MAX] = {
+-	[MT6893_MTCMOS_MFG0] = "mtcmos_mfg_async",
+-	[3] = "mtcmos_mfg",
+-	[4] = "mtcmos_mfg_core0",
+-	[5] = "mtcmos_mfg_core1_2",
+-	[6] = "mtcmos_mfg_core3_4",
+-	[7] = "mtcmos_mfg_core5_6",
+-	[8] = "mtcmos_mfg_core7_8",
+-};
+-
+-static int mt6893_pg_probe(struct platform_device *pdev)
+-{
+-	struct device *dev = &pdev->dev;
+-	struct mt6893_pg *pg;
+-	int i, ret;
+-
+-	pg = devm_kzalloc(dev, sizeof(*pg), GFP_KERNEL);
+-	if (!pg)
+-		return -ENOMEM;
+-
+-	/* scpsys reg order: infracfg, spm, topckgen */
+-	pg->spm = devm_platform_ioremap_resource(pdev, 1);
+-	if (IS_ERR(pg->spm))
+-		return PTR_ERR(pg->spm);
+-
+-	pg->clk_data = devm_kzalloc(dev, struct_size(pg->clk_data, hws,
+-						     MT6893_MTCMOS_MAX),
+-				    GFP_KERNEL);
+-	if (!pg->clk_data)
+-		return -ENOMEM;
+-	pg->clk_data->num = MT6893_MTCMOS_MAX;
+-
+-	for (i = 0; i < MT6893_MTCMOS_MAX; i++) {
+-		bool real = (i >= MT6893_MTCMOS_MFG0 &&
+-			     i <= MT6893_MTCMOS_MFG6 &&
+-			     mt6893_pg_names[i]);
+-		struct clk_init_data init = {
+-			.ops = real ? &mt6893_pg_ops : &mt6893_pg_stub_ops,
+-			.flags = CLK_IGNORE_UNUSED,
+-		};
+-		struct clk_hw *hw;
+-
+-		if (real)
+-			init.name = mt6893_pg_names[i];
+-		else
+-			init.name = devm_kasprintf(dev, GFP_KERNEL,
+-						   "mtcmos_stub%d", i);
+-		if (!init.name)
+-			return -ENOMEM;
+-
+-		hw = devm_kzalloc(dev, sizeof(*hw), GFP_KERNEL);
+-		if (!hw)
+-			return -ENOMEM;
+-		hw->init = &init;
+-
+-		ret = devm_clk_hw_register(dev, hw);
+-		if (ret)
+-			return ret;
+-		pg->clk_data->hws[i] = hw;
+-	}
+-
+-	dev_info(dev, "MTCMOS clocks: %d real (MFG), %d placeholders\n",
+-		 MT6893_MTCMOS_MFG6 - MT6893_MTCMOS_MFG0 + 1,
+-		 MT6893_MTCMOS_MAX - (MT6893_MTCMOS_MFG6 - MT6893_MTCMOS_MFG0 + 1));
+-
+-	platform_set_drvdata(pdev, pg);
+-	return devm_of_clk_add_hw_provider(dev, of_clk_hw_onecell_get,
+-					   pg->clk_data);
+-}
+-
+-static const struct of_device_id mt6893_pg_of_match[] = {
+-	{ .compatible = "mediatek,mt6893-scpsys-clk" },
+-	{ }
+-};
+-MODULE_DEVICE_TABLE(of, mt6893_pg_of_match);
+-
+-static struct platform_driver mt6893_pg_driver = {
+-	.driver = {
+-		.name = "mt6893-scpsys-clk",
+-		.of_match_table = mt6893_pg_of_match,
+-	},
+-	.probe = mt6893_pg_probe,
+-};
+-module_platform_driver(mt6893_pg_driver);
+-
+-MODULE_DESCRIPTION("MT6893 MFG MTCMOS clock provider");
+-MODULE_LICENSE("GPL");
+diff --git a/drivers/pmdomain/mediatek/mt6893-pm-domains.h b/drivers/pmdomain/mediatek/mt6893-pm-domains.h
+index 4bd02dd69..7a491bade 100644
+--- a/drivers/pmdomain/mediatek/mt6893-pm-domains.h
++++ b/drivers/pmdomain/mediatek/mt6893-pm-domains.h
+@@ -76,6 +76,18 @@
+  * the same definitions are reused to avoid duplication.
+  * Where the bus protection bits are also the same, the entire set is reused.
+  */
++#define MT6893_SHARED_PROT(_mask, _en, _reg)			\
++	{							\
++		.bus_prot_block = BUS_PROT_BLOCK_INFRA,		\
++		.bus_prot_sta_block = BUS_PROT_BLOCK_INFRA,	\
++		.bus_prot_en = (_en),				\
++		.bus_prot_set_clr_mask = (_mask),		\
++		.bus_prot_set = _reg ## _SET,			\
++		.bus_prot_clr = _reg ## _CLR,			\
++		.bus_prot_sta_mask = (_mask),			\
++		.bus_prot_sta = _reg ## _STA1,			\
++	}
++
+ static const struct scpsys_domain_data scpsys_domain_data_mt6893[] = {
+ 	[MT6893_POWER_DOMAIN_CONN] = {
+ 		.name = "conn",
+@@ -122,28 +134,29 @@ static const struct scpsys_domain_data scpsys_domain_data_mt6893[] = {
+ 		.pwr_sta2nd_offs = 0x170,
+ 		.sram_pdn_bits = BIT(8),
+ 		.sram_pdn_ack_bits = BIT(12),
++		/* The vendor kernel does not wait when it releases them. */
+ 		.bp_cfg = {
+-			BUS_PROT_WR(INFRA,
++			BUS_PROT_WR_IGN(INFRA,
+ 				    MT6893_TOP_AXI_PROT_EN_1_MFG1_STEP1,
+ 				    MT8192_TOP_AXI_PROT_EN_1_SET,
+ 				    MT8192_TOP_AXI_PROT_EN_1_CLR,
+ 				    MT8192_TOP_AXI_PROT_EN_1_STA1),
+-			BUS_PROT_WR(INFRA,
++			BUS_PROT_WR_IGN(INFRA,
+ 				    MT6893_TOP_AXI_PROT_EN_2_MFG1_STEP2,
+ 				    MT8192_TOP_AXI_PROT_EN_2_SET,
+ 				    MT8192_TOP_AXI_PROT_EN_2_CLR,
+ 				    MT8192_TOP_AXI_PROT_EN_2_STA1),
+-			BUS_PROT_WR(INFRA,
++			BUS_PROT_WR_IGN(INFRA,
+ 				    MT6893_TOP_AXI_PROT_EN_MFG1_STEP3,
+ 				    MT8192_TOP_AXI_PROT_EN_SET,
+ 				    MT8192_TOP_AXI_PROT_EN_CLR,
+ 				    MT8192_TOP_AXI_PROT_EN_STA1),
+-			BUS_PROT_WR(INFRA,
++			BUS_PROT_WR_IGN(INFRA,
+ 				    MT6893_TOP_AXI_PROT_EN_2_MFG1_STEP4,
+ 				    MT8192_TOP_AXI_PROT_EN_2_SET,
+ 				    MT8192_TOP_AXI_PROT_EN_2_CLR,
+ 				    MT8192_TOP_AXI_PROT_EN_2_STA1),
+-			BUS_PROT_WR(INFRA,
++			BUS_PROT_WR_IGN(INFRA,
+ 				    MT6893_TOP_AXI_PROT_EN_SUB_INFRA_VDNR_MFG1_STEP5,
+ 				    MT6893_TOP_AXI_PROT_EN_SUB_INFRA_VDNR_SET,
+ 				    MT6893_TOP_AXI_PROT_EN_SUB_INFRA_VDNR_CLR,
+@@ -364,6 +377,8 @@ static const struct scpsys_domain_data scpsys_domain_data_mt6893[] = {
+ 	},
+ 	[MT6893_POWER_DOMAIN_MDP] = {
+ 		.name = "mdp",
++		/* linked to the camera, the codecs and the display */
++		.caps = MTK_SCPD_KEEP_DEFAULT_OFF | MTK_SCPD_SHARED_LINKS,
+ 		.sta_mask = BIT(19),
+ 		.ctl_offs = 0x34c,
+ 		.pwr_sta_offs = 0x16c,
+@@ -371,41 +386,20 @@ static const struct scpsys_domain_data scpsys_domain_data_mt6893[] = {
+ 		.sram_pdn_bits = BIT(8),
+ 		.sram_pdn_ack_bits = BIT(12),
+ 		.bp_cfg = {
+-			BUS_PROT_WR(INFRA,
+-				    MT6893_TOP_AXI_PROT_EN_MDP_STEP1,
+-				    MT8192_TOP_AXI_PROT_EN_SET,
+-				    MT8192_TOP_AXI_PROT_EN_CLR,
+-				    MT8192_TOP_AXI_PROT_EN_STA1),
+-			BUS_PROT_WR(INFRA,
+-				    MT6893_TOP_AXI_PROT_EN_MM_MDP_STEP2,
+-				    MT8192_TOP_AXI_PROT_EN_MM_SET,
+-				    MT8192_TOP_AXI_PROT_EN_MM_CLR,
+-				    MT8192_TOP_AXI_PROT_EN_MM_STA1),
+-			BUS_PROT_WR(INFRA,
+-				    MT6893_TOP_AXI_PROT_EN_MM_2_MDP_STEP3,
+-				    MT8192_TOP_AXI_PROT_EN_MM_2_SET,
+-				    MT8192_TOP_AXI_PROT_EN_MM_2_CLR,
+-				    MT8192_TOP_AXI_PROT_EN_MM_2_STA1),
+-			BUS_PROT_WR(INFRA,
+-				    MT6893_TOP_AXI_PROT_EN_MDP_STEP4,
+-				    MT8192_TOP_AXI_PROT_EN_SET,
+-				    MT8192_TOP_AXI_PROT_EN_CLR,
+-				    MT8192_TOP_AXI_PROT_EN_STA1),
+-			BUS_PROT_WR(INFRA,
+-				    MT6893_TOP_AXI_PROT_EN_MM_MDP_STEP5,
+-				    MT8192_TOP_AXI_PROT_EN_MM_SET,
+-				    MT8192_TOP_AXI_PROT_EN_MM_CLR,
+-				    MT8192_TOP_AXI_PROT_EN_MM_STA1),
+-			BUS_PROT_WR(INFRA,
+-				    MT6893_TOP_AXI_PROT_EN_MM_2_MDP_STEP6,
+-				    MT8192_TOP_AXI_PROT_EN_MM_2_SET,
+-				    MT8192_TOP_AXI_PROT_EN_MM_2_CLR,
+-				    MT8192_TOP_AXI_PROT_EN_MM_2_STA1),
+-			BUS_PROT_WR(INFRA,
+-				    MT6893_TOP_AXI_PROT_EN_SUB_INFRA_VDNR_MDP_STEP7,
+-				    MT6893_TOP_AXI_PROT_EN_SUB_INFRA_VDNR_SET,
+-				    MT6893_TOP_AXI_PROT_EN_SUB_INFRA_VDNR_CLR,
+-				    MT6893_TOP_AXI_PROT_EN_SUB_INFRA_VDNR_STA1),
++			MT6893_SHARED_PROT(MT6893_TOP_AXI_PROT_EN_MDP_STEP1,
++					   0x220, MT8192_TOP_AXI_PROT_EN),
++			MT6893_SHARED_PROT(MT6893_TOP_AXI_PROT_EN_MM_MDP_STEP2,
++					   0x2d0, MT8192_TOP_AXI_PROT_EN_MM),
++			MT6893_SHARED_PROT(MT6893_TOP_AXI_PROT_EN_MM_2_MDP_STEP3,
++					   0xdc8, MT8192_TOP_AXI_PROT_EN_MM_2),
++			MT6893_SHARED_PROT(MT6893_TOP_AXI_PROT_EN_MDP_STEP4,
++					   0x220, MT8192_TOP_AXI_PROT_EN),
++			MT6893_SHARED_PROT(MT6893_TOP_AXI_PROT_EN_MM_MDP_STEP5,
++					   0x2d0, MT8192_TOP_AXI_PROT_EN_MM),
++			MT6893_SHARED_PROT(MT6893_TOP_AXI_PROT_EN_MM_2_MDP_STEP6,
++					   0xdc8, MT8192_TOP_AXI_PROT_EN_MM_2),
++			MT6893_SHARED_PROT(MT6893_TOP_AXI_PROT_EN_SUB_INFRA_VDNR_MDP_STEP7,
++					   0xbb4, MT6893_TOP_AXI_PROT_EN_SUB_INFRA_VDNR),
+ 		},
+ 	},
+ 	[MT6893_POWER_DOMAIN_DISP] = {
+@@ -473,33 +467,35 @@ static const struct scpsys_domain_data scpsys_domain_data_mt6893[] = {
+ 	},
+ 	[MT6893_POWER_DOMAIN_CAM] = {
+ 		.name = "cam",
++		.caps = MTK_SCPD_KEEP_DEFAULT_OFF,
+ 		.sta_mask = BIT(23),
+ 		.ctl_offs = 0x35c,
+ 		.pwr_sta_offs = 0x16c,
+ 		.pwr_sta2nd_offs = 0x170,
+ 		.sram_pdn_bits = BIT(8),
+ 		.sram_pdn_ack_bits = BIT(12),
++		/* A block that is off itself may hold the acknowledgement of a step it shares. */
+ 		.bp_cfg = {
+-			BUS_PROT_WR(INFRA,
+-				    MT6893_TOP_AXI_PROT_EN_2_CAM_STEP1,
+-				    MT8192_TOP_AXI_PROT_EN_2_SET,
+-				    MT8192_TOP_AXI_PROT_EN_2_CLR,
+-				    MT8192_TOP_AXI_PROT_EN_2_STA1),
+-			BUS_PROT_WR(INFRA,
+-				    MT6893_TOP_AXI_PROT_EN_MM_CAM_STEP2,
+-				    MT8192_TOP_AXI_PROT_EN_MM_SET,
+-				    MT8192_TOP_AXI_PROT_EN_MM_CLR,
+-				    MT8192_TOP_AXI_PROT_EN_MM_STA1),
+-			BUS_PROT_WR(INFRA,
+-				    MT6893_TOP_AXI_PROT_EN_1_CAM_STEP3,
+-				    MT8192_TOP_AXI_PROT_EN_1_SET,
+-				    MT8192_TOP_AXI_PROT_EN_1_CLR,
+-				    MT8192_TOP_AXI_PROT_EN_1_STA1),
+-			BUS_PROT_WR(INFRA,
+-				    MT6893_TOP_AXI_PROT_EN_MM_CAM_STEP4,
+-				    MT8192_TOP_AXI_PROT_EN_MM_SET,
+-				    MT8192_TOP_AXI_PROT_EN_MM_CLR,
+-				    MT8192_TOP_AXI_PROT_EN_MM_STA1),
++			BUS_PROT_WR_IGN(INFRA,
++					MT6893_TOP_AXI_PROT_EN_2_CAM_STEP1,
++					MT8192_TOP_AXI_PROT_EN_2_SET,
++					MT8192_TOP_AXI_PROT_EN_2_CLR,
++					MT8192_TOP_AXI_PROT_EN_2_STA1),
++			BUS_PROT_WR_IGN(INFRA,
++					MT6893_TOP_AXI_PROT_EN_MM_CAM_STEP2,
++					MT8192_TOP_AXI_PROT_EN_MM_SET,
++					MT8192_TOP_AXI_PROT_EN_MM_CLR,
++					MT8192_TOP_AXI_PROT_EN_MM_STA1),
++			BUS_PROT_WR_IGN(INFRA,
++					MT6893_TOP_AXI_PROT_EN_1_CAM_STEP3,
++					MT8192_TOP_AXI_PROT_EN_1_SET,
++					MT8192_TOP_AXI_PROT_EN_1_CLR,
++					MT8192_TOP_AXI_PROT_EN_1_STA1),
++			BUS_PROT_WR_IGN(INFRA,
++					MT6893_TOP_AXI_PROT_EN_MM_CAM_STEP4,
++					MT8192_TOP_AXI_PROT_EN_MM_SET,
++					MT8192_TOP_AXI_PROT_EN_MM_CLR,
++					MT8192_TOP_AXI_PROT_EN_MM_STA1),
+ 		},
+ 	},
+ 	[MT6893_POWER_DOMAIN_CAM_RAWA] = {
+diff --git a/drivers/pmdomain/mediatek/mtk-pm-domains.c b/drivers/pmdomain/mediatek/mtk-pm-domains.c
+index da69fdd22..03910b24d 100644
+--- a/drivers/pmdomain/mediatek/mtk-pm-domains.c
++++ b/drivers/pmdomain/mediatek/mtk-pm-domains.c
+@@ -72,6 +72,8 @@ struct scpsys_domain {
+ 	int num_subsys_clks;
+ 	struct clk_bulk_data *subsys_clks;
+ 	struct regulator *supply;
++	u32 bus_prot_owned[SPM_MAX_BUS_PROT_DATA];	/* isolated by us, see MTK_SCPD_SHARED_LINKS */
++	bool was_on;
+ };
+ 
+ struct scpsys {
+@@ -223,6 +225,16 @@ static int scpsys_bus_protect_clear(struct scpsys_domain *pd,
+ 	u32 expected_ack;
+ 	u32 val;
+ 
++	/* A neighbour that is off may hold the status: ask the request register instead. */
++	if (bpd->bus_prot_en) {
++		u32 *owned = &pd->bus_prot_owned[bpd - pd->data->bp_cfg];
++
++		if (*owned)
++			regmap_write(regmap, bpd->bus_prot_clr, *owned);
++		*owned = 0;
++		return regmap_read(regmap, bpd->bus_prot_en, &val);
++	}
++
+ 	expected_ack = (bpd->bus_prot_sta_block == BUS_PROT_BLOCK_INFRA_NAO ? sta_mask : 0);
+ 
+ 	if (bpd->flags & BUS_PROT_REG_UPDATE)
+@@ -246,10 +258,17 @@ static int scpsys_bus_protect_set(struct scpsys_domain *pd,
+ 	u32 sta_mask = bpd->bus_prot_sta_mask;
+ 	u32 val;
+ 
+-	if (bpd->flags & BUS_PROT_REG_UPDATE)
++	if (bpd->bus_prot_en) {
++		u32 *owned = &pd->bus_prot_owned[bpd - pd->data->bp_cfg];
++
++		regmap_read(regmap, bpd->bus_prot_en, &val);
++		*owned |= bpd->bus_prot_set_clr_mask & ~val;
++		regmap_write(regmap, bpd->bus_prot_set, *owned);
++	} else if (bpd->flags & BUS_PROT_REG_UPDATE) {
+ 		regmap_set_bits(regmap, bpd->bus_prot_set, bpd->bus_prot_set_clr_mask);
+-	else
++	} else {
+ 		regmap_write(regmap, bpd->bus_prot_set, bpd->bus_prot_set_clr_mask);
++	}
+ 
+ 	return regmap_read_poll_timeout(sta_regmap, bpd->bus_prot_sta,
+ 					val, (val & sta_mask) == sta_mask,
+@@ -273,8 +292,13 @@ static int scpsys_bus_protect_enable(struct scpsys_domain *pd, u8 flags)
+ 			ret = scpsys_bus_protect_clear(pd, bpd);
+ 		else
+ 			ret = scpsys_bus_protect_set(pd, bpd);
+-		if (ret)
++		if (ret) {
++			dev_err_ratelimited(pd->scpsys->dev,
++					    "%s: no isolation: %d (step %d, status %#x mask %#x)\n",
++					    pd->genpd.name, ret, i, bpd->bus_prot_sta,
++					    bpd->bus_prot_sta_mask);
+ 			return ret;
++		}
+ 	}
+ 
+ 	return 0;
+@@ -711,6 +735,17 @@ static int scpsys_power_on(struct generic_pm_domain *genpd)
+ 	struct scpsys *scpsys = pd->scpsys;
+ 	int ret;
+ 
++	if (MTK_SCPD_CAPS(pd, MTK_SCPD_SHARED_LINKS)) {
++		/* Left on by LK, or by the isolation that did not work: it only needs a clock. */
++		if (scpsys_domain_is_on(pd))
++			return clk_bulk_prepare_enable(pd->num_clks, pd->clks);
++
++		/* Left off by LK: its links are for us to open. */
++		if (!pd->was_on)
++			for (int i = 0; i < SPM_MAX_BUS_PROT_DATA; i++)
++				pd->bus_prot_owned[i] = pd->data->bp_cfg[i].bus_prot_set_clr_mask;
++	}
++
+ 	ret = scpsys_regulator_enable(pd->supply);
+ 	if (ret)
+ 		return ret;
+@@ -798,9 +833,21 @@ static int scpsys_power_off_internal(struct scpsys_domain *pd)
+ 	struct scpsys *scpsys = pd->scpsys;
+ 	int ret;
+ 
++	pd->was_on = true;
++
++	/*
++	 * The framework takes a domain that fails here for one that is still on, and does not
++	 * call power_on() again: it has to stay usable.
++	 */
+ 	ret = scpsys_bus_protect_enable(pd, 0);
+-	if (ret < 0)
++	if (ret < 0) {
++		scpsys_bus_protect_disable(pd, 0);
++		if (MTK_SCPD_CAPS(pd, MTK_SCPD_SHARED_LINKS)) {
++			clk_bulk_disable_unprepare(pd->num_clks, pd->clks);
++			return 0;
++		}
+ 		return ret;
++	}
+ 
+ 	if (MTK_SCPD_CAPS(pd, MTK_SCPD_MODEM_SECURE_PWRSEQ)) {
+ 		ret = scpsys_modem_sec_power_on(false);
+@@ -808,8 +855,13 @@ static int scpsys_power_off_internal(struct scpsys_domain *pd)
+ 			return ret;
+ 	} else if (!MTK_SCPD_CAPS(pd, MTK_SCPD_SIMPLE_PWRSEQ)) {
+ 		ret = scpsys_sram_disable(pd);
+-		if (ret < 0)
++		if (ret < 0) {
++			dev_err_ratelimited(scpsys->dev, "%s: memories stay on: %d\n",
++					    pd->genpd.name, ret);
++			scpsys_sram_enable(pd);
++			scpsys_bus_protect_disable(pd, 0);
+ 			return ret;
++		}
+ 	}
+ 
+ 	if (pd->data->ext_buck_iso_offs && MTK_SCPD_CAPS(pd, MTK_SCPD_EXT_BUCK_ISO) &&
+diff --git a/drivers/pmdomain/mediatek/mtk-pm-domains.h b/drivers/pmdomain/mediatek/mtk-pm-domains.h
+index 10b8013b8..7293ec733 100644
+--- a/drivers/pmdomain/mediatek/mtk-pm-domains.h
++++ b/drivers/pmdomain/mediatek/mtk-pm-domains.h
+@@ -20,6 +20,11 @@
+ #define MTK_SCPD_SIMPLE_PWRSEQ		BIT(13)
+ #define MTK_SCPD_MODEM_SECURE_PWRSEQ	BIT(14)
+ #define MTK_SCPD_ISO_AFTER_PWR_OFF	BIT(15)
++/*
++ * LK may have left it on, and its links are shared with others: only what this domain has isolated
++ * itself is released, and if that fails nobody takes notice.
++ */
++#define MTK_SCPD_SHARED_LINKS		BIT(16)
+ #define MTK_SCPD_CAPS(_scpd, _x)	((_scpd)->data ?		\
+ 					 (_scpd)->data->caps & (_x) :	\
+ 					 (_scpd)->hwv_data->caps & (_x))
+@@ -117,6 +122,7 @@ enum scpsys_bus_prot_block {
+ struct scpsys_bus_prot_data {
+ 	u8 bus_prot_block;
+ 	u8 bus_prot_sta_block;
++	u32 bus_prot_en;	/* what is requested, for MTK_SCPD_SHARED_LINKS */
+ 	u32 bus_prot_set_clr_mask;
+ 	u32 bus_prot_set;
+ 	u32 bus_prot_clr;
+@@ -176,7 +182,7 @@ struct scpsys_domain_data {
+ 	u32 sram_pdn_ack_bits;
+ 	int ext_buck_iso_offs;
+ 	u32 ext_buck_iso_mask;
+-	u16 caps;
++	u32 caps;
+ 	enum scpsys_rtff_type rtff_type;
+ 	const struct scpsys_bus_prot_data bp_cfg[SPM_MAX_BUS_PROT_DATA];
+ 	int pwr_sta_offs;
+@@ -206,7 +212,7 @@ struct scpsys_hwv_domain_data {
+ 	u16 clr_sta;
+ 	u8 setclr_bit;
+ 	u8 sta_bit;
+-	u16 caps;
++	u32 caps;
+ };
+ 
+ struct scpsys_soc_data {
+-- 
+2.43.0
+

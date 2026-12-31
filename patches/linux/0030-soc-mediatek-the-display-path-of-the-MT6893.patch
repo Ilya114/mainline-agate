@@ -1,0 +1,285 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 31 Dec 2026 18:45:14 +0200
+Subject: [PATCH] soc: mediatek: the display path of the MT6893
+
+Routing from the overlays through the compression to the DSI link, the modules of the display
+mutex, and the trigger that lets one frame through for a command mode panel.  Checked against the
+registers that the bootloader leaves on a Xiaomi 11T.
+---
+ drivers/soc/mediatek/mt6893-mmsys.h    | 101 +++++++++++++++++++++++++
+ drivers/soc/mediatek/mtk-mmsys.c       |  24 ++++++
+ drivers/soc/mediatek/mtk-mmsys.h       |   2 +
+ drivers/soc/mediatek/mtk-mutex.c       |  37 +++++++++
+ include/linux/soc/mediatek/mtk-mmsys.h |   2 +
+ 5 files changed, 166 insertions(+)
+ create mode 100644 drivers/soc/mediatek/mt6893-mmsys.h
+
+diff --git a/drivers/soc/mediatek/mt6893-mmsys.h b/drivers/soc/mediatek/mt6893-mmsys.h
+new file mode 100644
+index 000000000..a08869ad7
+--- /dev/null
++++ b/drivers/soc/mediatek/mt6893-mmsys.h
+@@ -0,0 +1,101 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#ifndef __SOC_MEDIATEK_MT6893_MMSYS_H
++#define __SOC_MEDIATEK_MT6893_MMSYS_H
++
++/*
++ * The offsets and values are those of the MT6885/MT6893 display driver of the vendor
++ * kernel, checked against the registers of a running Xiaomi 11T.  mt8192 looks alike,
++ * but its registers are at other places.
++ *
++ * Copyright (c) 2019 MediaTek Inc.
++ */
++#define MT6893_DISP_COLOR0_OUT_SEL_IN		0x658
++#define MT6893_DISP_RDMA0_SEL_IN		0xf34
++#define MT6893_DISP_RDMA0_SOUT_SEL		0xf38
++#define MT6893_DISP_RDMA0_RSZ0_SEL_IN		0xf3c
++#define MT6893_DISP_RDMA0_RSZ0_SOUT_SEL		0xf40
++#define MT6893_RDMA0_RSZ0_SOUT_TO_COLOR0		0x1
++#define MT6893_DISP_DSC_WRAP_SOUT_SEL		0xf48
++#define MT6893_MMSYS_OVL_CON			0xf4c
++#define MT6893_OVL0_TO_BLENDOUT				BIT(0)
++#define MT6893_OVL0_2L_TO_BLENDOUT			BIT(2)
++#define MT6893_OVL0_2L_TO_BGOUT				BIT(3)
++#define MT6893_DISP_DITHER0_MOUT_EN		0xf50
++#define MT6893_DITHER0_TO_DSI0				BIT(0)
++#define MT6893_DITHER0_TO_PQ0_SOUT			BIT(3)
++#define MT6893_DSI0_SEL_IN			0xf54
++#define MT6893_DSI0_FROM_DITHER0			0x1
++#define MT6893_DSI0_FROM_DSC_WRAP0			0x3
++#define MT6893_DISP_OVL0_BGIN_SEL		0xf68
++#define MT6893_OVL0_BGIN_FROM_OVL0_2L			0x1
++#define MT6893_DISP_OVL0_BLENDOUT_SOUT_SEL	0xf6c
++#define MT6893_OVL0_BLENDOUT_TO_TOVL0_OUT1		0x1
++#define MT6893_DISP_TOVL0_OUT1_SEL_IN		0xf70
++#define MT6893_TOVL0_OUT1_FROM_OVL0_BLENDOUT		0x1
++#define MT6893_DISP_TOVL0_OUT1_MOUT_EN		0xf74
++#define MT6893_TOVL0_OUT1_TO_RDMA0			BIT(0)
++#define MT6893_DISP_DSI0_DSC_WRAP_SOUT_SEL	0xf80
++#define MT6893_DSI0_DSC_WRAP_TO_DSC_WRAP0		0x1
++#define MT6893_DISP_RDMA4_PQ0_MERGE0_SEL_IN	0xf88
++#define MT6893_MERGE0_FROM_PQ0				0x1
++#define MT6893_DISP_PQ0_SOUT_SEL		0xff8
++#define MT6893_PQ0_TO_MERGE0				0x1
++
++/* Restarts the path for one frame of a command mode panel. */
++#define MT6893_MMSYS_FRAME_TRIG			0x0f0
++
++static const struct mtk_mmsys_routes mmsys_mt6893_routing_table[] = {
++	/* The small overlay is the background of the big one. */
++	MMSYS_ROUTE(OVL_2L, 0, OVL, 0, MT6893_MMSYS_OVL_CON,
++		    MT6893_OVL0_2L_TO_BLENDOUT | MT6893_OVL0_2L_TO_BGOUT,
++		    MT6893_OVL0_2L_TO_BGOUT),
++	MMSYS_ROUTE(OVL_2L, 0, OVL, 0, MT6893_DISP_OVL0_BGIN_SEL,
++		    GENMASK(1, 0), MT6893_OVL0_BGIN_FROM_OVL0_2L),
++
++	MMSYS_ROUTE(OVL, 0, RDMA, 0, MT6893_MMSYS_OVL_CON,
++		    MT6893_OVL0_TO_BLENDOUT, MT6893_OVL0_TO_BLENDOUT),
++	MMSYS_ROUTE(OVL, 0, RDMA, 0, MT6893_DISP_OVL0_BLENDOUT_SOUT_SEL,
++		    BIT(0), MT6893_OVL0_BLENDOUT_TO_TOVL0_OUT1),
++	MMSYS_ROUTE(OVL, 0, RDMA, 0, MT6893_DISP_TOVL0_OUT1_SEL_IN,
++		    BIT(0), MT6893_TOVL0_OUT1_FROM_OVL0_BLENDOUT),
++	MMSYS_ROUTE(OVL, 0, RDMA, 0, MT6893_DISP_TOVL0_OUT1_MOUT_EN,
++		    MT6893_TOVL0_OUT1_TO_RDMA0, MT6893_TOVL0_OUT1_TO_RDMA0),
++	MMSYS_ROUTE(OVL, 0, RDMA, 0, MT6893_DISP_RDMA0_SEL_IN, BIT(0), 0),
++
++	MMSYS_ROUTE(RDMA, 0, COLOR, 0, MT6893_DISP_RDMA0_SOUT_SEL, BIT(0), 0),
++	MMSYS_ROUTE(RDMA, 0, COLOR, 0, MT6893_DISP_RDMA0_RSZ0_SEL_IN, BIT(0), 0),
++	MMSYS_ROUTE(RDMA, 0, COLOR, 0, MT6893_DISP_RDMA0_RSZ0_SOUT_SEL,
++		    GENMASK(1, 0), MT6893_RDMA0_RSZ0_SOUT_TO_COLOR0),
++
++	MMSYS_ROUTE(COLOR, 0, CCORR, , MT6893_DISP_COLOR0_OUT_SEL_IN, BIT(0), 0),
++
++	/*
++	 * Between CCORR and AAL0 the pixels pass through MDP_AAL4, where the vendor does
++	 * its local contrast.  That is the reset state of the two switches (0xeb4, 0x650),
++	 * and the bootloader sets MDP_AAL4 to pass them on.  They stay that way.
++	 */
++
++	MMSYS_ROUTE(DITHER, 0, DSI, 0, MT6893_DISP_DITHER0_MOUT_EN,
++		    MT6893_DITHER0_TO_DSI0 | MT6893_DITHER0_TO_PQ0_SOUT,
++		    MT6893_DITHER0_TO_DSI0),
++	MMSYS_ROUTE(DITHER, 0, DSI, 0, MT6893_DISP_DSI0_DSC_WRAP_SOUT_SEL, BIT(0), 0),
++	MMSYS_ROUTE(DITHER, 0, DSI, 0, MT6893_DSI0_SEL_IN,
++		    GENMASK(1, 0), MT6893_DSI0_FROM_DITHER0),
++
++	MMSYS_ROUTE(DITHER, 0, DSC, 0, MT6893_DISP_DITHER0_MOUT_EN,
++		    MT6893_DITHER0_TO_DSI0 | MT6893_DITHER0_TO_PQ0_SOUT,
++		    MT6893_DITHER0_TO_PQ0_SOUT),
++	MMSYS_ROUTE(DITHER, 0, DSC, 0, MT6893_DISP_PQ0_SOUT_SEL,
++		    BIT(0), MT6893_PQ0_TO_MERGE0),
++	MMSYS_ROUTE(DITHER, 0, DSC, 0, MT6893_DISP_RDMA4_PQ0_MERGE0_SEL_IN,
++		    BIT(0), MT6893_MERGE0_FROM_PQ0),
++	MMSYS_ROUTE(DITHER, 0, DSC, 0, MT6893_DISP_DSI0_DSC_WRAP_SOUT_SEL,
++		    BIT(0), MT6893_DSI0_DSC_WRAP_TO_DSC_WRAP0),
++
++	MMSYS_ROUTE(DSC, 0, DSI, 0, MT6893_DISP_DSC_WRAP_SOUT_SEL, BIT(0), 0),
++	MMSYS_ROUTE(DSC, 0, DSI, 0, MT6893_DSI0_SEL_IN,
++		    GENMASK(1, 0), MT6893_DSI0_FROM_DSC_WRAP0),
++};
++
++#endif /* __SOC_MEDIATEK_MT6893_MMSYS_H */
+diff --git a/drivers/soc/mediatek/mtk-mmsys.c b/drivers/soc/mediatek/mtk-mmsys.c
+index 2f3e0778b..eea178639 100644
+--- a/drivers/soc/mediatek/mtk-mmsys.c
++++ b/drivers/soc/mediatek/mtk-mmsys.c
+@@ -14,6 +14,7 @@
+ #include <linux/soc/mediatek/mtk-mmsys.h>
+ 
+ #include "mtk-mmsys.h"
++#include "mt6893-mmsys.h"
+ #include "mt8167-mmsys.h"
+ #include "mt8173-mmsys.h"
+ #include "mt8183-mmsys.h"
+@@ -53,6 +54,13 @@ static const struct mtk_mmsys_driver_data mt6797_mmsys_driver_data = {
+ 	.clk_driver = "clk-mt6797-mm",
+ };
+ 
++static const struct mtk_mmsys_driver_data mt6893_mmsys_driver_data = {
++	.clk_driver = "clk-mt6893-mm",
++	.routes = mmsys_mt6893_routing_table,
++	.num_routes = ARRAY_SIZE(mmsys_mt6893_routing_table),
++	.frame_trig = MT6893_MMSYS_FRAME_TRIG,
++};
++
+ static const struct mtk_mmsys_driver_data mt8167_mmsys_driver_data = {
+ 	.clk_driver = "clk-mt8167-mm",
+ 	.routes = mt8167_mmsys_routing_table,
+@@ -215,6 +223,21 @@ void mtk_mmsys_ddp_disconnect(struct device *dev,
+ }
+ EXPORT_SYMBOL_GPL(mtk_mmsys_ddp_disconnect);
+ 
++/**
++ * mtk_mmsys_frame_trigger - Let the path take one frame for a command mode panel
++ * @dev: MMSYS device
++ *
++ * Call it after the display mutex is enabled and before the output starts.
++ */
++void mtk_mmsys_frame_trigger(struct device *dev)
++{
++	struct mtk_mmsys *mmsys = dev_get_drvdata(dev);
++
++	if (mmsys->data->frame_trig)
++		mtk_mmsys_update_bits(mmsys, mmsys->data->frame_trig, BIT(0), BIT(0), NULL);
++}
++EXPORT_SYMBOL_GPL(mtk_mmsys_frame_trigger);
++
+ void mtk_mmsys_merge_async_config(struct device *dev, int idx, int width, int height,
+ 				  struct cmdq_pkt *cmdq_pkt)
+ {
+@@ -463,6 +486,7 @@ static const struct of_device_id of_match_mtk_mmsys[] = {
+ 	{ .compatible = "mediatek,mt6779-mmsys", .data = &mt6779_mmsys_driver_data },
+ 	{ .compatible = "mediatek,mt6795-mmsys", .data = &mt6795_mmsys_driver_data },
+ 	{ .compatible = "mediatek,mt6797-mmsys", .data = &mt6797_mmsys_driver_data },
++	{ .compatible = "mediatek,mt6893-mmsys", .data = &mt6893_mmsys_driver_data },
+ 	{ .compatible = "mediatek,mt8167-mmsys", .data = &mt8167_mmsys_driver_data },
+ 	{ .compatible = "mediatek,mt8173-mmsys", .data = &mt8173_mmsys_driver_data },
+ 	{ .compatible = "mediatek,mt8183-mmsys", .data = &mt8183_mmsys_driver_data },
+diff --git a/drivers/soc/mediatek/mtk-mmsys.h b/drivers/soc/mediatek/mtk-mmsys.h
+index c51a5e334..b97f2e5fc 100644
+--- a/drivers/soc/mediatek/mtk-mmsys.h
++++ b/drivers/soc/mediatek/mtk-mmsys.h
+@@ -132,6 +132,7 @@ struct mtk_mmsys_routes {
+  *             Please notice that this value has to be set to 1 (minimum) if
+  *             ETHDR is bypassed, otherwise MIXER could wait too long and causing
+  *             underflow.
++ * @frame_trig: Register that starts one frame for a command mode panel, 0 if none.
+  *
+  * Each MMSYS (multi-media system) may have different settings, they may use
+  * different clock sources, mux settings, reset control ...etc., and these
+@@ -146,6 +147,7 @@ struct mtk_mmsys_driver_data {
+ 	const u32 num_resets;
+ 	const bool is_vppsys;
+ 	const u8 vsync_len;
++	const u16 frame_trig;
+ };
+ 
+ /*
+diff --git a/drivers/soc/mediatek/mtk-mutex.c b/drivers/soc/mediatek/mtk-mutex.c
+index eb5d381ff..99000d6b7 100644
+--- a/drivers/soc/mediatek/mtk-mutex.c
++++ b/drivers/soc/mediatek/mtk-mutex.c
+@@ -79,6 +79,19 @@
+ #define MT8167_MUTEX_MOD_DISP_DITHER		15
+ #define MT8167_MUTEX_MOD_DISP_UFOE		16
+ 
++#define MT6893_MUTEX_MOD_DISP_OVL0		0
++#define MT6893_MUTEX_MOD_DISP_OVL0_2L		1
++#define MT6893_MUTEX_MOD_DISP_RDMA0		2
++#define MT6893_MUTEX_MOD_DISP_WDMA0		3
++#define MT6893_MUTEX_MOD_DISP_COLOR0		4
++#define MT6893_MUTEX_MOD_DISP_CCORR0		5
++#define MT6893_MUTEX_MOD_DISP_AAL0		6
++#define MT6893_MUTEX_MOD_DISP_GAMMA0		7
++#define MT6893_MUTEX_MOD_DISP_DITHER0		8
++#define MT6893_MUTEX_MOD_DISP_PWM0		11
++#define MT6893_MUTEX_MOD_DISP_POSTMASK0		25
++#define MT6893_MUTEX_MOD_DISP_DSC_WRAP0		29
++
+ #define MT8192_MUTEX_MOD_DISP_OVL0		0
+ #define MT8192_MUTEX_MOD_DISP_OVL0_2L		1
+ #define MT8192_MUTEX_MOD_DISP_RDMA0		2
+@@ -397,6 +410,21 @@ static const u8 mt2712_mutex_mod[DDP_COMPONENT_ID_MAX] = {
+ 	[DDP_COMPONENT_WDMA1] = MT2712_MUTEX_MOD_DISP_WDMA1,
+ };
+ 
++static const u8 mt6893_mutex_mod[DDP_COMPONENT_ID_MAX] = {
++	[DDP_COMPONENT_AAL0] = MT6893_MUTEX_MOD_DISP_AAL0,
++	[DDP_COMPONENT_CCORR] = MT6893_MUTEX_MOD_DISP_CCORR0,
++	[DDP_COMPONENT_COLOR0] = MT6893_MUTEX_MOD_DISP_COLOR0,
++	[DDP_COMPONENT_DITHER0] = MT6893_MUTEX_MOD_DISP_DITHER0,
++	[DDP_COMPONENT_DSC0] = MT6893_MUTEX_MOD_DISP_DSC_WRAP0,
++	[DDP_COMPONENT_GAMMA] = MT6893_MUTEX_MOD_DISP_GAMMA0,
++	[DDP_COMPONENT_OVL0] = MT6893_MUTEX_MOD_DISP_OVL0,
++	[DDP_COMPONENT_OVL_2L0] = MT6893_MUTEX_MOD_DISP_OVL0_2L,
++	[DDP_COMPONENT_POSTMASK0] = MT6893_MUTEX_MOD_DISP_POSTMASK0,
++	[DDP_COMPONENT_PWM0] = MT6893_MUTEX_MOD_DISP_PWM0,
++	[DDP_COMPONENT_RDMA0] = MT6893_MUTEX_MOD_DISP_RDMA0,
++	[DDP_COMPONENT_WDMA0] = MT6893_MUTEX_MOD_DISP_WDMA0,
++};
++
+ static const u8 mt8167_mutex_mod[DDP_COMPONENT_ID_MAX] = {
+ 	[DDP_COMPONENT_AAL0] = MT8167_MUTEX_MOD_DISP_AAL,
+ 	[DDP_COMPONENT_CCORR] = MT8167_MUTEX_MOD_DISP_CCORR,
+@@ -754,6 +782,14 @@ static const struct mtk_mutex_data mt6795_mutex_driver_data = {
+ 	.mutex_sof_reg = MT2701_MUTEX0_SOF0,
+ };
+ 
++static const struct mtk_mutex_data mt6893_mutex_driver_data = {
++	.mutex_mod = mt6893_mutex_mod,
++	.mutex_sof = mt8183_mutex_sof,
++	.mutex_mod_reg = MT8183_MUTEX0_MOD0,
++	.mutex_mod1_reg = MT8183_MUTEX0_MOD1,
++	.mutex_sof_reg = MT8183_MUTEX0_SOF0,
++};
++
+ static const struct mtk_mutex_data mt8167_mutex_driver_data = {
+ 	.mutex_mod = mt8167_mutex_mod,
+ 	.mutex_sof = mt8167_mutex_sof,
+@@ -1134,6 +1170,7 @@ static const struct of_device_id mutex_driver_dt_match[] = {
+ 	{ .compatible = "mediatek,mt2701-disp-mutex", .data = &mt2701_mutex_driver_data },
+ 	{ .compatible = "mediatek,mt2712-disp-mutex", .data = &mt2712_mutex_driver_data },
+ 	{ .compatible = "mediatek,mt6795-disp-mutex", .data = &mt6795_mutex_driver_data },
++	{ .compatible = "mediatek,mt6893-disp-mutex", .data = &mt6893_mutex_driver_data },
+ 	{ .compatible = "mediatek,mt8167-disp-mutex", .data = &mt8167_mutex_driver_data },
+ 	{ .compatible = "mediatek,mt8173-disp-mutex", .data = &mt8173_mutex_driver_data },
+ 	{ .compatible = "mediatek,mt8183-disp-mutex", .data = &mt8183_mutex_driver_data },
+diff --git a/include/linux/soc/mediatek/mtk-mmsys.h b/include/linux/soc/mediatek/mtk-mmsys.h
+index 4885b065b..ad9c7ca63 100644
+--- a/include/linux/soc/mediatek/mtk-mmsys.h
++++ b/include/linux/soc/mediatek/mtk-mmsys.h
+@@ -92,6 +92,8 @@ void mtk_mmsys_ddp_disconnect(struct device *dev,
+ 			      enum mtk_ddp_comp_id cur,
+ 			      enum mtk_ddp_comp_id next);
+ 
++void mtk_mmsys_frame_trigger(struct device *dev);
++
+ void mtk_mmsys_ddp_dpi_fmt_config(struct device *dev, u32 val);
+ 
+ void mtk_mmsys_merge_async_config(struct device *dev, int idx, int width,
+-- 
+2.43.0
+

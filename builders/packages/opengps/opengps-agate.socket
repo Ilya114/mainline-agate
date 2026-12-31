@@ -1,0 +1,12 @@
+[Unit]
+Description=GPS for GeoClue
+ConditionPathExists=/var/lib/opengps-agate/l1.bin
+
+[Socket]
+ListenStream=/run/opengps-agate/nmea.sock
+SocketUser=geoclue
+SocketMode=0600
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

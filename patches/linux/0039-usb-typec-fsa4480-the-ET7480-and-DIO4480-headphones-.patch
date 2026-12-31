@@ -1,0 +1,229 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 31 Dec 2026 18:45:18 +0200
+Subject: [PATCH] usb: typec: fsa4480: the ET7480 and DIO4480, headphones
+ through extcon
+
+The switch at the USB port of the Xiaomi 11T.  Delays and order from the vendor kernel.  Its
+detection tells headphones from a headset, so no other jack detection is needed.
+---
+ drivers/usb/typec/mux/fsa4480.c | 130 +++++++++++++++++++++++++++++++-
+ 1 file changed, 128 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/usb/typec/mux/fsa4480.c b/drivers/usb/typec/mux/fsa4480.c
+index bea0c1dee..b9ad6afd7 100644
+--- a/drivers/usb/typec/mux/fsa4480.c
++++ b/drivers/usb/typec/mux/fsa4480.c
+@@ -5,14 +5,17 @@
+  */
+ 
+ #include <linux/bits.h>
++#include <linux/extcon-provider.h>
+ #include <linux/i2c.h>
+ #include <linux/kernel.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
++#include <linux/property.h>
+ #include <linux/regmap.h>
+ #include <linux/usb/typec_dp.h>
+ #include <linux/usb/typec_mux.h>
+ #include <linux/regulator/consumer.h>
++#include <linux/workqueue.h>
+ 
+ #define FSA4480_DEVICE_ID	0x00
+  #define FSA4480_DEVICE_ID_VENDOR_ID	GENMASK(7, 6)
+@@ -31,6 +34,8 @@
+ #define FSA4480_DELAY_L_SENSE	0x0f
+ #define FSA4480_DELAY_L_AGND	0x10
+ #define FSA4480_FUNCTION_ENABLE	0x12
++#define FSA4480_JACK_STATUS	0x17
++#define FSA4480_DETECTION_INT	0x18
+ #define FSA4480_RESET		0x1e
+ #define FSA4480_MAX_REGISTER	0x1f
+ 
+@@ -49,6 +54,14 @@
+ 
+ #define FSA4480_ENABLE_AUTO_JACK_DETECT	BIT(0)
+ 
++/* What the detection of the ET7480 and the DIO4480 found: the poles of the plug. */
++#define ET7480_JACK_NONE	BIT(0)
++#define ET7480_JACK_3_POLE	BIT(1)
++#define ET7480_JACK_4_POLE	GENMASK(3, 2)
++#define ET7480_DETECTION_DONE	BIT(2)
++#define ET7480_FUNCTION_DEFAULT	0x48
++#define DIO4480_ID		0xf1
++
+ struct fsa4480 {
+ 	struct i2c_client *client;
+ 
+@@ -66,6 +79,16 @@ struct fsa4480 {
+ 
+ 	u8 cur_enable;
+ 	bool swap_sbu_lanes;
++
++	/* ET7480 and DIO4480: say what is plugged in */
++	bool etek;
++	bool dio4480;
++	struct delayed_work jack_work;
++	struct extcon_dev *edev;
++};
++
++static const unsigned int et7480_cables[] = {
++	EXTCON_JACK_HEADPHONE, EXTCON_JACK_MICROPHONE, EXTCON_NONE
+ };
+ 
+ static const struct regmap_config fsa4480_regmap_config = {
+@@ -76,12 +99,95 @@ static const struct regmap_config fsa4480_regmap_config = {
+ 	.disable_locking = true,
+ };
+ 
++/*
++ * The ET7480, or the DIO4480 in its place, in the order and with the delays of the vendor
++ * kernel of the Xiaomi 11T.  Debug accessories have USB.
++ */
++static int et7480_set(struct fsa4480 *fsa)
++{
++	bool audio = !fsa->svid && fsa->mode == TYPEC_MODE_AUDIO;
++	u8 enable = FSA4480_ENABLE_DEVICE | FSA4480_ENABLE_USB, sel = FSA4480_SEL_USB;
++
++	/* it is there already: do not interrupt USB */
++	if (!audio && fsa->cur_enable == enable)
++		return 0;
++
++	if (fsa->dio4480) {
++		regmap_write(fsa->regmap, FSA4480_RESET, 0x01);
++		usleep_range(1000, 1500);
++	} else if (!audio) {
++		regmap_write(fsa->regmap, FSA4480_FUNCTION_ENABLE, ET7480_FUNCTION_DEFAULT);
++	}
++
++	if (audio) {
++		enable |= FSA4480_ENABLE_SENSE | FSA4480_ENABLE_MIC | FSA4480_ENABLE_AGND;
++		sel = 0;
++	}
++
++	/* the DIO4480 connects the contacts after its detection only */
++	if (!audio || !fsa->dio4480) {
++		regmap_write(fsa->regmap, FSA4480_SWITCH_ENABLE, FSA4480_ENABLE_DEVICE);
++		regmap_write(fsa->regmap, FSA4480_SWITCH_SELECT, sel);
++		usleep_range(50, 100);
++		regmap_write(fsa->regmap, FSA4480_SWITCH_ENABLE, enable);
++	}
++	fsa->cur_enable = enable;
++
++	if (audio)
++		regmap_write(fsa->regmap, FSA4480_FUNCTION_ENABLE,
++			     ET7480_FUNCTION_DEFAULT | FSA4480_ENABLE_AUTO_JACK_DETECT);
++	/* also when something is unplugged: the work tells the sound card */
++	mod_delayed_work(system_wq, &fsa->jack_work,
++			 msecs_to_jiffies(!audio ? 0 : fsa->dio4480 ? 1000 : 200));
++
++	return 0;
++}
++
++static void et7480_jack_work(struct work_struct *work)
++{
++	struct fsa4480 *fsa = container_of(work, struct fsa4480, jack_work.work);
++	unsigned int done = 0, jack = 0, val;
++	bool audio;
++
++	scoped_guard(mutex, &fsa->lock) {
++		audio = !fsa->svid && fsa->mode == TYPEC_MODE_AUDIO;
++		if (!audio)
++			break;
++
++		regmap_read(fsa->regmap, FSA4480_DETECTION_INT, &done);
++		regmap_read(fsa->regmap, FSA4480_JACK_STATUS, &jack);
++		if (fsa->dio4480 && jack == ET7480_JACK_NONE) {
++			regmap_write(fsa->regmap, FSA4480_RESET, 0x01);
++			usleep_range(1000, 1500);
++			regmap_write(fsa->regmap, FSA4480_SWITCH_SELECT, 0);
++			regmap_write(fsa->regmap, FSA4480_SWITCH_ENABLE, fsa->cur_enable);
++		} else if (!fsa->dio4480 && (done & ET7480_DETECTION_DONE) &&
++			   (jack & ET7480_JACK_3_POLE)) {
++			regmap_read(fsa->regmap, FSA4480_SWITCH_SELECT, &val);
++			regmap_write(fsa->regmap, FSA4480_SWITCH_SELECT, val & ~FSA4480_SEL_MIC);
++			usleep_range(50, 100);
++			regmap_read(fsa->regmap, FSA4480_SWITCH_ENABLE, &val);
++			regmap_write(fsa->regmap, FSA4480_SWITCH_ENABLE,
++				     val | FSA4480_ENABLE_MIC);
++		}
++		dev_info(&fsa->client->dev, "audio adapter: status %#x, detection %#x\n",
++			 jack, done);
++	}
++
++	extcon_set_state_sync(fsa->edev, EXTCON_JACK_MICROPHONE,
++			      audio && (jack & ET7480_JACK_4_POLE));
++	extcon_set_state_sync(fsa->edev, EXTCON_JACK_HEADPHONE, audio);
++}
++
+ static int fsa4480_set(struct fsa4480 *fsa)
+ {
+ 	bool reverse = (fsa->orientation == TYPEC_ORIENTATION_REVERSE);
+ 	u8 enable = FSA4480_ENABLE_DEVICE;
+ 	u8 sel = 0;
+ 
++	if (fsa->etek)
++		return et7480_set(fsa);
++
+ 	if (fsa->swap_sbu_lanes)
+ 		reverse = !reverse;
+ 
+@@ -278,10 +384,27 @@ static int fsa4480_probe(struct i2c_client *client)
+ 	if (ret && ret != -ENODEV)
+ 		return dev_err_probe(dev, ret, "Failed to get regulator\n");
+ 
++	fsa->etek = device_is_compatible(dev, "etek,et7480");
+ 	ret = regmap_read(fsa->regmap, FSA4480_DEVICE_ID, &val);
+-	if (ret)
++	if (ret && !fsa->etek)
+ 		return dev_err_probe(dev, -ENODEV, "FSA4480 not found\n");
+ 
++	if (fsa->etek) {
++		/* The port and the sound card wait for this driver: go on without the chip. */
++		if (ret)
++			dev_err(dev, "no answer (%d), no analog headphones\n", ret);
++		fsa->dio4480 = val == DIO4480_ID;
++		dev_info(dev, "%s, id %#x\n", fsa->dio4480 ? "DIO4480" : "ET7480", val);
++
++		INIT_DELAYED_WORK(&fsa->jack_work, et7480_jack_work);
++		fsa->edev = devm_extcon_dev_allocate(dev, et7480_cables);
++		if (IS_ERR(fsa->edev))
++			return PTR_ERR(fsa->edev);
++		ret = devm_extcon_dev_register(dev, fsa->edev);
++		if (ret)
++			return dev_err_probe(dev, ret, "no extcon device\n");
++	}
++
+ 	dev_dbg(dev, "Found FSA4480 v%lu.%lu (Vendor ID = %lu)\n",
+ 		FIELD_GET(FSA4480_DEVICE_ID_VERSION_ID, val),
+ 		FIELD_GET(FSA4480_DEVICE_ID_REV_ID, val),
+@@ -301,7 +424,7 @@ static int fsa4480_probe(struct i2c_client *client)
+ 	regmap_write(fsa->regmap, FSA4480_DELAY_L_R, 0x00);
+ 	regmap_write(fsa->regmap, FSA4480_DELAY_L_MIC, 0x00);
+ 	regmap_write(fsa->regmap, FSA4480_DELAY_L_SENSE, 0x00);
+-	regmap_write(fsa->regmap, FSA4480_DELAY_L_AGND, 0x09);
++	regmap_write(fsa->regmap, FSA4480_DELAY_L_AGND, fsa->etek ? 0x00 : 0x09);
+ 	regmap_write(fsa->regmap, FSA4480_SWITCH_SELECT, FSA4480_SEL_USB);
+ 	regmap_write(fsa->regmap, FSA4480_SWITCH_ENABLE, fsa->cur_enable);
+ 
+@@ -333,6 +456,8 @@ static void fsa4480_remove(struct i2c_client *client)
+ 
+ 	typec_mux_unregister(fsa->mux);
+ 	typec_switch_unregister(fsa->sw);
++	if (fsa->etek)
++		cancel_delayed_work_sync(&fsa->jack_work);
+ }
+ 
+ static const struct i2c_device_id fsa4480_table[] = {
+@@ -343,6 +468,7 @@ MODULE_DEVICE_TABLE(i2c, fsa4480_table);
+ 
+ static const struct of_device_id fsa4480_of_table[] = {
+ 	{ .compatible = "fcs,fsa4480" },
++	{ .compatible = "etek,et7480" },
+ 	{ }
+ };
+ MODULE_DEVICE_TABLE(of, fsa4480_of_table);
+-- 
+2.43.0
+

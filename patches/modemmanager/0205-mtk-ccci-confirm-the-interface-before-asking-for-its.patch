@@ -1,0 +1,86 @@
+From 64c74af51f3775afc69fb77f5d11efa5b8aa57af Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 30 Dec 2026 20:05:54 +0200
+Subject: [PATCH] mtk-ccci: confirm the interface before asking for its address
+
+The modem of the Xiaomi 11T (MT6893) has no address for AT+EPDN=<aid>,"addr" until
+AT+EIF=<id>,"ifst","up" was sent.  With one interface reported, confirm it first.
+---
+ .../mtk-ccci/mm-broadband-bearer-mtk-ccci.c   | 40 +++++++++++++++++++
+ 1 file changed, 40 insertions(+)
+
+diff --git a/src/plugins/mtk-ccci/mm-broadband-bearer-mtk-ccci.c b/src/plugins/mtk-ccci/mm-broadband-bearer-mtk-ccci.c
+index 021b6fc..a3edc2f 100644
+--- a/src/plugins/mtk-ccci/mm-broadband-bearer-mtk-ccci.c
++++ b/src/plugins/mtk-ccci/mm-broadband-bearer-mtk-ccci.c
+@@ -182,6 +182,8 @@ typedef struct {
+     gchar            *contexts;
+     GArray           *aids;
+     guint             first_aid;
++    /* The only interface reported is confirmed already */
++    gboolean          confirmed;
+     guint             lookups;
+     /* Waiting for one after the reply */
+     guint             ifup_wait_id;
+@@ -676,6 +678,18 @@ confirm_up_ready (MMBaseModem  *modem,
+     connect_step (task);
+ }
+ 
++static void
++confirm_first_ready (MMBaseModem  *modem,
++                     GAsyncResult *res,
++                     GTask        *task)
++{
++    g_autoptr(GError) error = NULL;
++
++    if (!mm_base_modem_at_command_full_finish (modem, res, &error))
++        mm_obj_dbg (g_task_get_source_object (task), "couldn't confirm the interface up: %s", error->message);
++    connect_step (task);
++}
++
+ static void
+ cgcontrdp_ready (MMBaseModem  *modem,
+                  GAsyncResult *res,
+@@ -1119,6 +1133,11 @@ connect_step (GTask *task)
+     }
+ 
+     case CONNECT_STEP_CONFIRM_UP:
++        if (ctx->confirmed) {
++            ctx->step++;
++            connect_step (task);
++            return;
++        }
+         command = g_strdup_printf ("+EIF=%u, \"ifst\", \"up\", %u", ctx->eif_id, ctx->eif_type);
+         mm_base_modem_at_command_full (ctx->modem,
+                                        MM_IFACE_PORT_AT (ctx->primary),
+@@ -1131,6 +1150,27 @@ connect_step (GTask *task)
+         return;
+ 
+     case CONNECT_STEP_CGCONTRDP:
++        /* Some modems (MT6893) tell the address only after that */
++        if (!ctx->confirmed && ctx->ifups->len == 1) {
++            GPtrArray *fields = g_ptr_array_index (ctx->ifups, 0);
++            guint      id = 0;
++            guint      type = 3;
++
++            ctx->confirmed = TRUE;
++            mm_get_uint_from_str (g_ptr_array_index (fields, 0), &id);
++            if (fields->len >= 3)
++                mm_get_uint_from_str (g_ptr_array_index (fields, 2), &type);
++            command = g_strdup_printf ("+EIF=%u, \"ifst\", \"up\", %u", id, type);
++            mm_base_modem_at_command_full (ctx->modem,
++                                           MM_IFACE_PORT_AT (ctx->primary),
++                                           command,
++                                           10,
++                                           FALSE, FALSE,
++                                           g_task_get_cancellable (task),
++                                           (GAsyncReadyCallback) confirm_first_ready,
++                                           task);
++            return;
++        }
+         mm_base_modem_at_command_full (ctx->modem,
+                                        MM_IFACE_PORT_AT (ctx->primary),
+                                        "+CGCONTRDP",
+-- 
+2.43.0
+

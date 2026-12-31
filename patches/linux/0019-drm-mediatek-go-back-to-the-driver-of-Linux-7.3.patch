@@ -1,0 +1,2094 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 28 Dec 2026 13:47:22 +0200
+Subject: [PATCH] drm/mediatek: go back to the driver of Linux 7.3
+
+The chopin tree changed it to keep the picture of the bootloader on the screen: it
+copied frames into the memory of LK and left the hardware alone.  Take the files of
+v7.3 again, so that the support for the MT6893 can be added the normal way.
+---
+ drivers/gpu/drm/mediatek/Kconfig          |   5 -
+ drivers/gpu/drm/mediatek/Makefile         |   6 -
+ drivers/gpu/drm/mediatek/mtk_crtc.c       | 262 +---------------
+ drivers/gpu/drm/mediatek/mtk_disp_dsc.c   | 185 ------------
+ drivers/gpu/drm/mediatek/mtk_disp_ovl.c   |   4 -
+ drivers/gpu/drm/mediatek/mtk_disp_rdma.c  |   7 -
+ drivers/gpu/drm/mediatek/mtk_disp_trace.c | 154 ----------
+ drivers/gpu/drm/mediatek/mtk_disp_trace.h |  15 -
+ drivers/gpu/drm/mediatek/mtk_drm_drv.c    | 349 +---------------------
+ drivers/gpu/drm/mediatek/mtk_drm_drv.h    |   6 -
+ drivers/gpu/drm/mediatek/mtk_dsi.c        | 341 +--------------------
+ drivers/soc/mediatek/mt6893-mmsys.h       | 141 ---------
+ drivers/soc/mediatek/mtk-mmsys.c          |  63 +---
+ drivers/soc/mediatek/mtk-mutex.c          |  79 -----
+ 14 files changed, 23 insertions(+), 1594 deletions(-)
+ delete mode 100644 drivers/gpu/drm/mediatek/mtk_disp_dsc.c
+ delete mode 100644 drivers/gpu/drm/mediatek/mtk_disp_trace.c
+ delete mode 100644 drivers/gpu/drm/mediatek/mtk_disp_trace.h
+ delete mode 100644 drivers/soc/mediatek/mt6893-mmsys.h
+
+diff --git a/drivers/gpu/drm/mediatek/Kconfig b/drivers/gpu/drm/mediatek/Kconfig
+index 74aed0478..ad8c8b823 100644
+--- a/drivers/gpu/drm/mediatek/Kconfig
++++ b/drivers/gpu/drm/mediatek/Kconfig
+@@ -57,8 +57,3 @@ config DRM_MEDIATEK_HDMI_V2
+ 	  This driver can also be built as a module. If so, the HDMIv2
+ 	  module will be called "mtk_hdmi_v2", and the DDCv2 module
+ 	  will be called "mtk_hdmi_ddc_v2".
+-
+-
+-source "drivers/gpu/drm/mediatek/mediatek_v2/Kconfig"
+-
+-source "drivers/gpu/drm/mediatek/mml/Kconfig"
+diff --git a/drivers/gpu/drm/mediatek/Makefile b/drivers/gpu/drm/mediatek/Makefile
+index 16bed74ab..952d29464 100644
+--- a/drivers/gpu/drm/mediatek/Makefile
++++ b/drivers/gpu/drm/mediatek/Makefile
+@@ -1,10 +1,5 @@
+ # SPDX-License-Identifier: GPL-2.0
+ 
+-ifeq (y, $(filter y, $(CONFIG_DRM_MEDIATEK_V2)))
+-obj-$(CONFIG_DRM_MEDIATEK) += mediatek_v2/
+-obj-$(CONFIG_DRM_MEDIATEK) += mml/
+-else
+-
+ mediatek-drm-y := mtk_crtc.o \
+ 		  mtk_ddp_comp.o \
+ 		  mtk_disp_aal.o \
+@@ -33,4 +28,3 @@ obj-$(CONFIG_DRM_MEDIATEK_HDMI_V2) += mtk_hdmi_v2.o
+ obj-$(CONFIG_DRM_MEDIATEK_HDMI_V2) += mtk_hdmi_ddc_v2.o
+ 
+ obj-$(CONFIG_DRM_MEDIATEK_DP) += mtk_dp.o
+-endif
+diff --git a/drivers/gpu/drm/mediatek/mtk_crtc.c b/drivers/gpu/drm/mediatek/mtk_crtc.c
+index f22213796..97e3ff412 100644
+--- a/drivers/gpu/drm/mediatek/mtk_crtc.c
++++ b/drivers/gpu/drm/mediatek/mtk_crtc.c
+@@ -22,9 +22,6 @@
+ 
+ #include "mtk_crtc.h"
+ #include "mtk_ddp_comp.h"
+-#include <drm/drm_framebuffer.h>
+-#include <drm/drm_gem_dma_helper.h>
+-#include "mtk_disp_trace.h"
+ #include "mtk_drm_drv.h"
+ #include "mtk_plane.h"
+ 
+@@ -343,22 +340,6 @@ static void ddp_cmdq_cb(struct mbox_client *cl, void *mssg)
+ 
+ static int mtk_crtc_ddp_hw_init(struct mtk_crtc *mtk_crtc)
+ {
+-	/*
+-	 * Plan A, third step: with the bootloader's picture already on screen
+-	 * (visible through simplefb), programming the DDP path is what turns the
+-	 * panel black - we rewrite MMSYS routes, reconfigure/re-start the path
+-	 * components and rewrite the mutex, none of which match what LK set up
+-	 * (LK composes through OVL0_2L, this path uses OVL0).
+-	 *
+-	 * So in adopt mode we do not touch the DDP at all: the only writes this
+-	 * driver makes are the framebuffer mirror into LK's OVL0_2L layers, so
+-	 * LK's running pipeline scans our framebuffer and nothing else changes.
+-	 */
+-	if (mtk_drm_adopt_lk_display()) {
+-		mtk_disp_trace("crtc hw_init: adopt mode, leaving the bootloader's DDP untouched");
+-		return 0;
+-	}
+-
+ 	struct drm_crtc *crtc = &mtk_crtc->base;
+ 	struct drm_connector *connector;
+ 	struct drm_encoder *encoder;
+@@ -441,29 +422,14 @@ static int mtk_crtc_ddp_hw_init(struct mtk_crtc *mtk_crtc)
+ 
+ 		plane_state = to_mtk_plane_state(plane->state);
+ 
+-		/*
+-		 * Do NOT blank the plane here.
+-		 *
+-		 * drm_atomic_helper_commit_tail() runs commit_planes() before
+-		 * commit_modeset_enables(), so by the time this runs the plane's
+-		 * pending state already carries the framebuffer that is about to
+-		 * be scanned out (address, pitch, format).  Blanking it left the
+-		 * OVL/RDMA layer addresses at zero (register dump: ovl0 +0x0f40
+-		 * = 0, rdma0 +0x0f00 = 0) - and an RDMA fetching from address 0
+-		 * never completes a frame, so it never raises its frame-end
+-		 * interrupt and the commit whose flip-done DRM is waiting for
+-		 * times out ("flip_done timed out" every 10 s), which in turn
+-		 * keeps the next commit - the one that would have programmed the
+-		 * real address - from ever running.  Black panel.
+-		 */
++		/* should not enable layer before crtc enabled */
++		plane_state->pending.enable = false;
+ 		comp = mtk_ddp_comp_for_plane(crtc, plane, &local_layer);
+ 		if (comp)
+ 			mtk_ddp_comp_layer_config(comp, local_layer,
+ 						  plane_state, NULL);
+ 	}
+ 
+-	mtk_drm_log_mmsys_routes(crtc->dev->dev, mtk_crtc->mmsys_dev);
+-
+ 	return 0;
+ 
+ err_mutex_unprepare:
+@@ -516,159 +482,6 @@ static void mtk_crtc_ddp_hw_fini(struct mtk_crtc *mtk_crtc)
+ 	}
+ }
+ 
+-
+-/*
+- * Plan A, second half.  The boot log gives the whole answer:
+- *
+- *   simple-framebuffer 78e0c000.framebuffer: framebuffer at 0x78e0c000
+- *   ... format=a8r8g8b8, mode=1080x2400x32, linelength=4352
+- *   Console: switching to colour dummy device 80x25      <- the screen goes black here
+- *
+- * i.e. LK's picture is scanned out of its framebuffer at 0x78e0c000 (inside the
+- * mblock-19-framebuffer reserved region) through its own DDP/DSI/DSC setup, and
+- * the screen only goes black when DRM's fbdev takes the console away from
+- * simplefb.  Rather than relocating a pipeline we do not control, copy our
+- * framebuffer's pixels into the one LK's pipeline already scans: no DDP, DSI,
+- * DSC or panel register is written at all.
+- */
+-#define MTK_LK_FB_PHYS		0x78e0c000
+-#define MTK_LK_FB_PITCH		4352
+-#define MTK_LK_FB_DST_PITCH	4320
+-#define MTK_LK_FB_W		1080
+-#define MTK_LK_FB_H		2400
+-#define MTK_ADOPT_COPY_MS	100
+-
+-static struct drm_framebuffer *adopt_fb;
+-static void __iomem *lk_fb;
+-static bool adopt_copied_once;
+-static bool adopt_copy_once_done;
+-static u32 adopt_last_sig;
+-static struct delayed_work adopt_copy_work;
+-static bool adopt_copy_started;
+-
+-static void mtk_crtc_adopt_copy_work(struct work_struct *work)
+-{
+-	/*
+-	 * LK left the panel scanning one of the four ~10.4 MB frames inside the
+-	 * mblock-19-framebuffer region (0x77a20000..0x7a1fffff):
+-	 *
+-	 *   0x77a20000 (region start, vendor "framebuffer" node)
+-	 *   0x78416000 (what ovl0 layer 1 held in the register dump)
+-	 *   0x78e0c000 (what LK's log reported last, and what simplefb uses -
+-	 *               i.e. the buffer /dev/fb0 and fbpaint write into)
+-	 *   0x79803000 (one more frame)
+-	 *
+-	 * The user can see simplefb's content on the panel but fbpaint's bars
+-	 * never show, so the scanned frame is one of the others.  Copy the
+-	 * simplefb frame into every other candidate, continuously, starting at
+-	 * bind time - no atomic commit is ever issued in adopt mode (no fbdev
+-	 * client), which is why the previous attempt never ran at all.
+-	 */
+-	static const phys_addr_t cand[] = {
+-		0x77a20000, 0x78416000, 0x79803000,
+-	};
+-	void __iomem *src;
+-	unsigned int y, i;
+-	u32 sig = 0;
+-
+-	src = memremap(MTK_LK_FB_PHYS, MTK_LK_FB_PITCH * MTK_LK_FB_H,
+-		       MEMREMAP_WB);
+-	if (!src)
+-		goto rearm;
+-
+-	/* cheap change detector: sample every 64th row */
+-	for (y = 0; y < MTK_LK_FB_H; y += 64)
+-		sig = sig * 31 + readl(src + y * MTK_LK_FB_PITCH);
+-	if (sig == adopt_last_sig) {
+-		memunmap(src);
+-		goto rearm;
+-	}
+-	adopt_last_sig = sig;
+-
+-	for (i = 0; i < ARRAY_SIZE(cand); i++) {
+-		void __iomem *dst = memremap(cand[i],
+-					     MTK_LK_FB_PITCH * MTK_LK_FB_H,
+-					     MEMREMAP_WC);
+-
+-		if (!dst)
+-			continue;
+-
+-		/*
+-		 * The frames LK's pipeline scans use pitch = width * 4 = 4320
+-		 * (the vendor's mtk_crtc_fill_fb_para() does exactly that),
+-		 * while simplefb's buffer - its own declared linelength - has
+-		 * 4352 (1080 rounded up to 32 pixels, times 4).  Copying with the
+-		 * source's pitch into a 4320-stride frame shifts every row by 8
+-		 * pixels, which is precisely the diagonal hatching the panel
+-		 * showed once the mirror started working.  Compact the rows.
+-		 */
+-		for (y = 0; y < MTK_LK_FB_H; y++)
+-			memcpy(dst + y * MTK_LK_FB_DST_PITCH,
+-			       src + y * MTK_LK_FB_PITCH,
+-			       MTK_LK_FB_W * 4);
+-		wmb();
+-		memunmap(dst);
+-
+-		if (!adopt_copied_once)
+-			mtk_disp_trace("copy: simplefb frame (4352) -> 0x%llx (4320) done",
+-				       (unsigned long long)cand[i]);
+-	}
+-	memunmap(src);
+-	if (!adopt_copied_once)
+-		adopt_copied_once = true;
+-
+-rearm:
+-	/*
+-	 * Copy once, then stop.  Re-copying the 10 MB frame every 100 ms while the
+-	 * display engine scans the very same memory makes it read a mix of old and
+-	 * new pixels, which is the salt-and-pepper tearing the panel showed.  A
+-	 * stable single copy both removes that and proves the mirror: whatever the
+-	 * panel then displays is our framebuffer's content at bind time.  Making
+-	 * updates live is the job of owning the pipeline (set the layer address
+-	 * once and let fbcon draw straight into it), not of memcpy racing the
+-	 * scan-out.
+-	 */
+-	/*
+-	 * Keep the mirror alive but skip the copy when the source did not
+-	 * change: re-copying 10 MB while the display scans the same memory
+-	 * tears, and copying only on change keeps updates within 100 ms while
+-	 * leaving the panel alone the rest of the time.
+-	 */
+-	schedule_delayed_work(&adopt_copy_work, msecs_to_jiffies(MTK_ADOPT_COPY_MS));
+-}
+-
+-/* adopt mode issues no commit, so start the mirror at bind time instead */
+-void mtk_crtc_adopt_start_copy(void)
+-{
+-	if (!adopt_copy_started) {
+-		adopt_copy_started = true;
+-		INIT_DELAYED_WORK(&adopt_copy_work, mtk_crtc_adopt_copy_work);
+-		schedule_delayed_work(&adopt_copy_work,
+-				      msecs_to_jiffies(MTK_ADOPT_COPY_MS));
+-		pr_info("mtk-drm: adopt mode: mirroring simplefb into LK's other frames\n");
+-	}
+-}
+-
+-
+-
+-static void mtk_crtc_mirror_fb_to_lk_ovl(struct mtk_crtc *mtk_crtc)
+-{
+-	struct drm_plane *plane = &mtk_crtc->planes[0];
+-
+-	if (!plane->state || !plane->state->fb)
+-		return;
+-
+-	adopt_fb = plane->state->fb;
+-
+-	if (!adopt_copy_started) {
+-		adopt_copy_started = true;
+-		INIT_DELAYED_WORK(&adopt_copy_work, mtk_crtc_adopt_copy_work);
+-		schedule_delayed_work(&adopt_copy_work, msecs_to_jiffies(MTK_ADOPT_COPY_MS));
+-		mtk_disp_trace("adopt: copying our fb into LK's framebuffer at 0x%x (pitch %u)",
+-			       MTK_LK_FB_PHYS, MTK_LK_FB_PITCH);
+-	}
+-}
+-
+ static void mtk_crtc_ddp_config(struct drm_crtc *crtc,
+ 				struct cmdq_pkt *cmdq_handle)
+ {
+@@ -705,12 +518,6 @@ static void mtk_crtc_ddp_config(struct drm_crtc *crtc,
+ 
+ 			comp = mtk_ddp_comp_for_plane(crtc, plane, &local_layer);
+ 
+-			mtk_disp_trace("crtc plane %u comp %u: addr=0x%llx pitch=%u en=%d fmt=0x%x",
+-				       i, local_layer,
+-				       (unsigned long long)plane_state->pending.addr,
+-				       plane_state->pending.pitch,
+-				       plane_state->pending.enable,
+-				       plane_state->pending.format);
+ 			if (comp)
+ 				mtk_ddp_comp_layer_config(comp, local_layer,
+ 							  plane_state,
+@@ -788,54 +595,10 @@ static void mtk_crtc_update_config(struct mtk_crtc *mtk_crtc, bool needs_vblank)
+ 	if (pending_async_planes)
+ 		mtk_crtc->pending_async_planes = true;
+ 
+-	/*
+-	 * Without shadow registers and without CMDQ this used to fall through and
+-	 * write *nothing*: the layer registers were left to mtk_crtc_ddp_irq(),
+-	 * i.e. to the frame-done interrupt, which cannot arrive before the layers
+-	 * are configured.  Chicken and egg:
+-	 *
+-	 *   plane addr/pitch never programmed (dump: ovl0 +0x0f40 = 0,
+-	 *   rdma0 +0x0f00 = 0) -> the RDMA fetches from address 0 and never
+-	 *   completes a frame -> no frame-done interrupt (RDMA0 counter 0) ->
+-	 *   mtk_crtc_ddp_irq() never runs -> the layers are never programmed and
+-	 *   flip_done is never signalled ("flip_done timed out" every 10 s).
+-	 *
+-	 * Program the layers here instead, exactly like the shadow-register case
+-	 * (and like the IRQ handler does once a frame does complete).  The DDP
+-	 * hardware latches the registers at the next vblank, so this is safe.
+-	 */
+-	{
+-		/*
+-		 * Mirror mtk_crtc_ddp_irq()'s own condition exactly.  The
+-		 * previous attempt at this put the "no CMDQ" half inside
+-		 * #if IS_REACHABLE(CONFIG_MTK_CMDQ), which this build does not
+-		 * set - so the preprocessor deleted it and nothing changed.
+-		 */
+-		bool configure_now;
+-
+-#if IS_REACHABLE(CONFIG_MTK_CMDQ)
+-		configure_now = priv->data->shadow_register ||
+-				!mtk_crtc->cmdq_client.chan;
+-#else
+-		configure_now = true;
+-#endif
+-		/*
+-		 * No mtk_mutex_acquire() here: the IRQ handler does not take it
+-		 * either, and taking it made every attempt fail
+-		 * ("could not acquire mutex 0") because the mutex is already held
+-		 * while the commit runs - leaving the writes unprotected *and*
+-		 * logged as failures.  hw_lock already serialises this against
+-		 * the IRQ path.
+-		 */
+-		/*
+-		 * In adopt mode the only hardware we touch is LK's own OVL0_2L:
+-		 * writing our OVL0 layers as well would clobber the layers the
+-		 * bootloader is displaying through (its layer 1 read 0x78416000).
+-		 */
+-		if (configure_now && !mtk_drm_adopt_lk_display())
+-			mtk_crtc_ddp_config(crtc, NULL);
+-
+-		mtk_crtc_mirror_fb_to_lk_ovl(mtk_crtc);
++	if (priv->data->shadow_register) {
++		mtk_mutex_acquire(mtk_crtc->mutex);
++		mtk_crtc_ddp_config(crtc, NULL);
++		mtk_mutex_release(mtk_crtc->mutex);
+ 	}
+ #if IS_REACHABLE(CONFIG_MTK_CMDQ)
+ 	if (mtk_crtc->cmdq_client.chan) {
+@@ -1042,19 +805,6 @@ static void mtk_crtc_atomic_enable(struct drm_crtc *crtc,
+ static void mtk_crtc_atomic_disable(struct drm_crtc *crtc,
+ 				    struct drm_atomic_commit *state)
+ {
+-	/*
+-	 * Plan A: this driver did not enable the pipeline, so it must not disable
+-	 * it either.  The register dump proved what the teardown does to the
+-	 * bootloader's live DSC setup: ovl0 layer enables 0x1f -> 0x01 (LX's
+-	 * visible layer 1 at 0x78416000 gets switched off), layer 0's address is
+-	 * cleared, the mmsys routes are zeroed and mtk_dsi_poweroff() kills the
+-	 * MIPI TX PLL (mipi_tx0_pll 834 MHz -> 0) - i.e. exactly the black screen.
+-	 */
+-	if (mtk_drm_adopt_lk_display()) {
+-		mtk_disp_trace("crtc disable: adopt mode, leaving the bootloader's display running");
+-		return;
+-	}
+-
+ 	struct mtk_crtc *mtk_crtc = to_mtk_crtc(crtc);
+ 	struct mtk_ddp_comp *comp = mtk_crtc->ddp_comp[0];
+ 	struct drm_device *dev = mtk_crtc->base.dev;
+diff --git a/drivers/gpu/drm/mediatek/mtk_disp_dsc.c b/drivers/gpu/drm/mediatek/mtk_disp_dsc.c
+deleted file mode 100644
+index 5868bc99d..000000000
+--- a/drivers/gpu/drm/mediatek/mtk_disp_dsc.c
++++ /dev/null
+@@ -1,185 +0,0 @@
+-// SPDX-License-Identifier: GPL-2.0-only
+-/*
+- * Copyright (c) 2025 The chopin mainline port
+- *
+- * MediaTek MT6893 display DSC (Display Stream Compression) wrap.
+- *
+- * Every value programmed here was read back from the bootloader's live, working
+- * instance on this very board (see port/DSC-REFERENCE.md): the LK-configured DSC
+- * drives the k10a panel in DSC mode (DSI PSCTRL reads PS_SEL 5, PS_WC 1080,
+- * SIZE_CON width 360 = ps_wc/3) and that is the golden reference we replicate.
+- *
+- * Note two MT6893 specifics that differ from the MT6895 code:
+- *   - ENC_WIDTH (0x3c) is zero here, i.e. unused on this SoC;
+- *   - CFG (0x34) holds 0x22, the vendor's "dsc_cfg == 34" branch, not 0x0828.
+- */
+-
+-#include <linux/clk.h>
+-#include <linux/io.h>
+-#include <linux/module.h>
+-#include <linux/of.h>
+-#include <linux/of_device.h>
+-#include <linux/platform_device.h>
+-#include <linux/pm_runtime.h>
+-
+-
+-#include <drm/drm_print.h>
+-
+-
+-#include "mtk_ddp_comp.h"
+-
+-/* Register offsets, verified against the live instance */
+-#define DSC_CON			0x000
+-#define DSC_CON_EN		BIT(0)
+-#define DSC_CON_BYPASS		BIT(4)
+-#define DSC_CON_UFOE_SEL	BIT(16)
+-#define DSC_PIC_W		0x018
+-#define DSC_PIC_H		0x01c
+-#define DSC_SLICE_W		0x020
+-#define DSC_SLICE_H		0x024
+-#define DSC_CHUNK_SIZE		0x028
+-#define DSC_BUF_SIZE		0x02c
+-#define DSC_MODE		0x030
+-#define DSC_MODE_SLICE_MODE	GENMASK(1, 0)
+-#define DSC_MODE_RGB_SWAP	BIT(2)
+-#define DSC_CFG			0x034
+-#define DSC_PAD			0x038
+-#define DSC_ENC_WIDTH		0x03c
+-#define DSC_OBUF		0x070
+-#define DSC_SHADOW		0x200
+-#define DSC_PPS0		0x080
+-#define DSC_PPS_NR		20
+-
+-/*
+- * Geometry of the k10a panel (and of the same-generation l16 we cross-checked
+- * against): two slices of 540x20, 8 bits per component / 8 bits per pixel.
+- */
+-#define DSC_SLICE_W_VAL		540
+-#define DSC_SLICE_H_VAL		20
+-#define DSC_SLICES		2
+-#define DSC_BPP			8
+-
+-struct mtk_disp_dsc {
+-	struct device *dev;
+-	void __iomem *regs;
+-	struct clk *clk;
+-};
+-
+-static void mtk_dsc_write(void __iomem *regs, u32 off, u32 val)
+-{
+-	writel(val, regs + off);
+-}
+-
+-/*
+- * Program the encoder for @width x @height and hand it @pps (DSC_PPS_NR words,
+- * exactly as the live instance holds them).
+- */
+-static void mtk_dsc_config(struct mtk_disp_dsc *dsc, unsigned int width,
+-			   unsigned int height, const u32 *pps)
+-{
+-	void __iomem *regs = dsc->regs;
+-	unsigned int i;
+-
+-	/* PIC_W = ((width / 3) - 1) << 16 | width  (live: 0x01670438) */
+-	mtk_dsc_write(regs, DSC_PIC_W,
+-		      (((width / 3) - 1) << 16) | width);
+-	/* PIC_H = (height - 1) in both halves (live: 0x095f095f) */
+-	mtk_dsc_write(regs, DSC_PIC_H, ((height - 1) << 16) | (height - 1));
+-	/* SLICE_W = ((slice_w / 3) - 1) << 16 | slice_w  (live: 0x00b3021c) */
+-	mtk_dsc_write(regs, DSC_SLICE_W,
+-		      (((DSC_SLICE_W_VAL / 3) - 1) << 16) | DSC_SLICE_W_VAL);
+-	/* SLICE_H: slice_height - 1 in the low half (live: 0x00770013) */
+-	mtk_dsc_write(regs, DSC_SLICE_H, DSC_SLICE_H_VAL - 1);
+-	/* CHUNK_SIZE = slice width; BUF_SIZE = chunk * slice height */
+-	mtk_dsc_write(regs, DSC_CHUNK_SIZE, DSC_SLICE_W_VAL);
+-	mtk_dsc_write(regs, DSC_BUF_SIZE, DSC_SLICE_W_VAL * DSC_SLICE_H_VAL);
+-	/* MODE: one bit per extra slice (two slices -> 1) */
+-	mtk_dsc_write(regs, DSC_MODE, (DSC_SLICES - 1) & DSC_MODE_SLICE_MODE);
+-	/* CFG: the vendor's dsc_cfg == 34 branch, as read back (0x22) */
+-	mtk_dsc_write(regs, DSC_CFG, 0x22);
+-	mtk_dsc_write(regs, DSC_PAD, 0);
+-	/* ENC_WIDTH is unused on MT6893 (live: 0) */
+-	mtk_dsc_write(regs, DSC_ENC_WIDTH, 0);
+-
+-	for (i = 0; i < DSC_PPS_NR; i++)
+-		mtk_dsc_write(regs, DSC_PPS0 + i * 4, pps[i]);
+-
+-	/* Shadow block: 0x23 in the live instance (ver 2 -> 0x40 handling does
+-	 * not apply here, so take the value verbatim). */
+-	mtk_dsc_write(regs, DSC_SHADOW, 0x23);
+-	mtk_dsc_write(regs, DSC_OBUF, 0x55d);
+-
+-	dev_info(dsc->dev,
+-		 "dsc configured: %ux%u, %u slices of %ux%u, %u bpp\n",
+-		 width, height, DSC_SLICES, DSC_SLICE_W_VAL, DSC_SLICE_H_VAL,
+-		 DSC_BPP);
+-}
+-
+-static void mtk_dsc_start(struct mtk_disp_dsc *dsc)
+-{
+-	u32 con = readl(dsc->regs + DSC_CON);
+-
+-	writel(con | DSC_CON_EN, dsc->regs + DSC_CON);
+-	dev_dbg(dsc->dev, "dsc CON=0x%08x\n", readl(dsc->regs + DSC_CON));
+-}
+-
+-static void mtk_dsc_stop(struct mtk_disp_dsc *dsc)
+-{
+-	u32 con = readl(dsc->regs + DSC_CON);
+-
+-	writel(con & ~DSC_CON_EN, dsc->regs + DSC_CON);
+-}
+-
+-static int mtk_disp_dsc_probe(struct platform_device *pdev)
+-{
+-	struct mtk_disp_dsc *dsc;
+-	int ret;
+-
+-	dsc = devm_kzalloc(&pdev->dev, sizeof(*dsc), GFP_KERNEL);
+-	if (!dsc)
+-		return -ENOMEM;
+-
+-	dsc->dev = &pdev->dev;
+-	dsc->regs = devm_platform_ioremap_resource(pdev, 0);
+-	if (IS_ERR(dsc->regs))
+-		return dev_err_probe(dsc->dev, PTR_ERR(dsc->regs),
+-				     "cannot map DSC registers\n");
+-
+-	dsc->clk = devm_clk_get(dsc->dev, NULL);
+-	if (IS_ERR(dsc->clk))
+-		return dev_err_probe(dsc->dev, PTR_ERR(dsc->clk),
+-				     "cannot get DSC clock\n");
+-
+-	ret = clk_prepare_enable(dsc->clk);
+-	if (ret)
+-		return dev_err_probe(dsc->dev, ret, "cannot enable DSC clock\n");
+-
+-	platform_set_drvdata(pdev, dsc);
+-	pm_runtime_enable(dsc->dev);
+-
+-	dev_info(dsc->dev, "probed: regs mapped, clock enabled\n");
+-	return 0;
+-}
+-
+-static void mtk_disp_dsc_remove(struct platform_device *pdev)
+-{
+-	struct mtk_disp_dsc *dsc = platform_get_drvdata(pdev);
+-
+-	pm_runtime_disable(dsc->dev);
+-	clk_disable_unprepare(dsc->clk);
+-}
+-
+-static const struct of_device_id mtk_disp_dsc_driver_dt_match[] = {
+-	{ .compatible = "mediatek,mt6893-disp-dsc" },
+-	{ /* sentinel */ }
+-};
+-MODULE_DEVICE_TABLE(of, mtk_disp_dsc_driver_dt_match);
+-
+-struct platform_driver mtk_disp_dsc_driver = {
+-	.probe = mtk_disp_dsc_probe,
+-	.remove = mtk_disp_dsc_remove,
+-	.driver = {
+-		.name = "mediatek-disp-dsc",
+-		.of_match_table = mtk_disp_dsc_driver_dt_match,
+-	},
+-};
+diff --git a/drivers/gpu/drm/mediatek/mtk_disp_ovl.c b/drivers/gpu/drm/mediatek/mtk_disp_ovl.c
+index 945d0bd09..97a899e4b 100644
+--- a/drivers/gpu/drm/mediatek/mtk_disp_ovl.c
++++ b/drivers/gpu/drm/mediatek/mtk_disp_ovl.c
+@@ -269,10 +269,6 @@ void mtk_ovl_start(struct device *dev)
+ 		writel_relaxed(reg, ovl->regs + DISP_REG_OVL_DATAPATH_CON);
+ 	}
+ 	writel_relaxed(0x1, ovl->regs + DISP_REG_OVL_EN);
+-
+-	dev_info(dev, "ovl started: EN=%x DATAPATH_CON=%x\n",
+-		 readl(ovl->regs + DISP_REG_OVL_EN),
+-		 readl(ovl->regs + DISP_REG_OVL_DATAPATH_CON));
+ }
+ 
+ void mtk_ovl_stop(struct device *dev)
+diff --git a/drivers/gpu/drm/mediatek/mtk_disp_rdma.c b/drivers/gpu/drm/mediatek/mtk_disp_rdma.c
+index d4e1cdfc4..c9d41d75e 100644
+--- a/drivers/gpu/drm/mediatek/mtk_disp_rdma.c
++++ b/drivers/gpu/drm/mediatek/mtk_disp_rdma.c
+@@ -172,15 +172,8 @@ void mtk_rdma_clk_disable(struct device *dev)
+ 
+ void mtk_rdma_start(struct device *dev)
+ {
+-	struct mtk_disp_rdma *rdma = dev_get_drvdata(dev);
+-
+ 	rdma_update_bits(dev, DISP_REG_RDMA_GLOBAL_CON, RDMA_ENGINE_EN,
+ 			 RDMA_ENGINE_EN);
+-
+-	dev_info(dev, "rdma started: GLOBAL_CON=%x SIZE0=%x SIZE1=%x\n",
+-		 readl(rdma->regs + DISP_REG_RDMA_GLOBAL_CON),
+-		 readl(rdma->regs + DISP_REG_RDMA_SIZE_CON_0),
+-		 readl(rdma->regs + DISP_REG_RDMA_SIZE_CON_1));
+ }
+ 
+ void mtk_rdma_stop(struct device *dev)
+diff --git a/drivers/gpu/drm/mediatek/mtk_disp_trace.c b/drivers/gpu/drm/mediatek/mtk_disp_trace.c
+deleted file mode 100644
+index 3bb827770..000000000
+--- a/drivers/gpu/drm/mediatek/mtk_disp_trace.c
++++ /dev/null
+@@ -1,154 +0,0 @@
+-// SPDX-License-Identifier: GPL-2.0-only
+-/*
+- * MediaTek display bring-up trace buffer.
+- *
+- * The MT6893 (chopin) port hangs inside the DSI/panel bring-up path, and dmesg
+- * is not a reliable channel there: the transfer traces we added as dev_info()
+- * never appeared even though printk itself kept working (the shell's sampler
+- * logged a heartbeat at the same time), and the tasks dump showed workers
+- * stuck in D state in __flush_work / drm_client_dev_hotplug.  Anything that
+- * has to take a lock to be observed can be the thing that is deadlocked.
+- *
+- * So this is deliberately dumb and lock-free: a small fixed ring in memory
+- * that a caller appends to with a trylock (never blocking, never allocating),
+- * read back through debugfs from a shell that is not part of the DRM stack.
+- *
+- * Trace marks are meant to be temporary bring-up scaffolding.
+- */
+-
+-#include <linux/debugfs.h>
+-#include <linux/ktime.h>
+-#include <linux/module.h>
+-#include <linux/seq_file.h>
+-#include <linux/spinlock.h>
+-#include <linux/string.h>
+-#include <linux/workqueue.h>
+-
+-#include "mtk_disp_trace.h"
+-
+-#define MTK_DISP_TRACE_ENTRIES	128
+-#define MTK_DISP_TRACE_MSG	48
+-
+-struct mtk_disp_trace_ev {
+-	u64 t;
+-	char msg[MTK_DISP_TRACE_MSG];
+-};
+-
+-static struct mtk_disp_trace_ev mtk_disp_trace_ring[MTK_DISP_TRACE_ENTRIES];
+-static DEFINE_SPINLOCK(mtk_disp_trace_lock);
+-static unsigned int mtk_disp_trace_head;	/* next slot to write */
+-static unsigned int mtk_disp_trace_total;
+-static struct dentry *mtk_disp_trace_dentry;
+-static struct delayed_work mtk_disp_trace_dump_work;
+-static unsigned int mtk_disp_trace_dumped;
+-static bool mtk_disp_trace_work_armed;
+-
+-static void mtk_disp_trace_dump_work_fn(struct work_struct *work);
+-
+-void mtk_disp_trace(const char *fmt, ...)
+-{
+-	struct mtk_disp_trace_ev *ev;
+-	unsigned long flags;
+-	va_list ap;
+-	unsigned int idx;
+-	bool arm = false;
+-
+-	if (!spin_trylock_irqsave(&mtk_disp_trace_lock, flags))
+-		return;
+-
+-	idx = mtk_disp_trace_head % MTK_DISP_TRACE_ENTRIES;
+-	ev = &mtk_disp_trace_ring[idx];
+-	ev->t = ktime_get_ns();
+-	va_start(ap, fmt);
+-	vsnprintf(ev->msg, sizeof(ev->msg), fmt, ap);
+-	va_end(ap);
+-
+-	mtk_disp_trace_head++;
+-	mtk_disp_trace_total++;
+-	if (!mtk_disp_trace_work_armed) {
+-		mtk_disp_trace_work_armed = true;
+-		arm = true;
+-	}
+-
+-	spin_unlock_irqrestore(&mtk_disp_trace_lock, flags);
+-
+-	if (arm) {
+-		INIT_DELAYED_WORK(&mtk_disp_trace_dump_work,
+-				  mtk_disp_trace_dump_work_fn);
+-		schedule_delayed_work(&mtk_disp_trace_dump_work, 2 * HZ);
+-	}
+-}
+-EXPORT_SYMBOL_GPL(mtk_disp_trace);
+-
+-static int mtk_disp_trace_show(struct seq_file *s, void *data)
+-{
+-	unsigned int total, start, i;
+-
+-	spin_lock_irq(&mtk_disp_trace_lock);
+-	total = mtk_disp_trace_total;
+-	start = total > MTK_DISP_TRACE_ENTRIES ? total - MTK_DISP_TRACE_ENTRIES : 0;
+-	for (i = start; i < total; i++) {
+-		struct mtk_disp_trace_ev *ev =
+-			&mtk_disp_trace_ring[i % MTK_DISP_TRACE_ENTRIES];
+-
+-		seq_printf(s, "[%5llu.%06llu] %s\n",
+-			   div_u64(ev->t, NSEC_PER_SEC),
+-			   div_u64(ev->t % NSEC_PER_SEC, NSEC_PER_USEC),
+-			   ev->msg);
+-	}
+-	seq_printf(s, "(head=%u total=%u)\n", mtk_disp_trace_head, total);
+-	spin_unlock_irq(&mtk_disp_trace_lock);
+-
+-	return 0;
+-}
+-DEFINE_SHOW_ATTRIBUTE(mtk_disp_trace);
+-
+-/*
+- * Print whatever is new in the ring to the kernel log every couple of seconds.
+- *
+- * This exists because debugfs has failed us twice on this board (the register
+- * dump and then this trace file both came back "(missing)" from the shell),
+- * while printk demonstrably works - the shell's own sampler kept logging
+- * heartbeats at 34 s while the modeset worker sat in D state.  So the trace
+- * data is pushed into dmesg as well, where `dmesg mtkdisp` can read it, and it
+- * only prints when something new arrived.
+- */
+-static void mtk_disp_trace_dump_work_fn(struct work_struct *work)
+-{
+-	unsigned int total, i;
+-
+-	spin_lock_irq(&mtk_disp_trace_lock);
+-	total = mtk_disp_trace_total;
+-	/*
+-	 * If the writer got more than a ring ahead (it can, in a flood), skip
+-	 * forward: slots older than MTK_DISP_TRACE_ENTRIES have been
+-	 * overwritten, so printing them would replay stale entries with
+-	 * non-monotonic timestamps.
+-	 */
+-	if (total - mtk_disp_trace_dumped > MTK_DISP_TRACE_ENTRIES)
+-		mtk_disp_trace_dumped = total - MTK_DISP_TRACE_ENTRIES;
+-	for (i = mtk_disp_trace_dumped; i < total; i++) {
+-		struct mtk_disp_trace_ev *ev =
+-			&mtk_disp_trace_ring[i % MTK_DISP_TRACE_ENTRIES];
+-
+-		pr_info("mtkdisp %5llu.%06llu %s\n",
+-			div_u64(ev->t, NSEC_PER_SEC),
+-			div_u64(ev->t % NSEC_PER_SEC, NSEC_PER_USEC), ev->msg);
+-	}
+-	mtk_disp_trace_dumped = total;
+-	spin_unlock_irq(&mtk_disp_trace_lock);
+-
+-	schedule_delayed_work(&mtk_disp_trace_dump_work, 2 * HZ);
+-}
+-
+-void mtk_disp_trace_init(void)
+-{
+-	if (mtk_disp_trace_dentry)
+-		return;
+-
+-	mtk_disp_trace_dentry = debugfs_create_file("mtk-disp-trace", 0444, NULL,
+-						    NULL, &mtk_disp_trace_fops);
+-	pr_info("mtkdisp: debugfs entry %s\n",
+-		IS_ERR_OR_NULL(mtk_disp_trace_dentry) ? "FAILED" : "created");
+-}
+-EXPORT_SYMBOL_GPL(mtk_disp_trace_init);
+diff --git a/drivers/gpu/drm/mediatek/mtk_disp_trace.h b/drivers/gpu/drm/mediatek/mtk_disp_trace.h
+deleted file mode 100644
+index 7a8b3c6c3..000000000
+--- a/drivers/gpu/drm/mediatek/mtk_disp_trace.h
++++ /dev/null
+@@ -1,15 +0,0 @@
+-/* SPDX-License-Identifier: GPL-2.0-only */
+-#ifndef MTK_DISP_TRACE_H
+-#define MTK_DISP_TRACE_H
+-
+-#include <linux/kernel.h>
+-
+-#if IS_ENABLED(CONFIG_DEBUG_FS)
+-void mtk_disp_trace(const char *fmt, ...) __printf(1, 2);
+-void mtk_disp_trace_init(void);
+-#else
+-static inline void mtk_disp_trace(const char *fmt, ...) { }
+-static inline void mtk_disp_trace_init(void) { }
+-#endif
+-
+-#endif /* MTK_DISP_TRACE_H */
+diff --git a/drivers/gpu/drm/mediatek/mtk_drm_drv.c b/drivers/gpu/drm/mediatek/mtk_drm_drv.c
+index 1e33f0592..dc8e3e917 100644
+--- a/drivers/gpu/drm/mediatek/mtk_drm_drv.c
++++ b/drivers/gpu/drm/mediatek/mtk_drm_drv.c
+@@ -6,15 +6,12 @@
+ 
+ #include <linux/aperture.h>
+ #include <linux/component.h>
+-#include <linux/debugfs.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
+-#include <linux/of_address.h>
+ #include <linux/of_platform.h>
+ #include <linux/platform_device.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/dma-mapping.h>
+-#include <linux/seq_file.h>
+ 
+ #include <drm/clients/drm_client_setup.h>
+ #include <drm/drm_atomic.h>
+@@ -196,18 +193,6 @@ static const struct mtk_drm_route mt8188_mtk_ddp_main_routes[] = {
+ 	{0, DDP_COMPONENT_DSI0},
+ };
+ 
+-static const unsigned int mt6893_mtk_ddp_main[] = {
+-	DDP_COMPONENT_OVL0,
+-	DDP_COMPONENT_RDMA0,
+-	DDP_COMPONENT_COLOR0,
+-	DDP_COMPONENT_CCORR,
+-	DDP_COMPONENT_AAL0,
+-	DDP_COMPONENT_GAMMA,
+-	DDP_COMPONENT_POSTMASK0,
+-	DDP_COMPONENT_DITHER0,
+-	DDP_COMPONENT_DSI0,
+-};
+-
+ static const unsigned int mt8192_mtk_ddp_main[] = {
+ 	DDP_COMPONENT_OVL0,
+ 	DDP_COMPONENT_OVL_2L0,
+@@ -315,12 +300,6 @@ static const struct mtk_mmsys_driver_data mt8188_vdosys0_driver_data = {
+ 	.min_height = 1,
+ };
+ 
+-static const struct mtk_mmsys_driver_data mt6893_mmsys_driver_data = {
+-	.main_path = mt6893_mtk_ddp_main,
+-	.main_len = ARRAY_SIZE(mt6893_mtk_ddp_main),
+-	.mmsys_dev_num = 1,
+-};
+-
+ static const struct mtk_mmsys_driver_data mt8192_mmsys_driver_data = {
+ 	.main_path = mt8192_mtk_ddp_main,
+ 	.main_len = ARRAY_SIZE(mt8192_mtk_ddp_main),
+@@ -371,8 +350,6 @@ static const struct of_device_id mtk_drm_of_ids[] = {
+ 	  .data = &mt8188_vdosys0_driver_data},
+ 	{ .compatible = "mediatek,mt8188-vdosys1",
+ 	  .data = &mt8195_vdosys1_driver_data},
+-	{ .compatible = "mediatek,mt6893-mmsys",
+-	  .data = &mt6893_mmsys_driver_data},
+ 	{ .compatible = "mediatek,mt8192-mmsys",
+ 	  .data = &mt8192_mmsys_driver_data},
+ 	{ .compatible = "mediatek,mt8195-mmsys",
+@@ -642,14 +619,6 @@ static int compare_dev(struct device *dev, void *data)
+ 	return dev == (struct device *)data;
+ }
+ 
+-#if IS_ENABLED(CONFIG_DEBUG_FS)
+-static void mtk_drm_debugfs_init(struct mtk_drm_private *private);
+-static void mtk_drm_debugfs_cleanup(void);
+-#else
+-static inline void mtk_drm_debugfs_init(struct mtk_drm_private *private) { }
+-static inline void mtk_drm_debugfs_cleanup(void) { }
+-#endif
+-
+ static int mtk_drm_bind(struct device *dev)
+ {
+ 	struct mtk_drm_private *private = dev_get_drvdata(dev);
+@@ -689,42 +658,15 @@ static int mtk_drm_bind(struct device *dev)
+ 	if (ret < 0)
+ 		goto err_free;
+ 
+-	if (!mtk_drm_adopt_lk_display()) {
+-		ret = aperture_remove_all_conflicting_devices(DRIVER_NAME);
+-		if (ret < 0)
+-			dev_err(dev, "Error %d while removing conflicting aperture devices", ret);
+-	} else {
+-		/*
+-		 * Keep simplefb: it is the /dev/fb0 that maps the bootloader's
+-		 * framebuffer (0x78e0c000), and LK's pipeline is scanning it.
+-		 */
+-		dev_info(drm->dev, "adopt mode: keeping simplefb as the console/fb0\n");
+-	}
++	ret = aperture_remove_all_conflicting_devices(DRIVER_NAME);
++	if (ret < 0)
++		dev_err(dev, "Error %d while removing conflicting aperture devices", ret);
+ 
+ 	ret = drm_dev_register(drm, 0);
+ 	if (ret < 0)
+ 		goto err_deinit;
+ 
+-	/*
+-	 * Plan A: do NOT register a DRM fbdev client.  Registering one makes fbcon
+-	 * tear the console away from simplefb ("Console: switching to colour dummy
+-	 * device 80x25") and from that moment nothing paints into the framebuffer
+-	 * the bootloader's pipeline scans, i.e. the screen goes black - which is
+-	 * exactly what the logs showed, twice.
+-	 *
+-	 * With the client left out, /dev/fb0 stays the simplefb of LK's own
+-	 * framebuffer (0x78e0c000), so drawing into /dev/fb0 puts pixels straight on
+-	 * screen through LK's untouched DDP/DSI/DSC pipeline, while the DRM device
+-	 * still binds and owns the display for the work that follows.
+-	 */
+-	if (mtk_drm_adopt_lk_display())
+-		dev_info(drm->dev, "adopt mode: no DRM fbdev client, simplefb stays /dev/fb0\n");
+-	if (mtk_drm_adopt_lk_display())
+-		mtk_crtc_adopt_start_copy();
+-	else
+-		drm_client_setup(drm, NULL);
+-
+-	mtk_drm_debugfs_init(private);
++	drm_client_setup(drm, NULL);
+ 
+ 	return 0;
+ 
+@@ -751,285 +693,11 @@ static void mtk_drm_unbind(struct device *dev)
+ 		drm_dev_put(private->drm);
+ 		put_device(private->mutex_dev);
+ 	}
+-	mtk_drm_debugfs_cleanup();
+-
+ 	private->mtk_drm_bound = false;
+ 	private->drm_master = false;
+ 	private->drm = NULL;
+ }
+ 
+-/*
+- * Display register dump.
+- *
+- * arm64 has no usable /dev/mem, so without this there is no way to see what the
+- * hardware actually got: the MMSYS routing registers this port writes by hand
+- * (the whole point - a wrong mask there is invisible otherwise), the mutex
+- * state, and the first registers plus a few high offsets of every component in
+- * the CRTC path (OVL layer addresses, RDMA memory start, DSI start/status and
+- * the horizontal/vertical timing word counts).
+- *
+- * The file is created when the DRM master binds, i.e. when every component has
+- * probed and the display power domain is up, and removed on unbind.
+- */
+-/*
+- * The MMSYS routing/clock-gate registers this port programs by hand.  They are
+- * shared between the debugfs dump and the one-shot read-back logged when a CRTC
+- * comes up (a wrong mask here is otherwise invisible).
+- */
+-static const u32 mtk_drm_dump_mmsys[] = {
+-	0x100,					/* MMSYS_CG_CON0 */
+-	0x140,					/* SW0_RST_B */
+-	0x650, 0x658, 0xeb4,			/* AAL0_SEL_IN / COLOR0_OUT_SEL_IN / CCORR0_SOUT_SEL */
+-	0xf34, 0xf38, 0xf3c, 0xf40,		/* RDMA0 in/out muxes */
+-	0xf48, 0xf4c, 0xf50, 0xf54,		/* DSC_WRAP / MMSYS_OVL_CON / DITHER0 / DSI0 */
+-	0xf68, 0xf6c, 0xf70, 0xf74,		/* OVL0_2L BGOUT / OVL0 blendout chain */
+-	0xf80, 0xff8,				/* DSI0 DSC input / PQ0_SOUT */
+-};
+-
+-/*
+- * Read the routing registers back right after the CRTC programmed its path.
+- * One short line in dmesg, no filesystem access needed - which matters because
+- * this board's only console is a 115200 baud USB gadget and arm64 has no usable
+- * /dev/mem.
+- */
+-void mtk_drm_log_mmsys_routes(struct device *dev, struct device *mmsys_dev)
+-{
+-	struct resource res;
+-	void __iomem *base;
+-	unsigned int i;
+-
+-	if (!mmsys_dev || !mmsys_dev->of_node ||
+-	    of_address_to_resource(mmsys_dev->of_node, 0, &res))
+-		return;
+-
+-	base = ioremap(res.start, resource_size(&res));
+-	if (!base)
+-		return;
+-
+-	dev_info(dev, "mmsys routes read back:");
+-	for (i = 0; i < ARRAY_SIZE(mtk_drm_dump_mmsys); i++) {
+-		u32 off = mtk_drm_dump_mmsys[i];
+-
+-		pr_cont(" %x=%x", off, readl(base + off));
+-	}
+-	pr_cont("\n");
+-	iounmap(base);
+-}
+-
+-#if IS_ENABLED(CONFIG_DEBUG_FS)
+-static struct dentry *mtk_drm_debugfs_dir;
+-
+-static const u32 mtk_drm_dump_mutex[] = {
+-	0x020, 0x024, 0x028, 0x02c, 0x030,	/* EN / MUTEX0 / RST / SOF / MOD */
+-};
+-
+-static const u32 mtk_drm_dump_ovl[] = {
+-	0x0f40, 0x0f44, 0x0f48,			/* layer 0 addr / hdr addr / pitch */
+-	0x0f60, 0x0f64, 0x0f68,			/* layer 1 */
+-};
+-
+-static const u32 mtk_drm_dump_rdma[] = {
+-	0x024, 0x02c, 0x040, 0x0f00,		/* MEM_CON / SRC_PITCH / FIFO_CON / MEM_START */
+-};
+-
+-static const u32 mtk_drm_dump_dsi[] = {
+-	0x038, 0x040, 0x044, 0x048,		/* SIZE_CON / HSA_WC / HBP_WC / HFP_WC */
+-	0x050, 0x054, 0x05c, 0x068,		/* PHY LCCON / LD0CON / BLLP_WC / ... */
+-};
+-
+-/*
+- * Every line carries the block tag so that a single register can be pulled out
+- * of the dump over a slow serial console, e.g.
+- *     grep mmsys /sys/kernel/debug/mediatek-drm/disp-regs
+- *     grep dsi0  /sys/kernel/debug/mediatek-drm/disp-regs
+- */
+-static void mtk_drm_dump_block(struct seq_file *s, const char *tag,
+-			       const char *name, struct device_node *np,
+-			       const u32 *extra, unsigned int extra_nr)
+-{
+-	struct resource res;
+-	void __iomem *base;
+-	unsigned int i;
+-
+-	if (!np) {
+-		seq_printf(s, "%-7s %s: (no device node)\n", tag, name);
+-		return;
+-	}
+-	if (of_address_to_resource(np, 0, &res)) {
+-		seq_printf(s, "%-7s %s: (no reg)\n", tag, name);
+-		return;
+-	}
+-
+-	base = ioremap(res.start, resource_size(&res));
+-	if (!base) {
+-		seq_printf(s, "%-7s %s: (ioremap failed)\n", tag, name);
+-		return;
+-	}
+-
+-	seq_printf(s, "%-7s %s @%pa\n", tag, name, &res.start);
+-	for (i = 0; i < 0x40; i += 4)
+-		seq_printf(s, "%-7s   +0x%03x = 0x%08x\n", tag, i,
+-			   readl(base + i));
+-	for (i = 0; i < extra_nr; i++)
+-		seq_printf(s, "%-7s   +0x%03x = 0x%08x\n", tag, extra[i],
+-			   readl(base + extra[i]));
+-	iounmap(base);
+-}
+-
+-/*
+- * The DSC wrap block is not part of this driver's component list - the
+- * bootloader programs it and (in adopt mode) keeps running it, which is exactly
+- * why its registers are the golden reference for implementing DSC ourselves.
+- * Dump it by fixed address, PPS included, because there is no DT node for it in
+- * this board tree yet.
+- */
+-#define MTK_MT6893_DSC_WRAP_BASE	0x14124000
+-#define MTK_DSC_PPS0			0x80
+-
+-static void mtk_drm_dump_dsc_wrap(struct seq_file *s)
+-{
+-	static const u32 regs[] = {
+-		0x00,	/* CON: DSC_EN / DSC_BYPASS / UFOE_SEL */
+-		0x18, 0x1c, 0x20, 0x24,		/* PIC_W PIC_H SLICE_W SLICE_H */
+-		0x28, 0x2c, 0x30, 0x34,		/* CHUNK BUF MODE CFG */
+-		0x38, 0x3c, 0x70, 0x200,	/* PAD ENC_WIDTH OBUF SHADOW */
+-	};
+-	void __iomem *base = ioremap(MTK_MT6893_DSC_WRAP_BASE, 0x400);
+-	unsigned int i;
+-
+-	if (!base) {
+-		seq_puts(s, "dsc0    (ioremap failed)\n");
+-		return;
+-	}
+-
+-	seq_printf(s, "dsc0    dsc_wrap @0x%08x\n", MTK_MT6893_DSC_WRAP_BASE);
+-	for (i = 0; i < ARRAY_SIZE(regs); i++)
+-		seq_printf(s, "dsc0      +0x%03x = 0x%08x\n", regs[i],
+-			   readl(base + regs[i]));
+-	for (i = 0; i < 20; i++)
+-		seq_printf(s, "dsc0      PPS%02u   = 0x%08x\n", i,
+-			   readl(base + MTK_DSC_PPS0 + i * 4));
+-
+-	iounmap(base);
+-}
+-
+-static int mtk_drm_regs_show(struct seq_file *s, void *data)
+-{
+-	struct mtk_drm_private *private = s->private;
+-	const struct mtk_mmsys_driver_data *drv = private->data;
+-	unsigned int i;
+-
+-	if (private->mmsys_dev)
+-		mtk_drm_dump_block(s, "mmsys", "mmsys",
+-				   private->mmsys_dev->of_node,
+-				   mtk_drm_dump_mmsys,
+-				   ARRAY_SIZE(mtk_drm_dump_mmsys));
+-	if (private->mutex_node)
+-		mtk_drm_dump_block(s, "mutex", "mutex",
+-				   private->mutex_node,
+-				   mtk_drm_dump_mutex,
+-				   ARRAY_SIZE(mtk_drm_dump_mutex));
+-
+-	if (!drv || !drv->main_path)
+-		return 0;
+-
+-	mtk_drm_dump_dsc_wrap(s);
+-
+-	for (i = 0; i < drv->main_len; i++) {
+-		unsigned int id = drv->main_path[i];
+-		struct device_node *np = private->comp_node[id];
+-		const u32 *extra = NULL;
+-		const char *tag;
+-		unsigned int nr = 0;
+-
+-		switch (id) {
+-		case DDP_COMPONENT_OVL0:
+-		case DDP_COMPONENT_OVL_2L0:
+-			extra = mtk_drm_dump_ovl;
+-			nr = ARRAY_SIZE(mtk_drm_dump_ovl);
+-			break;
+-		case DDP_COMPONENT_RDMA0:
+-			extra = mtk_drm_dump_rdma;
+-			nr = ARRAY_SIZE(mtk_drm_dump_rdma);
+-			break;
+-		case DDP_COMPONENT_DSI0:
+-			extra = mtk_drm_dump_dsi;
+-			nr = ARRAY_SIZE(mtk_drm_dump_dsi);
+-			break;
+-		default:
+-			break;
+-		}
+-
+-		switch (id) {
+-		case DDP_COMPONENT_OVL0:
+-			tag = "ovl0";
+-			break;
+-		case DDP_COMPONENT_RDMA0:
+-			tag = "rdma0";
+-			break;
+-		case DDP_COMPONENT_COLOR0:
+-			tag = "color0";
+-			break;
+-		case DDP_COMPONENT_CCORR:
+-			tag = "ccorr0";
+-			break;
+-		case DDP_COMPONENT_AAL0:
+-			tag = "aal0";
+-			break;
+-		case DDP_COMPONENT_GAMMA:
+-			tag = "gamma0";
+-			break;
+-		case DDP_COMPONENT_POSTMASK0:
+-			tag = "postm0";
+-			break;
+-		case DDP_COMPONENT_DITHER0:
+-			tag = "dither0";
+-			break;
+-		case DDP_COMPONENT_DSI0:
+-			tag = "dsi0";
+-			break;
+-		default:
+-			tag = "comp";
+-			break;
+-		}
+-
+-		mtk_drm_dump_block(s, tag, np ? np->full_name : "?", np,
+-				   extra, nr);
+-	}
+-
+-	return 0;
+-}
+-DEFINE_SHOW_ATTRIBUTE(mtk_drm_regs);
+-
+-static void mtk_drm_debugfs_init(struct mtk_drm_private *private)
+-{
+-	struct dentry *de;
+-
+-	/*
+-	 * Deliberately a single file in the debugfs root: creating a
+-	 * subdirectory turned out to be unreliable here (the file was reported
+-	 * missing on the device), and one file is all we need.  The outcome is
+-	 * logged so the next boot says whether it worked.
+-	 */
+-	de = debugfs_create_file("mediatek-drm-regs", 0444, NULL, private,
+-				 &mtk_drm_regs_fops);
+-	if (IS_ERR(de)) {
+-		dev_warn(private->dev, "no register dump: %ld\n", PTR_ERR(de));
+-		return;
+-	}
+-
+-	mtk_drm_debugfs_dir = de;
+-	dev_info(private->dev,
+-		 "register dump: cat /sys/kernel/debug/mediatek-drm-regs\n");
+-}
+-
+-static void mtk_drm_debugfs_cleanup(void)
+-{
+-	debugfs_remove_recursive(mtk_drm_debugfs_dir);
+-	mtk_drm_debugfs_dir = NULL;
+-}
+-#endif
+-
+ static const struct component_master_ops mtk_drm_ops = {
+ 	.bind		= mtk_drm_bind,
+ 	.unbind		= mtk_drm_unbind,
+@@ -1086,8 +754,6 @@ static const struct of_device_id mtk_ddp_comp_dt_ids[] = {
+ 	  .data = (void *)MTK_DISP_MUTEX },
+ 	{ .compatible = "mediatek,mt8188-disp-mutex",
+ 	  .data = (void *)MTK_DISP_MUTEX },
+-	{ .compatible = "mediatek,mt6893-disp-mutex",
+-	  .data = (void *)MTK_DISP_MUTEX },
+ 	{ .compatible = "mediatek,mt8192-disp-mutex",
+ 	  .data = (void *)MTK_DISP_MUTEX },
+ 	{ .compatible = "mediatek,mt8195-disp-mutex",
+@@ -1160,8 +826,6 @@ static const struct of_device_id mtk_ddp_comp_dt_ids[] = {
+ 	  .data = (void *)MTK_DSI },
+ 	{ .compatible = "mediatek,mt8186-dsi",
+ 	  .data = (void *)MTK_DSI },
+-	{ .compatible = "mediatek,mt6893-dsi",
+-	  .data = (void *)MTK_DSI },
+ 	{ .compatible = "mediatek,mt8188-dsi",
+ 	  .data = (void *)MTK_DSI },
+ 	{ }
+@@ -1389,11 +1053,6 @@ static int mtk_drm_of_ddp_path_build(struct device *dev, struct device_node *nod
+ 	return 0;
+ }
+ 
+-bool mtk_drm_adopt_lk_display(void)
+-{
+-	return true;
+-}
+-
+ static int mtk_drm_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+diff --git a/drivers/gpu/drm/mediatek/mtk_drm_drv.h b/drivers/gpu/drm/mediatek/mtk_drm_drv.h
+index 0fddda1e3..d48da019a 100644
+--- a/drivers/gpu/drm/mediatek/mtk_drm_drv.h
++++ b/drivers/gpu/drm/mediatek/mtk_drm_drv.h
+@@ -52,8 +52,6 @@ struct mtk_mmsys_driver_data {
+ 	u16 min_height;
+ };
+ 
+-void mtk_drm_log_mmsys_routes(struct device *dev, struct device *mmsys_dev);
+-
+ struct mtk_drm_private {
+ 	struct drm_device *drm;
+ 	bool mtk_drm_bound;
+@@ -83,8 +81,4 @@ extern struct platform_driver mtk_dsi_driver;
+ extern struct platform_driver mtk_ethdr_driver;
+ extern struct platform_driver mtk_mdp_rdma_driver;
+ extern struct platform_driver mtk_padding_driver;
+-bool mtk_drm_adopt_lk_display(void);
+-
+-void mtk_crtc_adopt_start_copy(void);
+-
+ #endif /* MTK_DRM_DRV_H */
+diff --git a/drivers/gpu/drm/mediatek/mtk_dsi.c b/drivers/gpu/drm/mediatek/mtk_dsi.c
+index 5afc819f8..796113933 100644
+--- a/drivers/gpu/drm/mediatek/mtk_dsi.c
++++ b/drivers/gpu/drm/mediatek/mtk_dsi.c
+@@ -30,27 +30,8 @@
+ 
+ #include "mtk_ddp_comp.h"
+ #include "mtk_disp_drv.h"
+-#include "mtk_disp_trace.h"
+ #include "mtk_drm_drv.h"
+ 
+-/*
+- * Plan A for chopin: the bootloader (LK) already drives this panel in the mode
+- * it needs (DSC-compressed video) and its logo is visible on screen.  Resetting
+- * the DSI engine, forcing command mode and re-initialising the panel throws that
+- * working state away and replaces it with an uncompressed stream the panel
+- * cannot decode - which is why the screen goes black once we take over.
+- *
+- * With this enabled the driver only powers the PHY/clocks (like the MT6895
+- * mainline port's "assume DSI0 enable already in LK" path) and leaves the video
+- * timing, PSCTRL and the panel state exactly as LK left them.
+- *
+- * Set mtk_dsi.adopt_lk_display=0 for the previous re-initialising behaviour.
+- */
+-static bool adopt_lk_display = true;
+-module_param(adopt_lk_display, bool, 0644);
+-MODULE_PARM_DESC(adopt_lk_display,
+-		 "Keep the bootloader's DSI video/DSC stream and panel state (default: on)");
+-
+ #define DSI_START		0x00
+ 
+ #define DSI_INTEN		0x08
+@@ -240,8 +221,6 @@ struct mtk_dsi {
+ 	int refcount;
+ 	bool enabled;
+ 	bool lanes_ready;
+-	bool irq_polled;	/* bring-up: irq never arrived, INTSTA polled */
+-	unsigned int xfer_steps;	/* bring-up: first-transfer trace counter */
+ 	u32 irq_data;
+ 	wait_queue_head_t irq_wait_queue;
+ 	const struct mtk_dsi_driver_data *driver_data;
+@@ -641,8 +620,6 @@ static void mtk_dsi_irq_data_clear(struct mtk_dsi *dsi, u32 irq_bit)
+ 	dsi->irq_data &= ~irq_bit;
+ }
+ 
+-static void mtk_dsi_trace(struct mtk_dsi *dsi, const char *step);
+-
+ static s32 mtk_dsi_wait_for_irq_done(struct mtk_dsi *dsi, u32 irq_flag,
+ 				     unsigned int timeout)
+ {
+@@ -650,133 +627,11 @@ static s32 mtk_dsi_wait_for_irq_done(struct mtk_dsi *dsi, u32 irq_flag,
+ 	unsigned long jiffies = msecs_to_jiffies(timeout);
+ 	struct drm_device *drm = dsi->bridge.dev;
+ 
+-	/*
+-	 * Poll first, and only fall back to the waitqueue: on this board the
+-	 * DSI interrupt is never delivered to the CPU (the line is registered,
+-	 * INTEN enables the event and DSI_INTSTA latches CMD_DONE, but the
+-	 * count in /proc/interrupts stays 0), so waiting for it costs the full
+-	 * timeout per command - 53 commands of panel init took minutes and the
+-	 * whole modeset looked hung.  Polling DSI_INTSTA finds the event within
+-	 * tens of microseconds.
+-	 */
+-	unsigned long deadline = jiffies + msecs_to_jiffies(timeout);
+-
+-	mtk_dsi_trace(dsi, "wait: enter (polling)");
+-	while (time_before(jiffies, deadline)) {
+-		u32 status = readl(dsi->regs + DSI_INTSTA) & irq_flag;
+-
+-		if (dsi->irq_data & irq_flag) {
+-			mtk_dsi_trace(dsi, "wait: done (interrupt)");
+-			return 1;
+-		}
+-		if (status) {
+-			u32 tmp;
+-
+-			do {
+-				mtk_dsi_mask(dsi, DSI_RACK, RACK, RACK);
+-				tmp = readl(dsi->regs + DSI_INTSTA);
+-			} while ((tmp & DSI_BUSY) &&
+-				 time_before(jiffies, deadline));
+-
+-			mtk_dsi_mask(dsi, DSI_INTSTA, status, 0);
+-			mtk_dsi_irq_data_set(dsi, status);
+-			if (!dsi->irq_polled) {
+-				dsi->irq_polled = true;
+-				dev_info(dsi->host.dev,
+-					 "irq 0x%08x never delivered, found in INTSTA by polling\n",
+-					 status);
+-			}
+-			mtk_dsi_trace(dsi, "wait: done (poll)");
+-			return 1;
+-		}
+-		usleep_range(50, 100);
+-	}
+-
+-	mtk_dsi_trace(dsi, "wait: timed out");
+-	mtk_disp_trace("dsi wait TIMED OUT: INTSTA=0x%x INTEN=0x%x MODE_CTRL=0x%x",
+-		       readl(dsi->regs + DSI_INTSTA), readl(dsi->regs + DSI_INTEN),
+-		       readl(dsi->regs + DSI_MODE_CTRL));
+-	ret = 0;
++	ret = wait_event_interruptible_timeout(dsi->irq_wait_queue,
++					       dsi->irq_data & irq_flag,
++					       jiffies);
+ 	if (ret == 0) {
+-		/*
+-		 * The waitqueue timed out.  DSI_INTSTA latches exactly the same
+-		 * flags in hardware, independently of whether the interrupt ever
+-		 * reached the CPU, so poll it before declaring failure.  On this
+-		 * board that is the difference between a panel that can be
+-		 * initialised and one that cannot: the first DCS command needs
+-		 * the VM_DONE event of the video->command mode switch, and with
+-		 * no interrupt delivered every transfer returns -ETIME at the
+-		 * very first step (observed: "failed to write command 0 (0xff):
+-		 * -62").
+-		 *
+-		 * Success here proves the controller works and the interrupt
+-		 * delivery is what is broken, so say so once.
+-		 */
+-		unsigned long deadline = jiffies + msecs_to_jiffies(200);
+-
+-		mtk_disp_trace("dsi poll: entering loop (INTSTA=0x%x)",
+-			       readl(dsi->regs + DSI_INTSTA));
+-		while (time_before(jiffies, deadline)) {
+-			u32 status = readl(dsi->regs + DSI_INTSTA) & irq_flag;
+-			u32 tmp;
+-
+-			if (status) {
+-				/*
+-				 * Same RACK handshake as the interrupt handler,
+-				 * and it must be bounded here too: an earlier
+-				 * version of this loop copied the vendor's
+-				 * unbounded `while (tmp & DSI_BUSY)` and hung
+-				 * the modeset thread forever inside the panel's
+-				 * very first command - no timeout, no message,
+-				 * while the rest of the board kept running.
+-				 * Clear the status regardless; the flag is what
+-				 * the transfer needed.
+-				 */
+-				unsigned long rack = jiffies +
+-						     msecs_to_jiffies(20);
+-
+-				do {
+-					mtk_dsi_mask(dsi, DSI_RACK, RACK, RACK);
+-					tmp = readl(dsi->regs + DSI_INTSTA);
+-					if (!(tmp & DSI_BUSY))
+-						break;
+-				} while (time_before(jiffies, rack));
+-
+-				if (tmp & DSI_BUSY)
+-					dev_warn_ratelimited(dsi->host.dev,
+-							     "INTSTA poll: RACK still busy (INTSTA=0x%08x), clearing anyway\n",
+-							     tmp);
+-
+-				mtk_dsi_mask(dsi, DSI_INTSTA, status, 0);
+-				mtk_dsi_irq_data_set(dsi, status);
+-
+-				mtk_dsi_trace(dsi, "poll: flag found");
+-				if (!dsi->irq_polled) {
+-					dsi->irq_polled = true;
+-					dev_info(dsi->host.dev,
+-						 "irq 0x%08x was never delivered, found in INTSTA by polling\n",
+-						 status);
+-				}
+-				return 1;
+-			}
+-			udelay(20);
+-		}
+-		mtk_disp_trace("dsi poll: loop done (INTSTA=0x%x)",
+-			       readl(dsi->regs + DSI_INTSTA));
+-		mtk_dsi_trace(dsi, "poll: nothing latched");
+-
+-		/*
+-		 * Nothing latched either.  Print the controller state: if INTSTA
+-		 * has the flag but INTEN does not, the interrupt was masked at
+-		 * the controller; if neither has it, the controller never ran
+-		 * the command (clock/power), which points somewhere else
+-		 * entirely than a broken GIC line.
+-		 */
+-		drm_warn(drm,
+-			 "Wait DSI IRQ(0x%08x) Timeout: INTSTA=0x%08x INTEN=0x%08x MODE_CTRL=0x%08x\n",
+-			 irq_flag, readl(dsi->regs + DSI_INTSTA),
+-			 readl(dsi->regs + DSI_INTEN),
+-			 readl(dsi->regs + DSI_MODE_CTRL));
++		drm_warn(drm, "Wait DSI IRQ(0x%08x) Timeout\n", irq_flag);
+ 
+ 		mtk_dsi_enable(dsi);
+ 		mtk_dsi_reset_engine(dsi);
+@@ -794,31 +649,10 @@ static irqreturn_t mtk_dsi_irq(int irq, void *dev_id)
+ 	status = readl(dsi->regs + DSI_INTSTA) & flag;
+ 
+ 	if (status) {
+-		/*
+-		 * RACK handshake.  The vendor loop is unbounded: if the
+-		 * controller never clears DSI_BUSY this spins forever *inside
+-		 * the interrupt handler*, with interrupts disabled, which hangs
+-		 * the CPU and every transfer waiting for this handler to wake
+-		 * its waitqueue.  That is a plausible explanation for this
+-		 * board going unresponsive right after the display takes over,
+-		 * so bound it and record the raw status instead.
+-		 */
+-		unsigned long deadline = jiffies + msecs_to_jiffies(50);
+-		bool stuck = true;
+-
+ 		do {
+ 			mtk_dsi_mask(dsi, DSI_RACK, RACK, RACK);
+ 			tmp = readl(dsi->regs + DSI_INTSTA);
+-			if (!(tmp & DSI_BUSY)) {
+-				stuck = false;
+-				break;
+-			}
+-		} while (time_before(jiffies, deadline));
+-
+-		if (stuck)
+-			dev_warn_ratelimited(dsi->host.dev,
+-					     "RACK handshake stuck after 50 ms: INTSTA=0x%08x INTEN=0x%08x\n",
+-					     tmp, readl(dsi->regs + DSI_INTEN));
++		} while (tmp & DSI_BUSY);
+ 
+ 		mtk_dsi_mask(dsi, DSI_INTSTA, status, 0);
+ 		mtk_dsi_irq_data_set(dsi, status);
+@@ -828,38 +662,6 @@ static irqreturn_t mtk_dsi_irq(int irq, void *dev_id)
+ 	return IRQ_HANDLED;
+ }
+ 
+-/*
+- * Bring-up trace: print the controller state at each step of the first DSI
+- * transfer only (the panel sends 53 commands at probe; we do not want 53
+- * traces).  Whichever step is missing from dmesg is where the transfer got
+- * stuck.
+- */
+-static void mtk_dsi_trace(struct mtk_dsi *dsi, const char *step)
+-{
+-	/*
+-	 * Always into the lock-free ring, and into dmesg only for the first
+-	 * transfer.  The ring is what survives: the dev_info() traces vanished
+-	 * on the device while printk itself kept working.
+-	 */
+-	/*
+-	 * Only the first few transfers: the panel sends 53 commands and each
+-	 * one used to emit five ring entries plus five dmesg lines, which
+-	 * buried the useful log and (at 115200 baud) backed the console up.
+-	 */
+-	if (dsi->xfer_steps > 24)
+-		return;
+-	dsi->xfer_steps++;
+-
+-	mtk_disp_trace("dsi %s: MODE_CTRL=0x%x INTSTA=0x%x INTEN=0x%x",
+-		       step, readl(dsi->regs + DSI_MODE_CTRL),
+-		       readl(dsi->regs + DSI_INTSTA),
+-		       readl(dsi->regs + DSI_INTEN));
+-	dev_info(dsi->host.dev,
+-		 "xfer[%d] %s: MODE_CTRL=0x%x INTSTA=0x%x INTEN=0x%x\n",
+-		 dsi->xfer_steps, step, readl(dsi->regs + DSI_MODE_CTRL),
+-		 readl(dsi->regs + DSI_INTSTA), readl(dsi->regs + DSI_INTEN));
+-}
+-
+ static s32 mtk_dsi_switch_to_cmd_mode(struct mtk_dsi *dsi, u8 irq_flag, u32 t)
+ {
+ 	mtk_dsi_irq_data_clear(dsi, irq_flag);
+@@ -874,40 +676,6 @@ static s32 mtk_dsi_switch_to_cmd_mode(struct mtk_dsi *dsi, u8 irq_flag, u32 t)
+ 	}
+ }
+ 
+-/*
+- * Force command mode without waiting for the VM_DONE event.
+- *
+- * Needed on this board and nowhere else: the bootloader (LK) hands the DSI
+- * over already streaming in video mode with status latched - the trace shows
+- * MODE_CTRL=0x1, INTSTA=0x17b2 (FIFO/error bits from LK's stream, whose
+- * framebuffer Linux has long since reused) and DSI_START still set.  The
+- * video->command transition then never latches VM_DONE (bit 3 stayed clear
+- * through a second and a half of polling), so waiting for it is what made the
+- * panel's very first DCS command fail with -ETIME and then hang the modeset
+- * worker in D state.
+- *
+- * Stopping the stream (DSI_START=0), clearing the latched status and selecting
+- * command mode, with a short settle, is enough to get a known state.
+- */
+-static void mtk_dsi_force_cmd_mode(struct mtk_dsi *dsi)
+-{
+-	/*
+-	 * Stopping the stream and switching MODE_CTRL is not enough: the trace
+-	 * shows the video engine still generating VM/FRAME and TE_TIMEOUT
+-	 * events afterwards (INTSTA=0x80005790: bits 4,7,8,9,10,12,14 - and
+-	 * CMD_DONE, bit 1, never) and the command queue never completing, so
+-	 * the controller stays in a mixed state.  Reset the engine as well:
+-	 * LK hands it over mid-stream and mainline only ever sees it idle out
+-	 * of reset.
+-	 */
+-	mtk_dsi_stop(dsi);
+-	mtk_dsi_reset_engine(dsi);
+-	mtk_dsi_set_cmd_mode(dsi);
+-	writel(0, dsi->regs + DSI_INTSTA);
+-	dsi->irq_data = 0;
+-	usleep_range(2000, 3000);
+-}
+-
+ static void mtk_dsi_lane_ready(struct mtk_dsi *dsi)
+ {
+ 	if (!dsi->lanes_ready) {
+@@ -964,24 +732,6 @@ static int mtk_dsi_poweron(struct mtk_dsi *dsi)
+ 
+ 	mtk_dsi_enable(dsi);
+ 
+-	/*
+-	 * Snapshot what the bootloader left behind, then put the controller in
+-	 * a known command-mode state (see mtk_dsi_force_cmd_mode).
+-	 */
+-	mtk_disp_trace("dsi poweron: leftover MODE_CTRL=0x%x INTSTA=0x%x START=0x%x",
+-		       readl(dsi->regs + DSI_MODE_CTRL),
+-		       readl(dsi->regs + DSI_INTSTA),
+-		       readl(dsi->regs + DSI_START));
+-	if (adopt_lk_display) {
+-		mtk_disp_trace("dsi poweron: adopting LK state (no reset, no forced command mode)");
+-	} else {
+-		mtk_dsi_force_cmd_mode(dsi);
+-		mtk_disp_trace("dsi poweron: forced MODE_CTRL=0x%x INTSTA=0x%x START=0x%x",
+-			       readl(dsi->regs + DSI_MODE_CTRL),
+-			       readl(dsi->regs + DSI_INTSTA),
+-			       readl(dsi->regs + DSI_START));
+-	}
+-
+ 	if (dsi->driver_data->has_shadow_ctl)
+ 		writel(FORCE_COMMIT | BYPASS_SHADOW,
+ 		       dsi->regs + dsi->driver_data->reg_shadow_dbg_off);
+@@ -1006,11 +756,6 @@ static int mtk_dsi_poweron(struct mtk_dsi *dsi)
+ 
+ static void mtk_dsi_poweroff(struct mtk_dsi *dsi)
+ {
+-	if (adopt_lk_display) {
+-		mtk_disp_trace("dsi poweroff: adopt mode, keeping the LK stream and PHY PLL alive");
+-		return;
+-	}
+-
+ 	if (WARN_ON(dsi->refcount == 0))
+ 		return;
+ 
+@@ -1026,8 +771,7 @@ static void mtk_dsi_poweroff(struct mtk_dsi *dsi)
+ 	 */
+ 	mtk_dsi_stop(dsi);
+ 
+-	mtk_dsi_set_cmd_mode(dsi);
+-	writel(0, dsi->regs + DSI_INTSTA);
++	mtk_dsi_switch_to_cmd_mode(dsi, VM_DONE_INT_FLAG, 500);
+ 	mtk_dsi_reset_engine(dsi);
+ 	mtk_dsi_lane0_ulp_mode_enter(dsi);
+ 	mtk_dsi_clk_ulp_mode_enter(dsi);
+@@ -1049,51 +793,14 @@ static void mtk_output_dsi_enable(struct mtk_dsi *dsi)
+ 	if (dsi->enabled)
+ 		return;
+ 
+-	if (adopt_lk_display) {
+-		/*
+-		 * LK's video mode (with DSC) is already running: do not touch
+-		 * MODE_CTRL/PSCTRL/timings, just record that the output is up.
+-		 */
+-		dsi->enabled = true;
+-		mtk_disp_trace("dsi output enable: adopted LK stream (left as-is)");
+-		return;
+-	}
+-
+ 	mtk_dsi_set_mode(dsi);
+ 	mtk_dsi_start(dsi);
+-	mtk_dsi_trace(dsi, "output enable (video mode started)");
+-
+-	/*
+-	 * One-shot bring-up log.  arm64 has no usable /dev/mem, so this is the
+-	 * cheapest way to see whether the controller really accepted what the
+-	 * driver programmed: START=1 means the video stream was launched, the
+-	 * PS/SIZE and timing word counts must match the panel mode, and the
+-	 * PHY timing registers must be non-zero.
+-	 */
+-	dev_info(dsi->dev,
+-		 "enabled: START=0x%x MODE_CTRL=0x%x PSCTRL=0x%x SIZE_CON=0x%x VSA=%u VBP=%u VFP=%u VACT=%u HSA=%u HBP=%u HFP=%u\n",
+-		 readl(dsi->regs + DSI_START),
+-		 readl(dsi->regs + DSI_MODE_CTRL),
+-		 readl(dsi->regs + DSI_PSCTRL),
+-		 readl(dsi->regs + DSI_SIZE_CON),
+-		 readl(dsi->regs + DSI_VSA_NL),
+-		 readl(dsi->regs + DSI_VBP_NL),
+-		 readl(dsi->regs + DSI_VFP_NL),
+-		 readl(dsi->regs + DSI_VACT_NL),
+-		 readl(dsi->regs + DSI_HSA_WC),
+-		 readl(dsi->regs + DSI_HBP_WC),
+-		 readl(dsi->regs + DSI_HFP_WC));
+ 
+ 	dsi->enabled = true;
+ }
+ 
+ static void mtk_output_dsi_disable(struct mtk_dsi *dsi)
+ {
+-	if (adopt_lk_display) {
+-		mtk_disp_trace("dsi output disable: adopted LK stream (left running)");
+-		return;
+-	}
+-
+ 	if (!dsi->enabled)
+ 		return;
+ 
+@@ -1427,23 +1134,20 @@ static ssize_t mtk_dsi_host_transfer(struct mipi_dsi_host *host,
+ 	u32 dsi_mode;
+ 	int ret, i;
+ 
+-	mtk_dsi_trace(dsi, "entry");
+ 	dsi_mode = readl(dsi->regs + DSI_MODE_CTRL);
+-	if ((dsi_mode & MODE) && !adopt_lk_display) {
+-		/* do not wait for an event that never latches here */
+-		mtk_dsi_force_cmd_mode(dsi);
+-		mtk_dsi_trace(dsi, "video stopped, command mode forced");
+-		ret = 0;
++	if (dsi_mode & MODE) {
++		mtk_dsi_stop(dsi);
++		ret = mtk_dsi_switch_to_cmd_mode(dsi, VM_DONE_INT_FLAG, 500);
++		if (ret)
++			goto restore_dsi_mode;
+ 	}
+ 
+ 	if (MTK_DSI_HOST_IS_READ(msg->type))
+ 		irq_flag |= LPRX_RD_RDY_INT_FLAG;
+ 
+ 	mtk_dsi_lane_ready(dsi);
+-	mtk_dsi_trace(dsi, "lane ready");
+ 
+ 	ret = mtk_dsi_host_send_cmd(dsi, msg, irq_flag);
+-	mtk_dsi_trace(dsi, ret ? "send cmd FAILED" : "send cmd ok");
+ 	if (ret)
+ 		goto restore_dsi_mode;
+ 
+@@ -1554,15 +1258,6 @@ static int mtk_dsi_probe(struct platform_device *pdev)
+ 		return dev_err_probe(&pdev->dev, ret, "Failed to request DSI irq\n");
+ 	}
+ 
+-	/*
+-	 * Record the interrupt number: the console this board is debugged over
+-	 * truncates /proc/interrupts, so knowing the number here lets it be
+-	 * matched unambiguously to a line in the register dump or a storm.
+-	 */
+-	dev_info(dev, "ready: irq %d, %u lanes\n", irq_num, dsi->lanes);
+-	mtk_disp_trace_init();
+-	mtk_disp_trace("dsi probe done: irq %d lanes %u", irq_num, dsi->lanes);
+-
+ 	dsi->bridge.of_node = dev->of_node;
+ 	dsi->bridge.type = DRM_MODE_CONNECTOR_DSI;
+ 
+@@ -1597,19 +1292,6 @@ static const struct mtk_dsi_driver_data mt8183_dsi_driver_data = {
+ 	.has_size_ctl = true,
+ };
+ 
+-/*
+- * MT6893 shares the DSI IP generation of MT8183: command queue at 0x200,
+- * VM command at 0x130 and the shadow debug register at 0x190.  Unlike MT8183
+- * the vendor driver for this SoC never writes the shadow control bits (its
+- * DSI data has no shadow support), so .has_shadow_ctl is left false.
+- */
+-static const struct mtk_dsi_driver_data mt6893_dsi_driver_data = {
+-	.reg_cmdq_off = 0x200,
+-	.reg_vm_cmd_off = 0x130,
+-	.reg_shadow_dbg_off = 0x190,
+-	.has_size_ctl = true,
+-};
+-
+ static const struct mtk_dsi_driver_data mt8186_dsi_driver_data = {
+ 	.reg_cmdq_off = 0xd00,
+ 	.reg_vm_cmd_off = 0x200,
+@@ -1633,7 +1315,6 @@ static const struct of_device_id mtk_dsi_of_match[] = {
+ 	{ .compatible = "mediatek,mt8167-dsi", .data = &mt2701_dsi_driver_data },
+ 	{ .compatible = "mediatek,mt8173-dsi", .data = &mt8173_dsi_driver_data },
+ 	{ .compatible = "mediatek,mt8183-dsi", .data = &mt8183_dsi_driver_data },
+-	{ .compatible = "mediatek,mt6893-dsi", .data = &mt6893_dsi_driver_data },
+ 	{ .compatible = "mediatek,mt8186-dsi", .data = &mt8186_dsi_driver_data },
+ 	{ .compatible = "mediatek,mt8188-dsi", .data = &mt8188_dsi_driver_data },
+ 	{ /* sentinel */ }
+diff --git a/drivers/soc/mediatek/mt6893-mmsys.h b/drivers/soc/mediatek/mt6893-mmsys.h
+deleted file mode 100644
+index 1e0a8fe2a..000000000
+--- a/drivers/soc/mediatek/mt6893-mmsys.h
++++ /dev/null
+@@ -1,141 +0,0 @@
+-/* SPDX-License-Identifier: GPL-2.0-only */
+-/*
+- * MT6893 (and the closely related MT6885) MMSYS routing.
+- *
+- * The register offsets and bit values below are not guesses: they come from the
+- * MT6885/MT6893 display driver of the vendor kernel for this very device
+- * (drivers/gpu/drm/mediatek/mtk_drm_ddp.c, functions mtk_ddp_mout_en_MT6885(),
+- * mtk_ddp_sel_in_MT6885(), mtk_ddp_sout_sel_MT6885(), and
+- * mtk_ddp_insert_dsc_prim_MT6885()), cross-checked against
+- * drivers/misc/mediatek/video/mt6893/dispsys/ddp_reg_mmsys.h.
+- *
+- * Note that this SoC belongs to the MT6885 display generation, which is *not*
+- * register compatible with mt8183/mt8192: the same offsets carry different
+- * meanings (e.g. 0x0f4c is OVL2_2L_MOUT_EN on mt8192 but MMSYS_OVL_CON here).
+- */
+-
+-#ifndef __SOC_MEDIATEK_MT6893_MMSYS_H
+-#define __SOC_MEDIATEK_MT6893_MMSYS_H
+-
+-/* Register offsets */
+-#define MT6893_DISP_AAL0_SEL_IN			0x650
+-#define MT6893_DISP_COLOR0_OUT_SEL_IN		0x658
+-#define MT6893_DISP_CCORR0_SOUT_SEL		0xeb4
+-#define MT6893_DISP_RDMA0_SEL_IN		0xf34
+-#define MT6893_DISP_RDMA0_SOUT_SEL		0xf38
+-#define MT6893_DISP_RDMA0_RSZ0_SEL_IN		0xf3c
+-#define MT6893_DISP_RDMA0_RSZ0_SOUT_SEL		0xf40
+-#define MT6893_DISP_DSC_WRAP_SOUT_SEL		0xf48
+-#define MT6893_MMSYS_OVL_CON			0xf4c
+-#define MT6893_DISP_DITHER0_MOUT_EN		0xf50
+-#define MT6893_DSI0_SEL_IN			0xf54
+-#define MT6893_DISP_OVL0_BLENDOUT_SOUT_SEL	0xf6c
+-#define MT6893_DISP_TOVL0_OUT1_SEL_IN		0xf70
+-#define MT6893_DISP_TOVL0_OUT1_MOUT_EN		0xf74
+-#define MT6893_DISP_DSI0_DSC_WRAP_SOUT_SEL	0xf80
+-#define MT6893_DISP_RDMA4_PQ0_MERGE0_SEL_IN	0xf88
+-#define MT6893_DISP_PQ0_SOUT_SEL		0xff8
+-
+-/* Bit values */
+-#define MT6893_MMSYS_OVL0_BLENDOUT_SOUT			BIT(0)
+-#define MT6893_OVL0_BLENDOUT_SOUT_TO_TOVL0_OUT1		0x1
+-#define MT6893_TOVL0_OUT1_SEL_IN_FROM_OVL0_BLENDOUT	0x1
+-#define MT6893_TOVL0_OUT1_MOUT_EN_TO_RDMA0		BIT(0)
+-#define MT6893_RDMA0_SEL_IN_FROM_TOVL0_OUT1_MOUT	0x0
+-#define MT6893_RDMA0_SOUT_SEL_TO_RDMA0_RSZ0		0x0
+-#define MT6893_RDMA0_RSZ0_SEL_IN_FROM_RDMA0_SOUT	0x0
+-#define MT6893_RDMA0_RSZ0_SOUT_SEL_TO_COLOR0		0x1
+-#define MT6893_COLOR0_OUT_SEL_IN_FROM_COLOR0		0x0
+-#define MT6893_CCORR0_SOUT_SEL_TO_AAL0			0x1
+-#define MT6893_AAL0_SEL_IN_FROM_CCORR0_SOUT		0x1
+-#define MT6893_DITHER0_MOUT_EN_TO_DSI0			BIT(0)
+-#define MT6893_DITHER0_MOUT_EN_TO_PQ0_SOUT		BIT(3)
+-#define MT6893_DSI0_SEL_IN_FROM_DITHER0_MOUT		0x1
+-#define MT6893_DSI0_SEL_IN_FROM_DSC_WRAP0		0x3
+-#define MT6893_DSI0_INPUT_FROM_DSC_WRAP0		0x1
+-#define MT6893_DSI0_INPUT_BYPASS_DSC_WRAP		0x0
+-#define MT6893_DSC_WRAP_SOUT_TO_DSI0			0x0
+-#define MT6893_PQ0_SOUT_TO_RDMA4_PQ0_MERGE0_SEL_IN	0x1
+-#define MT6893_RDMA4_PQ0_MERGE0_SEL_IN_FROM_PQ0		0x1
+-
+-/*
+- * Main display path used by the board: OVL0 -> RDMA0 -> COLOR0 -> CCORR ->
+- * AAL0 -> GAMMA -> POSTMASK0 -> DITHER0 -> DSI0.
+- *
+- * The mainline DRM path walker only knows about component-to-component hops, so
+- * the intermediate muxes of this SoC (TOVL0_OUT1 between OVL0 and RDMA0, the
+- * RDMA0/RSZ0 mux between RDMA0 and COLOR0, PQ0_SOUT between DITHER0 and the DSC
+- * wrap) are expressed as several route entries for the same hop.  Each entry is
+- * applied in order, so a hop can program more than one register.
+- */
+-static const struct mtk_mmsys_routes mmsys_mt6893_routing_table[] = {
+-	/*
+-	 * OVL0 -> RDMA0.  OVL0's blend output leaves through the TOVL0_OUT1
+-	 * mux; there is no direct OVL0->RDMA0 gate.
+-	 */
+-	MMSYS_ROUTE(OVL, 0, RDMA, 0, MT6893_MMSYS_OVL_CON,
+-		    MT6893_MMSYS_OVL0_BLENDOUT_SOUT,
+-		    MT6893_MMSYS_OVL0_BLENDOUT_SOUT),
+-	/* ...and do not feed OVL0_2L into OVL0 (bit 3 was already clear in LK's
+-	 * 0x91; keeping the write makes the intent explicit) */
+-	MMSYS_ROUTE(OVL, 0, RDMA, 0, MT6893_MMSYS_OVL_CON,
+-		    BIT(3), 0x0),
+-	/*
+-	 * Leave the rest of MMSYS_OVL_CON alone.  It read 0x91 on this board and
+-	 * those extra bits are the *bootloader's* blendout enables: the frame
+-	 * interrupts show LK displays through OVL0_2L (0x14001000, virq 286 was
+-	 * taking 3453-5187 interrupts per boot), so clearing them took the
+-	 * visible picture away - which is exactly what happened when this cleared
+-	 * bits 4 and 7 (screen went from "LK logo" to fully black).
+-	 */
+-	MMSYS_ROUTE(OVL, 0, RDMA, 0, MT6893_DISP_OVL0_BLENDOUT_SOUT_SEL,
+-		    0x1, MT6893_OVL0_BLENDOUT_SOUT_TO_TOVL0_OUT1),
+-	MMSYS_ROUTE(OVL, 0, RDMA, 0, MT6893_DISP_TOVL0_OUT1_SEL_IN,
+-		    0x1, MT6893_TOVL0_OUT1_SEL_IN_FROM_OVL0_BLENDOUT),
+-	MMSYS_ROUTE(OVL, 0, RDMA, 0, MT6893_DISP_TOVL0_OUT1_MOUT_EN,
+-		    MT6893_TOVL0_OUT1_MOUT_EN_TO_RDMA0,
+-		    MT6893_TOVL0_OUT1_MOUT_EN_TO_RDMA0),
+-	MMSYS_ROUTE(OVL, 0, RDMA, 0, MT6893_DISP_RDMA0_SEL_IN,
+-		    0x1, MT6893_RDMA0_SEL_IN_FROM_TOVL0_OUT1_MOUT),
+-
+-	/*
+-	 * RDMA0 -> COLOR0 goes through the RDMA0_RSZ0 mux (RDMA0 can also feed
+-	 * DSI0 directly, which is not the path used here).
+-	 */
+-	MMSYS_ROUTE(RDMA, 0, COLOR, 0, MT6893_DISP_RDMA0_SOUT_SEL,
+-		    0x1, MT6893_RDMA0_SOUT_SEL_TO_RDMA0_RSZ0),
+-	MMSYS_ROUTE(RDMA, 0, COLOR, 0, MT6893_DISP_RDMA0_RSZ0_SEL_IN,
+-		    0x1, MT6893_RDMA0_RSZ0_SEL_IN_FROM_RDMA0_SOUT),
+-	MMSYS_ROUTE(RDMA, 0, COLOR, 0, MT6893_DISP_RDMA0_RSZ0_SOUT_SEL,
+-		    0x3, MT6893_RDMA0_RSZ0_SOUT_SEL_TO_COLOR0),
+-
+-	/* COLOR0 -> CCORR */
+-	MMSYS_ROUTE(COLOR, 0, CCORR, , MT6893_DISP_COLOR0_OUT_SEL_IN,
+-		    0x1, MT6893_COLOR0_OUT_SEL_IN_FROM_COLOR0),
+-
+-	/* CCORR -> AAL0 (the CCORR -> MDP_AAL detour is not used) */
+-	MMSYS_ROUTE(CCORR, , AAL, 0, MT6893_DISP_CCORR0_SOUT_SEL,
+-		    0x1, MT6893_CCORR0_SOUT_SEL_TO_AAL0),
+-	MMSYS_ROUTE(CCORR, , AAL, 0, MT6893_DISP_AAL0_SEL_IN,
+-		    0x1, MT6893_AAL0_SEL_IN_FROM_CCORR0_SOUT),
+-
+-	/*
+-	 * DITHER0 -> DSI0, uncompressed.  DSI0's input mux has to be moved away
+-	 * from the DSC wrap explicitly: the bootloader leaves the panel running
+-	 * with DSC enabled, i.e. with 0xf80 programmed to 1.
+-	 */
+-	MMSYS_ROUTE(DITHER, 0, DSI, 0, MT6893_DISP_DITHER0_MOUT_EN,
+-		    MT6893_DITHER0_MOUT_EN_TO_DSI0,
+-		    MT6893_DITHER0_MOUT_EN_TO_DSI0),
+-	/* ...and undo the bootloader's DITHER0 -> PQ0_SOUT (DSC) feed */
+-	MMSYS_ROUTE(DITHER, 0, DSI, 0, MT6893_DISP_DITHER0_MOUT_EN,
+-		    MT6893_DITHER0_MOUT_EN_TO_PQ0_SOUT, 0x0),
+-	MMSYS_ROUTE(DITHER, 0, DSI, 0, MT6893_DSI0_SEL_IN,
+-		    0x3, MT6893_DSI0_SEL_IN_FROM_DITHER0_MOUT),
+-	MMSYS_ROUTE(DITHER, 0, DSI, 0, MT6893_DISP_DSI0_DSC_WRAP_SOUT_SEL,
+-		    0x1, MT6893_DSI0_INPUT_BYPASS_DSC_WRAP),
+-	MMSYS_ROUTE(DITHER, 0, DSI, 0, MT6893_DISP_DSC_WRAP_SOUT_SEL,
+-		    0x1, MT6893_DSC_WRAP_SOUT_TO_DSI0),
+-};
+-
+-#endif /* __SOC_MEDIATEK_MT6893_MMSYS_H */
+diff --git a/drivers/soc/mediatek/mtk-mmsys.c b/drivers/soc/mediatek/mtk-mmsys.c
+index 574d9e5b2..2f3e0778b 100644
+--- a/drivers/soc/mediatek/mtk-mmsys.c
++++ b/drivers/soc/mediatek/mtk-mmsys.c
+@@ -22,7 +22,6 @@
+ #include "mt8192-mmsys.h"
+ #include "mt8195-mmsys.h"
+ #include "mt8365-mmsys.h"
+-#include "mt6893-mmsys.h"
+ 
+ #define MMSYS_SW_RESET_PER_REG 32
+ 
+@@ -113,12 +112,6 @@ static const struct mtk_mmsys_driver_data mt8188_vppsys1_driver_data = {
+ 	.is_vppsys = true,
+ };
+ 
+-static const struct mtk_mmsys_driver_data mt6893_mmsys_driver_data = {
+-	.clk_driver = "clk-mt6893-mm",
+-	.routes = mmsys_mt6893_routing_table,
+-	.num_routes = ARRAY_SIZE(mmsys_mt6893_routing_table),
+-};
+-
+ static const struct mtk_mmsys_driver_data mt8192_mmsys_driver_data = {
+ 	.clk_driver = "clk-mt8192-mm",
+ 	.routes = mmsys_mt8192_routing_table,
+@@ -401,21 +394,6 @@ static int mtk_mmsys_probe(struct platform_device *pdev)
+ 	struct mtk_mmsys *mmsys;
+ 	int ret;
+ 
+-	/*
+-	 * Skip the "mediatek-drm" child this driver creates below.  That child
+-	 * inherits our of_node (so that mtk_drm_probe() finds its match_data)
+-	 * and our memory resources, which means the platform bus matches
+-	 * mtk_mmsys_drv against it too and the second
+-	 * devm_platform_ioremap_resource() fails:
+-	 *
+-	 *   mtk-mmsys mediatek-drm.7.auto: error -EBUSY: can't request region
+-	 *                                  for resource [mem 0x14116000-...]
+-	 *
+-	 * Only the device instantiated from the device tree has id -1.
+-	 */
+-	if (pdev->id != PLATFORM_DEVID_NONE)
+-		return -ENODEV;
+-
+ 	mmsys = devm_kzalloc(dev, sizeof(*mmsys), GFP_KERNEL);
+ 	if (!mmsys)
+ 		return -ENOMEM;
+@@ -459,44 +437,8 @@ static int mtk_mmsys_probe(struct platform_device *pdev)
+ 	if (mmsys->data->is_vppsys)
+ 		goto out_probe_done;
+ 
+-	/*
+-	 * Create the DRM master explicitly instead of with
+-	 * platform_device_register_data(): the v2 stack's mtk_drm_probe() calls
+-	 * of_device_get_match_data(), so the child device must carry the mmsys
+-	 * of_node (the parent's) - otherwise match_data is NULL and the probe
+-	 * dereferences it.
+-	 */
+-	drm = platform_device_alloc("mediatek-drm", PLATFORM_DEVID_AUTO);
+-	if (drm) {
+-		/*
+-		 * The master matches on the display compatible, which lives on the
+-		 * dispsys_config node - not necessarily on the node this driver
+-		 * bound to (the boot log showed the child inheriting "/dis0", which
+-		 * carries no such compatible, so of_device_get_match_data() was 0
+-		 * and mtk_drm_probe() dereferenced it).  Pick the node that really
+-		 * has it and hand it to the child as its fwnode.
+-		 */
+-		struct device_node *np = pdev->dev.of_node;
+-
+-		if (!of_device_is_compatible(np, "mediatek,mt6893-disp")) {
+-			struct device_node *alt =
+-				of_find_compatible_node(NULL, NULL,
+-							"mediatek,mt6893-disp");
+-
+-			if (alt)
+-				np = alt;
+-		}
+-		drm->dev.parent = &pdev->dev;
+-		device_set_node(&drm->dev, of_fwnode_handle(np));
+-		/* the master ioremaps the mmsys windows: hand it our resources */
+-		platform_device_add_resources(drm, pdev->resource, pdev->num_resources);
+-		if (platform_device_add(drm)) {
+-			platform_device_put(drm);
+-			drm = ERR_PTR(-ENODEV);
+-		}
+-	} else {
+-		drm = ERR_PTR(-ENOMEM);
+-	}
++	drm = platform_device_register_data(&pdev->dev, "mediatek-drm",
++					    PLATFORM_DEVID_AUTO, NULL, 0);
+ 	if (IS_ERR(drm)) {
+ 		platform_device_unregister(clks);
+ 		return PTR_ERR(drm);
+@@ -529,7 +471,6 @@ static const struct of_device_id of_match_mtk_mmsys[] = {
+ 	{ .compatible = "mediatek,mt8188-vdosys1", .data = &mt8188_vdosys1_driver_data },
+ 	{ .compatible = "mediatek,mt8188-vppsys0", .data = &mt8188_vppsys0_driver_data },
+ 	{ .compatible = "mediatek,mt8188-vppsys1", .data = &mt8188_vppsys1_driver_data },
+-	{ .compatible = "mediatek,mt6893-mmsys", .data = &mt6893_mmsys_driver_data },
+ 	{ .compatible = "mediatek,mt8192-mmsys", .data = &mt8192_mmsys_driver_data },
+ 	/* "mediatek,mt8195-mmsys" compatible is deprecated */
+ 	{ .compatible = "mediatek,mt8195-mmsys", .data = &mt8195_vdosys0_driver_data },
+diff --git a/drivers/soc/mediatek/mtk-mutex.c b/drivers/soc/mediatek/mtk-mutex.c
+index 0fea7a1c0..eb5d381ff 100644
+--- a/drivers/soc/mediatek/mtk-mutex.c
++++ b/drivers/soc/mediatek/mtk-mutex.c
+@@ -91,38 +91,6 @@
+ #define MT8192_MUTEX_MOD_DISP_OVL2_2L		16
+ #define MT8192_MUTEX_MOD_DISP_RDMA4		17
+ 
+-/*
+- * MT6893 belongs to the MT6885 display generation.  The module bits come from
+- * the vendor kernel's mtk_drm_ddp.c (MT6885_MUTEX_MOD0_*), which is also what
+- * the vendor device tree of this very board is built against.
+- */
+-#define MT6893_MUTEX_MOD_DISP_OVL0		0
+-#define MT6893_MUTEX_MOD_DISP_OVL0_2L		1
+-#define MT6893_MUTEX_MOD_DISP_RDMA0		2
+-#define MT6893_MUTEX_MOD_DISP_WDMA0		3
+-#define MT6893_MUTEX_MOD_DISP_COLOR0		4
+-#define MT6893_MUTEX_MOD_DISP_CCORR0		5
+-#define MT6893_MUTEX_MOD_DISP_AAL0		6
+-#define MT6893_MUTEX_MOD_DISP_GAMMA0		7
+-#define MT6893_MUTEX_MOD_DISP_DITHER0		8
+-#define MT6893_MUTEX_MOD_DISP_DSI0		9
+-#define MT6893_MUTEX_MOD_DISP_RSZ0		10
+-#define MT6893_MUTEX_MOD_DISP_PWM0		11
+-#define MT6893_MUTEX_MOD_DISP_OVL1		12
+-#define MT6893_MUTEX_MOD_DISP_OVL1_2L		13
+-#define MT6893_MUTEX_MOD_DISP_RDMA1		14
+-#define MT6893_MUTEX_MOD_DISP_COLOR1		16
+-#define MT6893_MUTEX_MOD_DISP_CCORR1		17
+-#define MT6893_MUTEX_MOD_DISP_AAL1		18
+-#define MT6893_MUTEX_MOD_DISP_GAMMA1		19
+-#define MT6893_MUTEX_MOD_DISP_DITHER1		20
+-#define MT6893_MUTEX_MOD_DISP_DSI1		21
+-#define MT6893_MUTEX_MOD_DISP_POSTMASK0		25
+-#define MT6893_MUTEX_MOD_DISP_POSTMASK1		26
+-#define MT6893_MUTEX_MOD_DISP_MERGE0		27
+-#define MT6893_MUTEX_MOD_DISP_MERGE1		28
+-#define MT6893_MUTEX_MOD_DISP_DSC_WRAP0		29
+-
+ #define MT8183_MUTEX_MOD_DISP_RDMA0		0
+ #define MT8183_MUTEX_MOD_DISP_RDMA1		1
+ #define MT8183_MUTEX_MOD_DISP_OVL0		9
+@@ -586,31 +554,6 @@ static const u8 mt8188_mdp_mutex_table_mod[MUTEX_MOD_IDX_MAX] = {
+ 	[MUTEX_MOD_IDX_MDP_WROT3] = MT8195_MUTEX_MOD_MDP_WROT3,
+ };
+ 
+-static const u8 mt6893_mutex_mod[DDP_COMPONENT_ID_MAX] = {
+-	[DDP_COMPONENT_AAL0] = MT6893_MUTEX_MOD_DISP_AAL0,
+-	[DDP_COMPONENT_AAL1] = MT6893_MUTEX_MOD_DISP_AAL1,
+-	[DDP_COMPONENT_CCORR] = MT6893_MUTEX_MOD_DISP_CCORR0,
+-	[DDP_COMPONENT_COLOR0] = MT6893_MUTEX_MOD_DISP_COLOR0,
+-	[DDP_COMPONENT_COLOR1] = MT6893_MUTEX_MOD_DISP_COLOR1,
+-	[DDP_COMPONENT_DITHER0] = MT6893_MUTEX_MOD_DISP_DITHER0,
+-	[DDP_COMPONENT_DITHER1] = MT6893_MUTEX_MOD_DISP_DITHER1,
+-	[DDP_COMPONENT_DSC0] = MT6893_MUTEX_MOD_DISP_DSC_WRAP0,
+-	[DDP_COMPONENT_DSI0] = MT6893_MUTEX_MOD_DISP_DSI0,
+-	[DDP_COMPONENT_DSI1] = MT6893_MUTEX_MOD_DISP_DSI1,
+-	[DDP_COMPONENT_GAMMA] = MT6893_MUTEX_MOD_DISP_GAMMA0,
+-	[DDP_COMPONENT_MERGE0] = MT6893_MUTEX_MOD_DISP_MERGE0,
+-	[DDP_COMPONENT_MERGE1] = MT6893_MUTEX_MOD_DISP_MERGE1,
+-	[DDP_COMPONENT_OVL0] = MT6893_MUTEX_MOD_DISP_OVL0,
+-	[DDP_COMPONENT_OVL_2L0] = MT6893_MUTEX_MOD_DISP_OVL0_2L,
+-	[DDP_COMPONENT_OVL_2L1] = MT6893_MUTEX_MOD_DISP_OVL1_2L,
+-	[DDP_COMPONENT_OVL1] = MT6893_MUTEX_MOD_DISP_OVL1,
+-	[DDP_COMPONENT_POSTMASK0] = MT6893_MUTEX_MOD_DISP_POSTMASK0,
+-	[DDP_COMPONENT_PWM0] = MT6893_MUTEX_MOD_DISP_PWM0,
+-	[DDP_COMPONENT_RDMA0] = MT6893_MUTEX_MOD_DISP_RDMA0,
+-	[DDP_COMPONENT_RDMA1] = MT6893_MUTEX_MOD_DISP_RDMA1,
+-	[DDP_COMPONENT_WDMA0] = MT6893_MUTEX_MOD_DISP_WDMA0,
+-};
+-
+ static const u8 mt8192_mutex_mod[DDP_COMPONENT_ID_MAX] = {
+ 	[DDP_COMPONENT_AAL0] = MT8192_MUTEX_MOD_DISP_AAL0,
+ 	[DDP_COMPONENT_CCORR] = MT8192_MUTEX_MOD_DISP_CCORR0,
+@@ -869,20 +812,6 @@ static const struct mtk_mutex_data mt8188_vpp_mutex_driver_data = {
+ 	.mutex_table_mod = mt8188_mdp_mutex_table_mod,
+ };
+ 
+-static const struct mtk_mutex_data mt6893_mutex_driver_data = {
+-	.mutex_mod = mt6893_mutex_mod,
+-	/*
+-	 * The vendor driver programs MT6885_MUTEX_EOF_DSI0 = (SOF_DSI0 << 6)
+-	 * along with the SOF source, which is exactly what the mt8183 table
+-	 * provides.  Keep the DPI0 mapping of that table even though MT6893
+-	 * has no DPI block wired up.
+-	 */
+-	.mutex_sof = mt8183_mutex_sof,
+-	.mutex_mod_reg = MT8183_MUTEX0_MOD0,
+-	.mutex_mod1_reg = MT8183_MUTEX0_MOD1,
+-	.mutex_sof_reg = MT8183_MUTEX0_SOF0,
+-};
+-
+ static const struct mtk_mutex_data mt8192_mutex_driver_data = {
+ 	.mutex_mod = mt8192_mutex_mod,
+ 	.mutex_sof = mt8183_mutex_sof,
+@@ -1053,13 +982,6 @@ void mtk_mutex_enable(struct mtk_mutex *mutex)
+ 	WARN_ON(&mtx->mutex[mutex->id] != mutex);
+ 
+ 	writel(1, mtx->regs + DISP_REG_MUTEX_EN(mutex->id));
+-
+-	dev_info(mtx->dev, "mutex %u enabled: EN=%x MOD=%x SOF=%x\n",
+-		 mutex->id,
+-		 readl(mtx->regs + DISP_REG_MUTEX_EN(mutex->id)),
+-		 readl(mtx->regs + DISP_REG_MUTEX_MOD(mtx, mutex->id, mutex->id)),
+-		 readl(mtx->regs +
+-			DISP_REG_MUTEX_SOF(mtx->data->mutex_sof_reg, mutex->id)));
+ }
+ EXPORT_SYMBOL_GPL(mtk_mutex_enable);
+ 
+@@ -1219,7 +1141,6 @@ static const struct of_device_id mutex_driver_dt_match[] = {
+ 	{ .compatible = "mediatek,mt8186-mdp3-mutex", .data = &mt8186_mdp_mutex_driver_data },
+ 	{ .compatible = "mediatek,mt8188-disp-mutex", .data = &mt8188_mutex_driver_data },
+ 	{ .compatible = "mediatek,mt8188-vpp-mutex",  .data = &mt8188_vpp_mutex_driver_data },
+-	{ .compatible = "mediatek,mt6893-disp-mutex", .data = &mt6893_mutex_driver_data },
+ 	{ .compatible = "mediatek,mt8192-disp-mutex", .data = &mt8192_mutex_driver_data },
+ 	{ .compatible = "mediatek,mt8195-disp-mutex", .data = &mt8195_mutex_driver_data },
+ 	{ .compatible = "mediatek,mt8195-vpp-mutex",  .data = &mt8195_vpp_mutex_driver_data },
+-- 
+2.43.0
+

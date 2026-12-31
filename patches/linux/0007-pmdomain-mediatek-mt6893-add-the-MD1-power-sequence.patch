@@ -1,0 +1,114 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: miyoubiix <dayesofficial@gmail.com>
+Date: Tue, 29 Dec 2026 08:40:11 +0200
+Subject: [PATCH] pmdomain: mediatek: mt6893: add the MD1 power sequence
+
+Use the primary SPM status bit and the three MD1 bus protection steps.
+Wait for MD1 to power down before isolating its buck supply and asserting
+reset. Limit this ordering to domains that explicitly request it.
+
+Taken from the MT6885 port (mt6889 ec9b60f2a81a); the vendor kernel of agate
+does the same steps with the same masks (spm_mtcmos_ctrl_md1).
+
+[agate: put the domain into the mt6893 table]
+---
+ drivers/pmdomain/mediatek/mt6893-pm-domains.h | 24 +++++++++++++++++++
+ drivers/pmdomain/mediatek/mtk-pm-domains.c    | 15 +++++++++++-
+ drivers/pmdomain/mediatek/mtk-pm-domains.h    |  1 +
+ .../dt-bindings/power/mediatek,mt6893-power.h |  1 +
+ 4 files changed, 40 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/pmdomain/mediatek/mt6893-pm-domains.h b/drivers/pmdomain/mediatek/mt6893-pm-domains.h
+index c9e2aa511..4bd02dd69 100644
+--- a/drivers/pmdomain/mediatek/mt6893-pm-domains.h
++++ b/drivers/pmdomain/mediatek/mt6893-pm-domains.h
+@@ -575,6 +575,30 @@ static const struct scpsys_domain_data scpsys_domain_data_mt6893[] = {
+ 		.sram_pdn_ack_bits = BIT(12),
+ 		.caps = MTK_SCPD_KEEP_DEFAULT_OFF,
+ 	},
++	[MT6893_POWER_DOMAIN_MD] = {
++		.name = "md",
++		.sta_mask = BIT(0),
++		.ctl_offs = 0x300,
++		/* Only the primary status register reports MD1. */
++		.pwr_sta_offs = 0x16c,
++		.pwr_sta2nd_offs = 0x16c,
++		.ext_buck_iso_offs = 0x398,
++		.ext_buck_iso_mask = GENMASK(1, 0),
++		.bp_cfg = {
++			BUS_PROT_WR_IGN(INFRA, BIT(7), MT8192_TOP_AXI_PROT_EN_SET,
++					MT8192_TOP_AXI_PROT_EN_CLR,
++					MT8192_TOP_AXI_PROT_EN_STA1),
++			BUS_PROT_WR_IGN(INFRA, BIT(10) | BIT(21) | BIT(29),
++					0xb84, 0xb88, 0xb90),
++			BUS_PROT_WR_IGN(INFRA, GENMASK(7, 6),
++					MT6893_TOP_AXI_PROT_EN_SUB_INFRA_VDNR_SET,
++					MT6893_TOP_AXI_PROT_EN_SUB_INFRA_VDNR_CLR,
++					MT6893_TOP_AXI_PROT_EN_SUB_INFRA_VDNR_STA1),
++		},
++		.caps = MTK_SCPD_MODEM_PWRSEQ | MTK_SCPD_EXT_BUCK_ISO |
++			MTK_SCPD_ISO_AFTER_PWR_OFF | MTK_SCPD_KEEP_DEFAULT_OFF |
++			MTK_SCPD_ACTIVE_WAKEUP,
++	},
+ };
+ 
+ static const struct scpsys_soc_data mt6893_scpsys_data = {
+diff --git a/drivers/pmdomain/mediatek/mtk-pm-domains.c b/drivers/pmdomain/mediatek/mtk-pm-domains.c
+index f0fa79e01..da69fdd22 100644
+--- a/drivers/pmdomain/mediatek/mtk-pm-domains.c
++++ b/drivers/pmdomain/mediatek/mtk-pm-domains.c
+@@ -653,6 +653,18 @@ static int scpsys_modem_pwrseq_off(struct scpsys_domain *pd)
+ 
+ 	regmap_clear_bits(scpsys->base, pd->data->ctl_offs, PWR_ON_BIT);
+ 
++	/* MT6893 MD1 must acknowledge power loss before buck isolation. */
++	if (MTK_SCPD_CAPS(pd, MTK_SCPD_ISO_AFTER_PWR_OFF)) {
++		ret = readx_poll_timeout(scpsys_domain_is_on, pd, tmp, !tmp,
++					 MTK_POLL_DELAY_US, MTK_POLL_TIMEOUT);
++		if (ret)
++			return ret;
++		regmap_set_bits(scpsys->base, pd->data->ext_buck_iso_offs,
++				pd->data->ext_buck_iso_mask);
++		regmap_clear_bits(scpsys->base, pd->data->ctl_offs, PWR_RST_B_BIT);
++		return 0;
++	}
++
+ 	if (!MTK_SCPD_CAPS(pd, MTK_SCPD_SKIP_RESET_B))
+ 		regmap_clear_bits(scpsys->base, pd->data->ctl_offs, PWR_RST_B_BIT);
+ 
+@@ -800,7 +812,8 @@ static int scpsys_power_off_internal(struct scpsys_domain *pd)
+ 			return ret;
+ 	}
+ 
+-	if (pd->data->ext_buck_iso_offs && MTK_SCPD_CAPS(pd, MTK_SCPD_EXT_BUCK_ISO))
++	if (pd->data->ext_buck_iso_offs && MTK_SCPD_CAPS(pd, MTK_SCPD_EXT_BUCK_ISO) &&
++	    !MTK_SCPD_CAPS(pd, MTK_SCPD_ISO_AFTER_PWR_OFF))
+ 		regmap_set_bits(scpsys->base, pd->data->ext_buck_iso_offs,
+ 				pd->data->ext_buck_iso_mask);
+ 
+diff --git a/drivers/pmdomain/mediatek/mtk-pm-domains.h b/drivers/pmdomain/mediatek/mtk-pm-domains.h
+index 45da83e9d..10b8013b8 100644
+--- a/drivers/pmdomain/mediatek/mtk-pm-domains.h
++++ b/drivers/pmdomain/mediatek/mtk-pm-domains.h
+@@ -19,6 +19,7 @@
+ #define MTK_SCPD_INFRA_PWR_CTL		BIT(12)
+ #define MTK_SCPD_SIMPLE_PWRSEQ		BIT(13)
+ #define MTK_SCPD_MODEM_SECURE_PWRSEQ	BIT(14)
++#define MTK_SCPD_ISO_AFTER_PWR_OFF	BIT(15)
+ #define MTK_SCPD_CAPS(_scpd, _x)	((_scpd)->data ?		\
+ 					 (_scpd)->data->caps & (_x) :	\
+ 					 (_scpd)->hwv_data->caps & (_x))
+diff --git a/include/dt-bindings/power/mediatek,mt6893-power.h b/include/dt-bindings/power/mediatek,mt6893-power.h
+index aeab51bb2..7e1c7e69f 100644
+--- a/include/dt-bindings/power/mediatek,mt6893-power.h
++++ b/include/dt-bindings/power/mediatek,mt6893-power.h
+@@ -31,5 +31,6 @@
+ #define MT6893_POWER_DOMAIN_CAM_RAWB		21
+ #define MT6893_POWER_DOMAIN_CAM_RAWC		22
+ #define MT6893_POWER_DOMAIN_DP_TX		23
++#define MT6893_POWER_DOMAIN_MD			24
+ 
+ #endif /* _DT_BINDINGS_POWER_MT6893_POWER_H */
+-- 
+2.43.0
+

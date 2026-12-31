@@ -1,0 +1,330 @@
+From 48c483732d232ba873fa69903d0b852196d2cd36 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 31 Dec 2026 16:00:45 +0200
+Subject: [PATCH] camera: a button for the flash
+
+The LEDs *:flash light up shortly before a picture is taken and go out when it is done.  For videos they are on while the recording runs.
+---
+ .../resources/icons/camera-flash-symbolic.svg |  4 ++
+ data/resources/resources.gresource.xml.in     |  1 +
+ data/resources/ui/camera.ui                   | 40 ++++++++---
+ src/lamp.rs                                   | 68 +++++++++++++++++++
+ src/main.rs                                   |  1 +
+ src/widgets/camera.rs                         | 46 ++++++++++++-
+ src/widgets/window.rs                         |  3 +
+ 7 files changed, 153 insertions(+), 10 deletions(-)
+ create mode 100644 data/resources/icons/camera-flash-symbolic.svg
+ create mode 100644 src/lamp.rs
+
+diff --git a/data/resources/icons/camera-flash-symbolic.svg b/data/resources/icons/camera-flash-symbolic.svg
+new file mode 100644
+index 0000000..daf00f3
+--- /dev/null
++++ b/data/resources/icons/camera-flash-symbolic.svg
+@@ -0,0 +1,4 @@
++<?xml version="1.0" encoding="UTF-8"?>
++<svg height="16px" viewBox="0 0 16 16" width="16px" xmlns="http://www.w3.org/2000/svg">
++    <path d="m 9.5 0 l -7 9 h 4.5 l -1.5 7 l 8 -10 h -5 z" fill="#2e3436"/>
++</svg>
+diff --git a/data/resources/resources.gresource.xml.in b/data/resources/resources.gresource.xml.in
+index 032e6fc..f8a2ca3 100644
+--- a/data/resources/resources.gresource.xml.in
++++ b/data/resources/resources.gresource.xml.in
+@@ -15,6 +15,7 @@
+   <gresource prefix="/org/gnome/Snapshot/icons/16x16/actions/">
+     <file alias="video-camera-symbolic.svg">icons/video-camera-symbolic.svg</file>
+     <file preprocess="xml-stripblanks" alias="cameras-symbolic.svg">icons/cameras-symbolic.svg</file>
++    <file preprocess="xml-stripblanks" alias="camera-flash-symbolic.svg">icons/camera-flash-symbolic.svg</file>
+     <file preprocess="xml-stripblanks" alias="camera-timer-symbolic.svg">icons/camera-timer-symbolic.svg</file>
+     <file preprocess="xml-stripblanks" alias ="external-link-symbolic.svg">icons/external-link-symbolic.svg</file>
+     <file preprocess="xml-stripblanks" alias ="pick-camera-alt2-symbolic.svg">icons/pick-camera-alt2-symbolic.svg</file>
+diff --git a/data/resources/ui/camera.ui b/data/resources/ui/camera.ui
+index 0b993e5..7f216ba 100644
+--- a/data/resources/ui/camera.ui
++++ b/data/resources/ui/camera.ui
+@@ -12,6 +12,7 @@
+         <setter object="multi_layout_view" property="layout-name">single_landscape_bp</setter>
+         <setter object="camera_mode_toggles" property="orientation">horizontal</setter>
+         <setter object="camera_controls" property="orientation">horizontal</setter>
++        <setter object="countdown_box" property="orientation">horizontal</setter>
+         <signal name="apply" handler="change_breakpoint" object="Camera" swapped="yes" />
+       </object>
+     </child>
+@@ -21,6 +22,7 @@
+         <setter object="multi_layout_view" property="layout-name">dual_portrait_bp</setter>
+         <setter object="camera_mode_toggles" property="orientation">vertical</setter>
+         <setter object="camera_controls" property="orientation">vertical</setter>
++        <setter object="countdown_box" property="orientation">vertical</setter>
+         <signal name="apply" handler="change_breakpoint" object="Camera" swapped="yes" />
+       </object>
+     </child>
+@@ -30,6 +32,7 @@
+         <setter object="multi_layout_view" property="layout-name">dual_landscape_bp</setter>
+         <setter object="camera_mode_toggles" property="orientation">horizontal</setter>
+         <setter object="camera_controls" property="orientation">horizontal</setter>
++        <setter object="countdown_box" property="orientation">horizontal</setter>
+         <signal name="apply" handler="change_breakpoint" object="Camera" swapped="yes" />
+       </object>
+     </child>
+@@ -119,16 +122,37 @@
+                         <child type="overlay">
+                           <object class="AdwMultiLayoutView" id="multi_layout_view">
+                             <child type="countdown-button">
+-                              <object class="GtkMenuButton">
+-                                <property name="menu-model">countdown_menu</property>
+-                                <property name="icon-name">camera-timer-symbolic</property>
++                              <object class="GtkBox" id="countdown_box">
++                                <property name="orientation">vertical</property>
++                                <property name="spacing">6</property>
+                                 <property name="valign">center</property>
+                                 <property name="halign">center</property>
+-                                <property name="tooltip-text" translatable="yes">Countdown</property>
+-                                <style>
+-                                  <class name="circular" />
+-                                  <class name="flat" />
+-                                </style>
++                                <child>
++                                  <object class="GtkMenuButton">
++                                    <property name="menu-model">countdown_menu</property>
++                                    <property name="icon-name">camera-timer-symbolic</property>
++                                    <property name="valign">center</property>
++                                    <property name="halign">center</property>
++                                    <property name="tooltip-text" translatable="yes">Countdown</property>
++                                    <style>
++                                      <class name="circular" />
++                                      <class name="flat" />
++                                    </style>
++                                  </object>
++                                </child>
++                                <child>
++                                  <object class="GtkToggleButton" id="flash_button">
++                                    <property name="icon-name">camera-flash-symbolic</property>
++                                    <property name="valign">center</property>
++                                    <property name="halign">center</property>
++                                    <property name="visible">False</property>
++                                    <property name="tooltip-text" translatable="yes">Flash</property>
++                                    <style>
++                                      <class name="circular" />
++                                      <class name="flat" />
++                                    </style>
++                                  </object>
++                                </child>
+                               </object>
+                             </child>
+                             <child type="primary-menu">
+diff --git a/src/lamp.rs b/src/lamp.rs
+new file mode 100644
+index 0000000..e2a46eb
+--- /dev/null
++++ b/src/lamp.rs
+@@ -0,0 +1,68 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++//! The LEDs next to the camera, used as a light for pictures and videos.
++//!
++//! The kernel shows them as `/sys/class/leds/*:flash`. logind sets their
++//! brightness for the user of the active session, no special rights needed.
++use std::path::Path;
++
++use gtk::prelude::*;
++use gtk::{gio, glib};
++
++const LEDS: &str = "/sys/class/leds";
++
++/// Names and highest brightness of the LEDs
++fn leds() -> Vec<(String, u32)> {
++    let Ok(entries) = std::fs::read_dir(LEDS) else {
++        return Vec::new();
++    };
++
++    entries
++        .flatten()
++        .filter_map(|entry| {
++            let name = entry.file_name().into_string().ok()?;
++            if !name.ends_with(":flash") {
++                return None;
++            }
++            let max = std::fs::read_to_string(Path::new(LEDS).join(&name).join("max_brightness"))
++                .ok()?
++                .trim()
++                .parse()
++                .ok()?;
++            Some((name, max))
++        })
++        .collect()
++}
++
++pub fn is_available() -> bool {
++    !leds().is_empty()
++}
++
++pub fn set_on(on: bool) {
++    let bus = match gio::bus_get_sync(gio::BusType::System, gio::Cancellable::NONE) {
++        Ok(bus) => bus,
++        Err(err) => {
++            log::error!("No system bus for the flash: {err}");
++            return;
++        }
++    };
++
++    for (name, max) in leds() {
++        let brightness: u32 = if on { max } else { 0 };
++        let parameters: glib::Variant = ("leds", name.as_str(), brightness).to_variant();
++
++        // Synchronous: the light has to be off before the application ends.
++        if let Err(err) = bus.call_sync(
++            Some("org.freedesktop.login1"),
++            "/org/freedesktop/login1/session/auto",
++            "org.freedesktop.login1.Session",
++            "SetBrightness",
++            Some(&parameters),
++            None,
++            gio::DBusCallFlags::NONE,
++            1000,
++            gio::Cancellable::NONE,
++        ) {
++            log::error!("Could not set the flash {name}: {err}");
++        }
++    }
++}
+diff --git a/src/main.rs b/src/main.rs
+index 324f5b0..169027c 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -3,6 +3,7 @@
+ mod config;
+ mod application;
+ mod enums;
++mod lamp;
+ mod utils;
+ mod widgets;
+ 
+diff --git a/src/widgets/camera.rs b/src/widgets/camera.rs
+index 47b393e..3861bd6 100644
+--- a/src/widgets/camera.rs
++++ b/src/widgets/camera.rs
+@@ -11,7 +11,10 @@ use gtk::{gio, glib};
+ 
+ use super::CameraControls;
+ use crate::enums::ControlsLayout;
+-use crate::{config, utils};
++use crate::{config, lamp, utils};
++
++/// Time between switching the lamp on and taking the picture
++const LAMP_DELAY: std::time::Duration = std::time::Duration::from_millis(1500);
+ 
+ mod imp {
+     use std::cell::{Cell, OnceCell, RefCell};
+@@ -42,6 +45,9 @@ mod imp {
+         /// GStreamer pipeline -- they never change `ViewfinderState`.
+         pub page_visible: Cell<bool>,
+ 
++        /// Whether we switched the lamp on. Someone else may use it, too.
++        pub lamp_on: Cell<bool>,
++
+         #[property(get, set = Self::set_capture_mode, explicit_notify, default)]
+         capture_mode: Cell<crate::CaptureMode>,
+ 
+@@ -60,6 +66,8 @@ mod imp {
+         #[template_child]
+         pub viewfinder: TemplateChild<aperture::Viewfinder>,
+         #[template_child]
++        pub flash_button: TemplateChild<gtk::ToggleButton>,
++        #[template_child]
+         pub flash_bin: TemplateChild<crate::FlashBin>,
+         #[template_child]
+         pub qr_screen_bin: TemplateChild<crate::QrScreenBin>,
+@@ -214,6 +222,17 @@ mod imp {
+                 }
+             ));
+ 
++            self.flash_button.set_visible(lamp::is_available());
++            self.flash_button.connect_toggled(glib::clone!(
++                #[weak]
++                obj,
++                move |button| {
++                    if obj.is_recording_active() {
++                        obj.set_lamp(button.is_active());
++                    }
++                }
++            ));
++
+             self.qr_screen_bin.set_viewfinder(self.viewfinder.clone());
+ 
+             obj.update_state();
+@@ -222,6 +241,7 @@ mod imp {
+                 #[weak]
+                 obj,
+                 move |viewfinder| {
++                    obj.set_lamp(viewfinder.is_recording() && obj.flash_enabled());
+                     if viewfinder.is_recording() {
+                         obj.set_shutter_mode(crate::ShutterMode::Recording);
+                         obj.show_recording_label();
+@@ -447,7 +467,17 @@ impl Camera {
+         let filename = utils::picture_file_name(format);
+         let path = utils::pictures_dir()?.join(filename);
+ 
+-        imp.viewfinder.take_picture(path)?;
++        if self.flash_enabled() {
++            self.set_lamp(true);
++            // Exposure and white balance have to follow the light.
++            glib::timeout_future(LAMP_DELAY).await;
++        }
++
++        if let Err(err) = imp.viewfinder.take_picture(path) {
++            self.set_lamp(false);
++            window.set_shutter_enabled(true);
++            return Err(err.into());
++        }
+         imp.flash_bin.flash();
+ 
+         let settings = imp.settings();
+@@ -458,6 +488,16 @@ impl Camera {
+         Ok(())
+     }
+ 
++    fn flash_enabled(&self) -> bool {
++        self.imp().flash_button.is_active()
++    }
++
++    fn set_lamp(&self, on: bool) {
++        if self.imp().lamp_on.replace(on) != on {
++            lamp::set_on(on);
++        }
++    }
++
+     fn camera_switched(&self) {
+         let provider = self.imp().provider.get().unwrap();
+ 
+@@ -543,6 +583,7 @@ impl Camera {
+             #[weak(rename_to = obj)]
+             self,
+             move |_, file| {
++                obj.set_lamp(false);
+                 let window = obj.root().and_downcast::<crate::Window>().unwrap();
+                 window.set_shutter_enabled(true);
+                 // TODO Maybe report error via toast on None
+@@ -566,6 +607,7 @@ impl Camera {
+     }
+ 
+     pub fn stop_stream(&self) {
++        self.set_lamp(false);
+         self.imp().viewfinder.stop_stream();
+     }
+ 
+diff --git a/src/widgets/window.rs b/src/widgets/window.rs
+index 8a3248b..f9171b7 100644
+--- a/src/widgets/window.rs
++++ b/src/widgets/window.rs
+@@ -235,6 +235,9 @@ mod imp {
+                 log::warn!("Failed to save window state, {err:?}");
+             }
+ 
++            // This also switches the lamp off
++            self.camera.stop_stream();
++
+             // Pass close request on to the parent
+             self.parent_close_request()
+         }
+-- 
+2.43.0
+

@@ -1,0 +1,972 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 31 Dec 2026 18:45:17 +0200
+Subject: [PATCH] iio: mt6885-nanohub: support the Xiaomi 11T
+
+Other sizes in shared memory, another form of the clock vote, light without the RGBW stream, the
+barometer, a mount matrix, and a compass with its hard-iron offsets and the heading.  No proximity:
+the firmware names no such sensor.  Sensors stay on while somebody reads them.
+
+The bootloader describes the region of the SCP image in its own tree, so ours has no node to compare
+with.  The kernel unmaps the region at boot, which is just as good a sign.
+---
+ drivers/iio/common/mt6885-nanohub/Kconfig   |  12 +-
+ drivers/iio/common/mt6885-nanohub/nanohub.c | 583 +++++++++++++++++++-
+ drivers/iio/common/mt6885-nanohub/scp.c     |  58 +-
+ drivers/iio/common/mt6885-nanohub/scp.h     |  12 +-
+ 4 files changed, 631 insertions(+), 34 deletions(-)
+
+diff --git a/drivers/iio/common/mt6885-nanohub/Kconfig b/drivers/iio/common/mt6885-nanohub/Kconfig
+index 2d842ba98..53011b25e 100644
+--- a/drivers/iio/common/mt6885-nanohub/Kconfig
++++ b/drivers/iio/common/mt6885-nanohub/Kconfig
+@@ -1,11 +1,15 @@
+ # SPDX-License-Identifier: GPL-2.0-only
+ config MTK_MT6885_NANOHUB
+-	bool "MediaTek MT6885 NanoHub on OPPO Reno5 Pro"
++	bool "MediaTek MT6885 and MT6893 NanoHub"
+ 	depends on IIO=y && ARM64 && ARCH_MEDIATEK && OF_RESERVED_MEM
+ 	depends on REGULATOR && MFD_SYSCON
+ 	select CRC32
++	select IIO_BUFFER
++	select IIO_TRIGGER
++	select IIO_TRIGGERED_BUFFER
+ 	help
+-	  Start the RISC-V SCP firmware supplied by the OPPO CPH2201
+-	  bootloader and provide IIO acceleration, angular velocity,
+-	  magnetic field and illuminance readings. Other MT6885-family
++	  Start the RISC-V SCP firmware supplied by the bootloader of the
++	  OPPO Reno5 Pro (CPH2201) or the Xiaomi 11T (agate) and provide IIO
++	  acceleration, angular velocity, magnetic field and illuminance
++	  readings. Other MT6885-family
+ 	  phones may use incompatible mailbox and shared memory layouts.
+diff --git a/drivers/iio/common/mt6885-nanohub/nanohub.c b/drivers/iio/common/mt6885-nanohub/nanohub.c
+index b68e81a90..196b27a0d 100644
+--- a/drivers/iio/common/mt6885-nanohub/nanohub.c
++++ b/drivers/iio/common/mt6885-nanohub/nanohub.c
+@@ -4,13 +4,22 @@
+ #include <linux/crc32.h>
+ #include <linux/delay.h>
+ #include <linux/firmware.h>
++#include <linux/iio/buffer_impl.h>
+ #include <linux/iio/iio.h>
++#include <linux/iio/trigger.h>
++#include <linux/iio/trigger_consumer.h>
++#include <linux/iio/triggered_buffer.h>
+ #include <linux/io.h>
++#include <linux/math64.h>
+ #include <linux/mod_devicetable.h>
+ #include <linux/mutex.h>
++#include <linux/of.h>
+ #include <linux/platform_device.h>
++#include <linux/pm.h>
++#include <linux/sizes.h>
+ #include <linux/unaligned.h>
+ #include <linux/wait.h>
++#include <linux/workqueue.h>
+ 
+ #include "scp.h"
+ 
+@@ -19,6 +28,8 @@
+ #define TYPE_MAGN	2
+ #define TYPE_GYRO	4
+ #define TYPE_LIGHT	5
++#define TYPE_PRESSURE	6	/* Pa */
++#define TYPE_MAX	TYPE_PRESSURE
+ #define TYPE_RGBW	70
+ 
+ #define CHRE_SYNC	0x31
+@@ -32,6 +43,7 @@
+ #define CHRE_CMD_LEN	20
+ #define CHRE_RATE_HZ	(20 * 1024)
+ #define CHRE_RGBW_RATE	(10 * 1024)
++#define CHRE_ON_CHANGE	0xFFFFFF01
+ #define CHRE_CFG_DATA	3
+ #define CHRE_CFG_SIZE	48
+ #define CALIBRATION_FILE "mediatek/cph2201-nanohub-cal.bin"
+@@ -41,25 +53,46 @@
+ #define HUB_SET_CUST	5
+ #define HUB_SENSOR_INFO	12
+ #define HUB_NAME_LEN	16
++#define HUB_TYPES	96
+ #define HUB_NOTIFY	6
+ #define HUB_INIT_DONE	0
+ #define HUB_FIFO_FULL	1
+ #define HUB_DIRECT_PUSH	4
+ #define HUB_REQ_SIZE	48
+ #define HUB_TIMEOUT_MS	500
++/* A sensor nobody asks about any more goes off after this time. */
++#define HUB_IDLE_MS	5000
+ #define FIFO_HEADER	16
+ #define FIFO_EVENT_SIZE	44
+ #define FIFO_BYTES	rounddown(NANOHUB_FIFO_SIZE - FIFO_HEADER, FIFO_EVENT_SIZE)
+ 
++struct mt6885_hub_info {
++	struct mt6885_scp_info scp;
++	const u8 *sensors;
++	u32 num_sensors;
++	const struct iio_chan_spec *channels;
++	u32 num_channels;
++	/* where the measured brightness arrives */
++	u8 light_stream;
++	/* sensors stay on between two readings, see mt6885_sample_running() */
++	bool keep_running;
++};
++
+ struct mt6885_sample {
+ 	u64 timestamp;
+ 	unsigned long expires;
++	unsigned long asked;
++	bool running;
++	bool valid;
+ 	s32 values[3];
+ };
+ 
+ struct mt6885_hub {
+ 	struct mt6885_client client;
++	const struct mt6885_hub_info *info;
+ 	struct device *dev;
++	struct delayed_work idle;
++	struct iio_mount_matrix mount;
+ 	struct mutex lock;
+ 	struct completion initialized;
+ 	struct completion response;
+@@ -71,8 +104,10 @@ struct mt6885_hub {
+ 	wait_queue_head_t events;
+ 	u32 rp;
+ 	u32 wp;
+-	struct mt6885_sample samples[TYPE_LIGHT + 1];
+-	char names[TYPE_LIGHT + 1][HUB_NAME_LEN + 1];
++	struct mt6885_sample samples[TYPE_MAX + 1];
++	char names[TYPE_MAX + 1][HUB_NAME_LEN + 1];
++	/* what the magnets of the phone itself add, 0.01 microtesla */
++	int magn_bias[3];
+ };
+ 
+ static void mt6885_receive(struct mt6885_client *client, u32 id, const u8 *data, u32 len)
+@@ -237,13 +272,23 @@ static int mt6885_config(struct mt6885_hub *hub, u8 type, u8 action, u32 rate, c
+ 
+ static int mt6885_sensor_power(struct mt6885_hub *hub, u8 type, bool enable)
+ {
++	int ret;
++
+ 	/*
+ 	 * TCS3701 uses LIGHT for identification and calibration. The
+ 	 * measured brightness arrives on the separate RGBW stream.
+ 	 */
+-	if (type == TYPE_LIGHT)
++	if (type == TYPE_LIGHT && hub->info->light_stream == TYPE_RGBW)
+ 		return mt6885_config(hub, TYPE_RGBW, enable, CHRE_RGBW_RATE, NULL);
+-	return mt6885_config(hub, type, enable, CHRE_RATE_HZ, NULL);
++	if (type == TYPE_LIGHT) {
++		/* It may only know how to report changes. */
++		ret = mt6885_config(hub, type, enable, CHRE_RGBW_RATE, NULL);
++		if (ret == -EREMOTEIO)
++			ret = mt6885_config(hub, type, enable, CHRE_ON_CHANGE, NULL);
++		return ret;
++	}
++	return mt6885_config(hub, type, enable,
++			     type == TYPE_PRESSURE ? CHRE_RGBW_RATE : CHRE_RATE_HZ, NULL);
+ }
+ 
+ /*
+@@ -302,6 +347,7 @@ static bool mt6885_decode(struct mt6885_sample *sample, const u8 *event)
+ 	for (i = 0; i < ARRAY_SIZE(sample->values); i++)
+ 		sample->values[i] = get_unaligned_le32(event + 12 + i * 4);
+ 	sample->timestamp = timestamp;
++	sample->valid = true;
+ 	return true;
+ }
+ 
+@@ -310,7 +356,7 @@ static int mt6885_sample_fifo(struct mt6885_hub *hub, u8 type)
+ 	unsigned long timeout = msecs_to_jiffies(HUB_TIMEOUT_MS);
+ 	void __iomem *fifo = hub->client.fifo;
+ 	u8 event[FIFO_EVENT_SIZE];
+-	u8 stream = type == TYPE_LIGHT ? TYPE_RGBW : type;
++	u8 stream = type == TYPE_LIGHT ? hub->info->light_stream : type;
+ 	bool found = false;
+ 	u32 wp;
+ 
+@@ -377,6 +423,120 @@ static int mt6885_sample_once(struct mt6885_hub *hub, u8 type)
+ 	return 0;
+ }
+ 
++/* Take over all that has arrived: the last report of each running sensor counts. */
++static int mt6885_drain(struct mt6885_hub *hub)
++{
++	void __iomem *fifo = hub->client.fifo;
++	u32 wp = READ_ONCE(hub->wp);
++	u8 event[FIFO_EVENT_SIZE];
++	int i;
++
++	if (hub->rp == wp)
++		return 0;
++	if (wp > FIFO_BYTES || wp % FIFO_EVENT_SIZE)
++		return -EPROTO;
++	dma_rmb();
++	while (hub->rp != wp) {
++		if (hub->rp == FIFO_BYTES) {
++			hub->rp = 0;
++			continue;
++		}
++		memcpy_fromio(event, fifo + FIFO_HEADER + hub->rp, sizeof(event));
++		hub->rp += sizeof(event);
++		for (i = 0; i < hub->info->num_sensors; i++) {
++			u8 type = hub->info->sensors[i];
++
++			if (event[0] == type - 1 && hub->samples[type].running)
++				mt6885_decode(&hub->samples[type], event);
++		}
++	}
++	writel(wp, fifo);
++	return 0;
++}
++
++/*
++ * The light sensor reports changes only, and the desktop asks for the acceleration
++ * all the time: start the sensor with the first question, answer from the last report
++ * and stop it when the questions stop.
++ */
++static int mt6885_sample_running(struct mt6885_hub *hub, u8 type)
++{
++	struct mt6885_sample *sample = &hub->samples[type];
++	unsigned long timeout = jiffies + msecs_to_jiffies(HUB_TIMEOUT_MS);
++	int ret;
++
++	sample->asked = jiffies;
++	if (!sample->running) {
++		sample->valid = false;
++		ret = mt6885_drain(hub);
++		if (!ret)
++			ret = mt6885_sensor_power(hub, type, true);
++		if (ret) {
++			dev_err_ratelimited(hub->dev, "sensor %u enable failed (%d)\n", type, ret);
++			return ret;
++		}
++		sample->running = true;
++	}
++	mod_delayed_work(system_freezable_wq, &hub->idle, msecs_to_jiffies(HUB_IDLE_MS));
++
++	for (;;) {
++		ret = mt6885_drain(hub);
++		if (ret || sample->valid)
++			return ret;
++		if (time_after(jiffies, timeout))
++			break;
++		wait_event_timeout(hub->events, READ_ONCE(hub->wp) != hub->rp,
++				   msecs_to_jiffies(100));
++	}
++
++	/* Nothing has changed since: ask for the last value the firmware knows. */
++	ret = mt6885_sensor_cmd(hub, type - 1, HUB_GET_DATA);
++	if (!ret && (hub->reply_size != HUB_REQ_SIZE || !mt6885_decode(sample, hub->reply + 4)))
++		ret = -ENODATA;
++	return ret;
++}
++
++static void mt6885_stop_sensors(struct mt6885_hub *hub, bool all)
++{
++	unsigned long idle = msecs_to_jiffies(HUB_IDLE_MS);
++	bool left = false;
++	int i, ret;
++
++	for (i = 0; i < hub->info->num_sensors; i++) {
++		u8 type = hub->info->sensors[i];
++		struct mt6885_sample *sample = &hub->samples[type];
++
++		if (!sample->running)
++			continue;
++		if (!all && time_before(jiffies, sample->asked + idle)) {
++			left = true;
++			continue;
++		}
++		ret = mt6885_sensor_power(hub, type, false);
++		if (ret)
++			dev_err_ratelimited(hub->dev, "sensor %u disable failed (%d)\n", type, ret);
++		sample->running = false;
++	}
++	if (left)
++		mod_delayed_work(system_freezable_wq, &hub->idle, idle);
++}
++
++static void mt6885_idle_work(struct work_struct *work)
++{
++	struct mt6885_hub *hub = container_of(work, struct mt6885_hub, idle.work);
++
++	guard(mutex)(&hub->lock);
++	mt6885_stop_sensors(hub, false);
++}
++
++static int mt6885_value(struct mt6885_hub *hub, const struct iio_chan_spec *chan)
++{
++	int axis = chan->modified ? chan->channel2 - IIO_MOD_X : 0;
++	int value = hub->samples[chan->address].values[axis];
++
++	return chan->type == IIO_MAGN ? value - hub->magn_bias[axis] : value;
++}
++
+ static int mt6885_read_raw(struct iio_dev *indio_dev, const struct iio_chan_spec *chan,
+ 			   int *val, int *val2, long mask)
+ {
+@@ -384,6 +544,10 @@ static int mt6885_read_raw(struct iio_dev *indio_dev, const struct iio_chan_spec
+ 	struct mt6885_sample *sample = &hub->samples[chan->address];
+ 	int ret;
+ 
++	if (mask == IIO_CHAN_INFO_CALIBBIAS) {
++		*val = hub->magn_bias[chan->channel2 - IIO_MOD_X];
++		return IIO_VAL_INT;
++	}
+ 	if (mask == IIO_CHAN_INFO_SCALE) {
+ 		*val = 0;
+ 		switch (chan->type) {
+@@ -393,6 +557,9 @@ static int mt6885_read_raw(struct iio_dev *indio_dev, const struct iio_chan_spec
+ 		case IIO_ANGL_VEL:
+ 			*val2 = 1;	/* microradians/s to radians/s */
+ 			break;
++		case IIO_PRESSURE:
++			*val2 = 1000;	/* Pa to kPa */
++			break;
+ 		case IIO_MAGN:
+ 			*val2 = 100;	/* 0.01 microtesla to gauss */
+ 			break;
+@@ -401,19 +568,41 @@ static int mt6885_read_raw(struct iio_dev *indio_dev, const struct iio_chan_spec
+ 		}
+ 		return IIO_VAL_INT_PLUS_MICRO;
+ 	}
+-	if (mask != IIO_CHAN_INFO_RAW)
++	if (mask != IIO_CHAN_INFO_RAW && mask != IIO_CHAN_INFO_PROCESSED)
+ 		return -EINVAL;
+ 
+ 	guard(mutex)(&hub->lock);
++	if (hub->info->keep_running) {
++		ret = mt6885_sample_running(hub, chan->address);
++		if (ret)
++			return ret;
++		*val = mt6885_value(hub, chan);
++		return IIO_VAL_INT;
++	}
+ 	if (!sample->timestamp || time_after_eq(jiffies, sample->expires)) {
+ 		ret = mt6885_sample_once(hub, chan->address);
+ 		if (ret)
+ 			return ret;
+ 	}
+-	*val = sample->values[chan->modified ? chan->channel2 - IIO_MOD_X : 0];
++	*val = mt6885_value(hub, chan);
+ 	return IIO_VAL_INT;
+ }
+ 
++static int mt6885_write_raw(struct iio_dev *indio_dev, const struct iio_chan_spec *chan,
++			    int val, int val2, long mask)
++{
++	struct mt6885_hub *hub = iio_priv(indio_dev);
++
++	if (mask != IIO_CHAN_INFO_CALIBBIAS || chan->type != IIO_MAGN)
++		return -EINVAL;
++	/* the sensor itself ends at 4.9 millitesla */
++	if (val2 || abs(val) > 500000)
++		return -EINVAL;
++	guard(mutex)(&hub->lock);
++	hub->magn_bias[chan->channel2 - IIO_MOD_X] = val;
++	return 0;
++}
++
+ #define HUB_AXIS(_type, _mod, _id) { \
+ 	.type = _type, .modified = 1, .channel2 = IIO_MOD_##_mod, .address = _id, \
+ 	.info_mask_separate = BIT(IIO_CHAN_INFO_RAW), \
+@@ -437,6 +626,53 @@ static const struct iio_chan_spec mt6885_channels[] = {
+ 	},
+ };
+ 
++static const struct iio_mount_matrix *
++mt6885_get_mount_matrix(const struct iio_dev *indio_dev, const struct iio_chan_spec *chan)
++{
++	return &((struct mt6885_hub *)iio_priv(indio_dev))->mount;
++}
++
++static const struct iio_chan_spec_ext_info mt6885_motion_info[] = {
++	IIO_MOUNT_MATRIX(IIO_SHARED_BY_TYPE, mt6885_get_mount_matrix),
++	{ }
++};
++
++#define HUB_AXIS_MOUNTED(_type, _mod, _id) { \
++	.type = _type, .modified = 1, .channel2 = IIO_MOD_##_mod, .address = _id, \
++	.info_mask_separate = BIT(IIO_CHAN_INFO_RAW), \
++	.info_mask_shared_by_type = BIT(IIO_CHAN_INFO_SCALE), \
++	.ext_info = mt6885_motion_info, \
++}
++
++#define HUB_AXIS_MAGN(_mod) { \
++	.type = IIO_MAGN, .modified = 1, .channel2 = IIO_MOD_##_mod, .address = TYPE_MAGN, \
++	.info_mask_separate = BIT(IIO_CHAN_INFO_RAW) | BIT(IIO_CHAN_INFO_CALIBBIAS), \
++	.info_mask_shared_by_type = BIT(IIO_CHAN_INFO_SCALE), \
++	.ext_info = mt6885_motion_info, \
++}
++
++static const struct iio_chan_spec agate_channels[] = {
++	HUB_AXIS_MOUNTED(IIO_ACCEL, X, TYPE_ACCEL),
++	HUB_AXIS_MOUNTED(IIO_ACCEL, Y, TYPE_ACCEL),
++	HUB_AXIS_MOUNTED(IIO_ACCEL, Z, TYPE_ACCEL),
++	HUB_AXIS_MOUNTED(IIO_ANGL_VEL, X, TYPE_GYRO),
++	HUB_AXIS_MOUNTED(IIO_ANGL_VEL, Y, TYPE_GYRO),
++	HUB_AXIS_MOUNTED(IIO_ANGL_VEL, Z, TYPE_GYRO),
++	HUB_AXIS_MAGN(X),
++	HUB_AXIS_MAGN(Y),
++	HUB_AXIS_MAGN(Z),
++	{
++		.type = IIO_LIGHT,
++		.address = TYPE_LIGHT,
++		.info_mask_separate = BIT(IIO_CHAN_INFO_PROCESSED),
++	},
++	{
++		.type = IIO_PRESSURE,
++		.address = TYPE_PRESSURE,
++		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW) | BIT(IIO_CHAN_INFO_SCALE),
++	},
++};
++
+ static int mt6885_read_label(struct iio_dev *indio_dev, const struct iio_chan_spec *chan,
+ 			     char *label)
+ {
+@@ -450,12 +686,222 @@ static int mt6885_read_label(struct iio_dev *indio_dev, const struct iio_chan_sp
+ 
+ static const struct iio_info mt6885_info = {
+ 	.read_raw = mt6885_read_raw,
++	.write_raw = mt6885_write_raw,
+ 	.read_label = mt6885_read_label,
+ };
+ 
++/*
++ * The heading, for iio-sensor-proxy: it wants a device of its own with a buffer and a
++ * trigger called magn_3d-devN, as the HID sensors have them.
++ */
++#define COMPASS_MS	500
++
++struct mt6885_compass {
++	struct mt6885_hub *hub;
++	struct iio_trigger *trig;
++	struct iio_dev *indio_dev;
++	struct delayed_work work;
++	struct {
++		s32 heading;
++		aligned_s64 timestamp;
++	} scan;
++};
++
++/* 0 to 359999 thousandths of a degree */
++static int mt6885_atan2(s64 y, s64 x)
++{
++	static const int step[] = {
++		45000, 26565, 14036, 7125, 3576, 1790, 895, 448, 224, 112, 56, 28
++	};
++	int i, angle = 0;
++
++	if (x < 0) {
++		angle = 180000;
++		x = -x;
++		y = -y;
++	}
++	for (i = 0; i < ARRAY_SIZE(step); i++) {
++		s64 dx = x >> i, dy = y >> i;
++
++		if (y > 0) {
++			x += dy;
++			y -= dx;
++			angle += step[i];
++		} else {
++			x -= dy;
++			y += dx;
++			angle -= step[i];
++		}
++	}
++	return (angle + 360000) % 360000;
++}
++
++/*
++ * Where the upper edge points, clockwise from the magnetic north, whatever the tilt: the
++ * same as getOrientation() of Android, whose axes the firmware uses.
++ */
++static int mt6885_heading(struct mt6885_hub *hub, int *heading)
++{
++	const s32 *a = hub->samples[TYPE_ACCEL].values, *raw = hub->samples[TYPE_MAGN].values;
++	s64 east[3], north, m[3];
++	u32 g;
++	int i, ret;
++
++	lockdep_assert_held(&hub->lock);
++	ret = mt6885_sample_running(hub, TYPE_ACCEL);
++	if (!ret)
++		ret = mt6885_sample_running(hub, TYPE_MAGN);
++	if (ret)
++		return ret;
++
++	g = int_sqrt64((s64)a[0] * a[0] + (s64)a[1] * a[1] + (s64)a[2] * a[2]);
++	/* falling, or shaken */
++	if (g < 5000 || g > 20000)
++		return -EAGAIN;
++	for (i = 0; i < 3; i++)
++		m[i] = raw[i] - hub->magn_bias[i];
++	east[0] = m[1] * a[2] - m[2] * a[1];
++	east[1] = m[2] * a[0] - m[0] * a[2];
++	east[2] = m[0] * a[1] - m[1] * a[0];
++	north = div_s64(a[2] * east[0] - a[0] * east[2], g);
++	if (!east[1] && !north)
++		return -EAGAIN;
++	*heading = mt6885_atan2(east[1], north);
++	return 0;
++}
++
++static bool mt6885_compass_ready(struct mt6885_hub *hub)
++{
++	return hub->magn_bias[0] || hub->magn_bias[1] || hub->magn_bias[2];
++}
++
++static irqreturn_t mt6885_compass_handler(int irq, void *p)
++{
++	struct iio_poll_func *pf = p;
++	struct iio_dev *indio_dev = pf->indio_dev;
++	struct mt6885_compass *compass = iio_priv(indio_dev);
++	int heading, ret = -ENODATA;
++
++	scoped_guard(mutex, &compass->hub->lock)
++		if (mt6885_compass_ready(compass->hub))
++			ret = mt6885_heading(compass->hub, &heading);
++	if (!ret) {
++		compass->scan.heading = heading / 100;
++		iio_push_to_buffers_with_timestamp(indio_dev, &compass->scan,
++						   iio_get_time_ns(indio_dev));
++	}
++	iio_trigger_notify_done(indio_dev->trig);
++	return IRQ_HANDLED;
++}
++
++/*
++ * iio-sensor-proxy keeps the buffer on all the time, but only reads it when a program
++ * wants to know the heading.  As long as nobody takes the last one, measure nothing.
++ */
++static void mt6885_compass_work(struct work_struct *work)
++{
++	struct mt6885_compass *compass = container_of(work, struct mt6885_compass, work.work);
++	struct iio_buffer *buffer = compass->indio_dev->buffer;
++
++	if (!buffer->access->data_available(buffer))
++		iio_trigger_poll_nested(compass->trig);
++	queue_delayed_work(system_freezable_wq, &compass->work, msecs_to_jiffies(COMPASS_MS));
++}
++
++static int mt6885_compass_trigger(struct iio_trigger *trig, bool on)
++{
++	struct mt6885_compass *compass = iio_trigger_get_drvdata(trig);
++
++	if (on)
++		queue_delayed_work(system_freezable_wq, &compass->work, 0);
++	else
++		cancel_delayed_work_sync(&compass->work);
++	return 0;
++}
++
++static const struct iio_trigger_ops mt6885_compass_trigger_ops = {
++	.set_trigger_state = mt6885_compass_trigger,
++	.validate_device = iio_trigger_validate_own_device,
++};
++
++static int mt6885_compass_read(struct iio_dev *indio_dev, const struct iio_chan_spec *chan,
++			       int *val, int *val2, long mask)
++{
++	struct mt6885_compass *compass = iio_priv(indio_dev);
++	int ret;
++
++	switch (mask) {
++	case IIO_CHAN_INFO_SCALE:
++		*val = 0;
++		*val2 = 100000;		/* tenths of a degree */
++		return IIO_VAL_INT_PLUS_MICRO;
++	case IIO_CHAN_INFO_RAW:
++		scoped_guard(mutex, &compass->hub->lock) {
++			if (!mt6885_compass_ready(compass->hub))
++				return -ENODATA;
++			ret = mt6885_heading(compass->hub, val);
++		}
++		*val /= 100;
++		return ret ?: IIO_VAL_INT;
++	default:
++		return -EINVAL;
++	}
++}
++
++static const struct iio_info mt6885_compass_info = {
++	.read_raw = mt6885_compass_read,
++	.validate_trigger = iio_validate_own_trigger,
++};
++
++static const struct iio_chan_spec mt6885_compass_channels[] = {
++	{
++		.type = IIO_ROT,
++		.modified = 1,
++		.channel2 = IIO_MOD_NORTH_MAGN_TILT_COMP,
++		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW),
++		.info_mask_shared_by_type = BIT(IIO_CHAN_INFO_SCALE),
++		.scan_index = 0,
++		.scan_type = { .sign = 's', .realbits = 32, .storagebits = 32, .endianness = IIO_CPU },
++	},
++	IIO_CHAN_SOFT_TIMESTAMP(1),
++};
++
++static int mt6885_compass_register(struct mt6885_hub *hub)
++{
++	struct device *dev = hub->dev;
++	struct mt6885_compass *compass;
++	struct iio_dev *indio_dev;
++	int ret;
++
++	indio_dev = devm_iio_device_alloc(dev, sizeof(*compass));
++	if (!indio_dev)
++		return -ENOMEM;
++	compass = iio_priv(indio_dev);
++	compass->hub = hub;
++	compass->indio_dev = indio_dev;
++	INIT_DEFERRABLE_WORK(&compass->work, mt6885_compass_work);
++	indio_dev->name = "magn_3d";
++	indio_dev->info = &mt6885_compass_info;
++	indio_dev->modes = INDIO_DIRECT_MODE;
++	indio_dev->channels = mt6885_compass_channels;
++	indio_dev->num_channels = ARRAY_SIZE(mt6885_compass_channels);
++
++	compass->trig = devm_iio_trigger_alloc(dev, "%s-dev%d", indio_dev->name,
++					       iio_device_id(indio_dev));
++	if (!compass->trig)
++		return -ENOMEM;
++	compass->trig->ops = &mt6885_compass_trigger_ops;
++	iio_trigger_set_drvdata(compass->trig, compass);
++	ret = devm_iio_trigger_register(dev, compass->trig);
++	if (ret)
++		return ret;
++	indio_dev->trig = iio_trigger_get(compass->trig);
++	ret = devm_iio_triggered_buffer_setup(dev, indio_dev, NULL, mt6885_compass_handler, NULL);
++	return ret ?: devm_iio_device_register(dev, indio_dev);
++}
++
+ static int mt6885_nanohub_probe(struct platform_device *pdev)
+ {
+-	static const u8 sensors[] = { TYPE_ACCEL, TYPE_GYRO, TYPE_MAGN, TYPE_LIGHT };
+ 	struct device *dev = &pdev->dev;
+ 	struct mt6885_hub *hub;
+ 	struct iio_dev *indio_dev;
+@@ -467,6 +913,13 @@ static int mt6885_nanohub_probe(struct platform_device *pdev)
+ 		return -ENOMEM;
+ 	hub = iio_priv(indio_dev);
+ 	hub->dev = dev;
++	hub->info = of_device_get_match_data(dev);
++	hub->client.info = &hub->info->scp;
++	ret = iio_read_mount_matrix(dev, &hub->mount);
++	if (ret)
++		return ret;
++	INIT_DELAYED_WORK(&hub->idle, mt6885_idle_work);
++	platform_set_drvdata(pdev, hub);
+ 	hub->client.receive = mt6885_receive;
+ 	mutex_init(&hub->lock);
+ 	spin_lock_init(&hub->rx_lock);
+@@ -489,8 +942,8 @@ static int mt6885_nanohub_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "NanoHub FIFO setup failed\n");
+ 
+-	for (i = 0; i < ARRAY_SIZE(sensors); i++) {
+-		u8 type = sensors[i];
++	for (i = 0; i < hub->info->num_sensors; i++) {
++		u8 type = hub->info->sensors[i];
+ 
+ 		ret = mt6885_sensor_cmd(hub, type - 1, HUB_SET_CUST);
+ 		if (ret || hub->reply_size < 8 + HUB_NAME_LEN ||
+@@ -501,20 +954,116 @@ static int mt6885_nanohub_probe(struct platform_device *pdev)
+ 		dev_info(dev, "sensor %u %s\n", type, hub->names[type]);
+ 	}
+ 
+-	mt6885_apply_calibration(hub);
++	if (!hub->info->keep_running)
++		mt6885_apply_calibration(hub);
+ 	indio_dev->name = "mt6885-nanohub";
+ 	indio_dev->info = &mt6885_info;
+ 	indio_dev->modes = INDIO_DIRECT_MODE;
+-	indio_dev->channels = mt6885_channels;
+-	indio_dev->num_channels = ARRAY_SIZE(mt6885_channels);
++	indio_dev->channels = hub->info->channels;
++	indio_dev->num_channels = hub->info->num_channels;
+ 	ret = devm_iio_device_register(dev, indio_dev);
++	if (ret)
++		return ret;
++	dev_info(dev, "NanoHub initialized, sensor FIFO configured\n");
++	if (hub->info->keep_running) {
++		ret = mt6885_compass_register(hub);
++		if (ret)
++			dev_warn(dev, "no compass (%d)\n", ret);
++	}
++	return 0;
++}
++
++/* One moment of the acceleration and of the magnetic field without any correction. */
++static ssize_t motion_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	struct mt6885_hub *hub = dev_get_drvdata(dev);
++	const s32 *a = hub->samples[TYPE_ACCEL].values, *m = hub->samples[TYPE_MAGN].values;
++	int ret;
++
++	if (!hub->info->keep_running)
++		return -EOPNOTSUPP;
++	guard(mutex)(&hub->lock);
++	ret = mt6885_sample_running(hub, TYPE_ACCEL);
+ 	if (!ret)
+-		dev_info(dev, "NanoHub initialized, sensor FIFO configured\n");
+-	return ret;
++		ret = mt6885_sample_running(hub, TYPE_MAGN);
++	return ret ?: sysfs_emit(buf, "%d %d %d %d %d %d\n", a[0], a[1], a[2], m[0], m[1], m[2]);
+ }
++static DEVICE_ATTR_ADMIN_RO(motion);
++
++/* All sensors the firmware has a name for, by Android type: more than have a channel. */
++static ssize_t firmware_sensors_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	struct mt6885_hub *hub = dev_get_drvdata(dev);
++	char name[HUB_NAME_LEN + 1] = {};
++	int type, ret, silent = 0, len = 0;
++
++	guard(mutex)(&hub->lock);
++	for (type = 1; type < HUB_TYPES && silent < 3; type++) {
++		ret = mt6885_sensor_cmd(hub, type - 1, HUB_SET_CUST);
++		silent = ret == -ETIMEDOUT ? silent + 1 : 0;
++		if (ret || hub->reply_size < 8 + HUB_NAME_LEN ||
++		    get_unaligned_le32(hub->reply + 4) != HUB_SENSOR_INFO)
++			continue;
++		memcpy(name, hub->reply + 8, HUB_NAME_LEN);
++		if (*name)
++			len += sysfs_emit_at(buf, len, "%d %*pE\n", type,
++					     (int)strlen(name), name);
++	}
++	if (silent == 3)
++		len += sysfs_emit_at(buf, len, "no answer from type %d on\n", type - 3);
++	return len;
++}
++static DEVICE_ATTR_ADMIN_RO(firmware_sensors);
++
++static struct attribute *mt6885_nanohub_attrs[] = {
++	&dev_attr_firmware_sensors.attr,
++	&dev_attr_motion.attr,
++	NULL
++};
++ATTRIBUTE_GROUPS(mt6885_nanohub);
++
++/* The sensors would go on waking the co-processor all night. */
++static int mt6885_nanohub_suspend(struct device *dev)
++{
++	struct mt6885_hub *hub = dev_get_drvdata(dev);
++
++	cancel_delayed_work_sync(&hub->idle);
++	guard(mutex)(&hub->lock);
++	mt6885_stop_sensors(hub, true);
++	return 0;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(mt6885_nanohub_pm, mt6885_nanohub_suspend, NULL);
++
++static const u8 cph2201_sensors[] = { TYPE_ACCEL, TYPE_GYRO, TYPE_MAGN, TYPE_LIGHT };
++
++static const struct mt6885_hub_info cph2201_info = {
++	.scp = { .shmem_size = 3 * SZ_1M, .fifo_offset = 0x4e300 },
++	.sensors = cph2201_sensors,
++	.num_sensors = ARRAY_SIZE(cph2201_sensors),
++	.channels = mt6885_channels,
++	.num_channels = ARRAY_SIZE(mt6885_channels),
++	.light_stream = TYPE_RGBW,
++};
++
++static const u8 agate_sensors[] = {
++	TYPE_ACCEL, TYPE_GYRO, TYPE_MAGN, TYPE_LIGHT, TYPE_PRESSURE
++};
++
++/* Sizes from scp_mem_tbl of the stock tree */
++static const struct mt6885_hub_info agate_info = {
++	.scp = { .shmem_size = 5 * SZ_1M, .fifo_offset = 0x4a700, .vote_has_command = true },
++	.sensors = agate_sensors,
++	.num_sensors = ARRAY_SIZE(agate_sensors),
++	.channels = agate_channels,
++	.num_channels = ARRAY_SIZE(agate_channels),
++	.light_stream = TYPE_LIGHT,
++	.keep_running = true,
++};
+ 
+ static const struct of_device_id mt6885_nanohub_match[] = {
+-	{ .compatible = "oppo,cph2201-nanohub" },
++	{ .compatible = "oppo,cph2201-nanohub", .data = &cph2201_info },
++	{ .compatible = "xiaomi,agate-nanohub", .data = &agate_info },
+ 	{ }
+ };
+ 
+@@ -524,6 +1073,8 @@ static struct platform_driver mt6885_nanohub_driver = {
+ 		.name = "mt6885-nanohub",
+ 		.of_match_table = mt6885_nanohub_match,
+ 		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
++		.pm = pm_sleep_ptr(&mt6885_nanohub_pm),
++		.dev_groups = mt6885_nanohub_groups,
+ 		.suppress_bind_attrs = true,
+ 	},
+ };
+diff --git a/drivers/iio/common/mt6885-nanohub/scp.c b/drivers/iio/common/mt6885-nanohub/scp.c
+index 10fdf17f5..d5c23d495 100644
+--- a/drivers/iio/common/mt6885-nanohub/scp.c
++++ b/drivers/iio/common/mt6885-nanohub/scp.c
+@@ -6,6 +6,8 @@
+ #include <linux/interrupt.h>
+ #include <linux/io.h>
+ #include <linux/iopoll.h>
++#include <linux/memblock.h>
++#include <linux/mm.h>
+ #include <linux/mfd/syscon.h>
+ #include <linux/of.h>
+ #include <linux/of_reserved_mem.h>
+@@ -19,7 +21,8 @@
+ 
+ #define SCP_DVFS_CTRL		MTK_SIP_SMC_CMD(0x232)
+ #define SCP_SRAM_SIZE		0x180000
+-#define SCP_SHMEM_SIZE		(3 * SZ_1M)
++#define SCP_DVFS_RESOURCE_REQ	1
++#define SCP_RESOURCE_26M	BIT(0)
+ #define SCP_BOOT_TIMEOUT_MS	3000
+ #define SCP_AWAKE_TIMEOUT_US	100000
+ #define SCP_CORE_RESET_RELEASE	0x00
+@@ -61,6 +64,12 @@ struct mt6885_scp {
+ 	bool failed;
+ };
+ 
++static bool mt6885_unmapped(u32 base, u32 size)
++{
++	return !pfn_is_map_memory(PHYS_PFN(base)) &&
++	       !pfn_is_map_memory(PHYS_PFN((u64)base + size - 1));
++}
++
+ /*
+  * LK copies the loader into SRAM before booting the AP. Check that the
+  * addresses it passes to the SCP refer to the separate, reserved firmware
+@@ -68,13 +77,26 @@ struct mt6885_scp {
+  */
+ static int mt6885_check_loader(struct device *dev, void __iomem *sram)
+ {
+-	struct device_node *reserved __free(device_node) = of_find_node_by_path("/reserved-memory");
++	struct device_node *reserved __free(device_node) = NULL;
+ 	u32 loader = readl(sram + 4), loader_len = readl(sram + 8);
+ 	u32 image = readl(sram + 12), image_len = readl(sram + 16);
+ 
+-	if (!reserved || !loader_len || !image_len || loader_len > SCP_SRAM_SIZE)
++	if (!loader_len || !image_len || loader_len > SCP_SRAM_SIZE)
+ 		goto invalid;
+ 
++	/*
++	 * The Xiaomi bootloader describes its regions in its own tree, not in ours.  The
++	 * kernel takes them over at boot and unmaps them: then neither end is memory here.
++	 */
++	if (of_machine_is_compatible("xiaomi,agate")) {
++		if (mt6885_unmapped(loader, loader_len) && mt6885_unmapped(image, image_len))
++			return 0;
++		goto invalid;
++	}
++
++	reserved = of_find_node_by_path("/reserved-memory");
++	if (!reserved)
++		goto invalid;
+ 	for_each_child_of_node_scoped(reserved, np) {
+ 		struct reserved_mem *rmem;
+ 		phys_addr_t end;
+@@ -270,16 +292,28 @@ static int mt6885_power_on(struct device *dev)
+ 	return devm_add_action_or_reset(dev, mt6885_disable_vcore, vcore);
+ }
+ 
++/* The 26 MHz stay on while the firmware starts. */
++static unsigned long mt6885_vote(struct mt6885_scp *scp, u32 resources)
++{
++	struct arm_smccc_res res;
++
++	if (scp->client->info->vote_has_command)
++		arm_smccc_smc(SCP_DVFS_CTRL, SCP_DVFS_RESOURCE_REQ, resources,
++			      0, 0, 0, 0, 0, &res);
++	else
++		arm_smccc_smc(SCP_DVFS_CTRL, resources, 0, 0, 0, 0, 0, 0, &res);
++	return res.a0;
++}
++
+ static int mt6885_boot(struct mt6885_scp *scp, void __iomem *sram, struct resource *mem)
+ {
+ 	struct device *dev = scp->dev;
+-	struct arm_smccc_res res;
++	unsigned long err;
+ 	int ret;
+ 
+-	/* MT6885 passes the 26 MHz resource mask directly in x1. */
+-	arm_smccc_smc(SCP_DVFS_CTRL, BIT(0), 0, 0, 0, 0, 0, 0, &res);
+-	if (res.a0)
+-		return dev_err_probe(dev, -EIO, "SCP 26 MHz vote failed (%ld)\n", res.a0);
++	err = mt6885_vote(scp, SCP_RESOURCE_26M);
++	if (err)
++		return dev_err_probe(dev, -EIO, "SCP 26 MHz vote failed (%ld)\n", err);
+ 	ret = mt6885_check_loader(dev, sram);
+ 	if (ret)
+ 		goto release;
+@@ -302,8 +336,8 @@ static int mt6885_boot(struct mt6885_scp *scp, void __iomem *sram, struct resour
+ 		dev_info(dev, "LK SCP ready, shared memory %pr\n", mem);
+ 	}
+ release:
+-	arm_smccc_smc(SCP_DVFS_CTRL, 0, 0, 0, 0, 0, 0, 0, &res);
+-	return ret ?: (res.a0 ? -EIO : 0);
++	err = mt6885_vote(scp, 0);
++	return ret ?: (err ? -EIO : 0);
+ }
+ 
+ int mt6885_scp_start(struct platform_device *pdev, struct mt6885_client *client)
+@@ -317,7 +351,7 @@ int mt6885_scp_start(struct platform_device *pdev, struct mt6885_client *client)
+ 	ret = of_reserved_mem_region_to_resource(dev->of_node, 0, &mem);
+ 	if (ret)
+ 		return ret;
+-	if (resource_size(&mem) != SCP_SHMEM_SIZE || !IS_ALIGNED(mem.start, SZ_16M) ||
++	if (resource_size(&mem) != client->info->shmem_size || !IS_ALIGNED(mem.start, SZ_16M) ||
+ 	    mem.start < 0x50000000 || mem.end >= 0x90000000)
+ 		return -ERANGE;
+ 	scp = devm_kzalloc(dev, sizeof(*scp), GFP_KERNEL);
+@@ -327,7 +361,7 @@ int mt6885_scp_start(struct platform_device *pdev, struct mt6885_client *client)
+ 	scp->client = client;
+ 	client->scp = scp;
+ 	init_completion(&scp->ready);
+-	client->fifo_phys = mem.start + NANOHUB_FIFO_OFFSET;
++	client->fifo_phys = mem.start + client->info->fifo_offset;
+ 	client->fifo = devm_ioremap_wc(dev, client->fifo_phys, NANOHUB_FIFO_SIZE);
+ 	if (!client->fifo)
+ 		return -ENOMEM;
+diff --git a/drivers/iio/common/mt6885-nanohub/scp.h b/drivers/iio/common/mt6885-nanohub/scp.h
+index 9c7cbb95b..a8623367a 100644
+--- a/drivers/iio/common/mt6885-nanohub/scp.h
++++ b/drivers/iio/common/mt6885-nanohub/scp.h
+@@ -7,8 +7,6 @@
+ struct platform_device;
+ struct mt6885_scp;
+ 
+-/* The first 320256 bytes of the 3 MiB shared pool are reserved for VOW. */
+-#define NANOHUB_FIFO_OFFSET	0x4e300
+ #define NANOHUB_FIFO_SIZE	0x100000
+ #define NANOHUB_MAX_REPLY	112
+ 
+@@ -20,7 +18,17 @@ enum mt6885_ipi {
+ 	IPI_SENSOR_INIT_START,
+ };
+ 
++/* What the firmware of a phone expects of the memory it shares with the kernel */
++struct mt6885_scp_info {
++	u32 shmem_size;
++	/* the sensor FIFO lies behind the buffer for voice wakeup */
++	u32 fifo_offset;
++	/* MT6893: the command comes first in the arguments of the clock vote */
++	bool vote_has_command;
++};
++
+ struct mt6885_client {
++	const struct mt6885_scp_info *info;
+ 	void (*receive)(struct mt6885_client *client, u32 id, const u8 *data, u32 len);
+ 	struct mt6885_scp *scp;
+ 	void __iomem *fifo;
+-- 
+2.43.0
+

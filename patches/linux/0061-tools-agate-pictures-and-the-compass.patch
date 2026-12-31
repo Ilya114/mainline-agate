@@ -1,0 +1,580 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 31 Dec 2026 18:45:30 +0200
+Subject: [PATCH] tools: agate: pictures and the compass
+
+Both without any application: a picture with autofocus, and the calibration of the compass.
+---
+ tools/agate/arch/agate-camera  | 359 +++++++++++++++++++++++++++++++++
+ tools/agate/arch/agate-compass | 193 ++++++++++++++++++
+ 2 files changed, 552 insertions(+)
+ create mode 100755 tools/agate/arch/agate-camera
+ create mode 100755 tools/agate/arch/agate-compass
+
+diff --git a/tools/agate/arch/agate-camera b/tools/agate/arch/agate-camera
+new file mode 100755
+index 000000000..5ddee81a5
+--- /dev/null
++++ b/tools/agate/arch/agate-camera
+@@ -0,0 +1,359 @@
++#!/usr/bin/python3
++"""Pictures from the main camera without any application.
++
++  sudo agate-camera [FILE.png]   focus and take a picture
++  sudo agate-camera find         if no picture comes: try other receivers and delays
++
++Needs v4l-utils.  'find' writes what works to /etc/agate-camera.
++"""
++import array
++import fcntl
++import glob
++import os
++import re
++import struct
++import subprocess
++import sys
++import time
++import zlib
++
++W, H = 4000, 3000
++CODE = 'SGBRG10_1X10'
++BLACK = 64 << 4             # samples have 10 bits, shifted up by 4
++FULL = 1023 << 4
++PARAM = '/sys/module/mtk_seninf6s/parameters/'
++FOUND = '/etc/agate-camera'
++RAW = '/tmp/agate-camera.raw'
++
++
++def run(*cmd, ok=False, wait=30):
++    try:
++        r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
++                           timeout=wait)
++    except FileNotFoundError:
++        sys.exit('Needs v4l-utils: sudo pacman -S v4l-utils')
++    except subprocess.TimeoutExpired:
++        return None
++    if r.returncode and not ok:
++        sys.exit(f'{" ".join(cmd)}\n{r.stdout.strip()}')
++    return r.stdout
++
++
++def registers():
++    """Power, clocks and isolation of the camera, for finding out why it is silent"""
++    import ctypes
++    import mmap
++    places = {'power': (0x10006000, (0x16c, 0x170, 0x34c, 0x350, 0x35c)),
++              'clock': (0x10000000, (0x020, 0x030, 0x060, 0x0b0, 0x0c0, 0x0f0)),
++              'isolation': (0x10001000, (0x220, 0x228, 0x250, 0x258, 0x2d0, 0x2ec, 0x710, 0x724,
++                                         0xbb4, 0xdc8, 0xdd8))}
++    fd = os.open('/dev/mem', os.O_RDWR | os.O_SYNC)
++
++    def read(base, offsets):
++        m = mmap.mmap(fd, 4096, offset=base)
++        words = [f'{o:x}={ctypes.c_uint32.from_buffer(m, o).value:08x}' for o in offsets]
++        return ' '.join(words)
++
++    for name, (base, offsets) in places.items():
++        print(f'{name}: {read(base, offsets)}')
++    m = mmap.mmap(fd, 4096, offset=0x10006000)
++    if ctypes.c_uint32.from_buffer(m, 0x16c).value >> 23 & 1:
++        print('camera: ' + read(0x1a000000, (0,)))
++    if ctypes.c_uint32.from_buffer(m, 0x16c).value >> 19 & 1:
++        print('mdp: ' + read(0x1f000000, (0x100, 0x110)))
++    os.close(fd)
++
++
++def give_up(text):
++    """What the kernel has to say about it, and the power domains"""
++    print(text)
++    registers()
++    print('\n'.join([x for x in run('dmesg', ok=True).splitlines() if re.search(
++        r's5khm2|dw97|seninf|camsv|csi-2|power-controller|cam: |i2c2', x)][-25:]))
++    try:
++        with open('/sys/kernel/debug/pm_genpd/pm_genpd_summary') as f:
++            print('\n'.join(re.findall(r'^(?:cam|mdp) .*(?:\n +\S.*)*', f.read(), re.M)))
++    except OSError:
++        pass
++    sys.exit(1)
++
++
++def param(name, value):
++    with open(PARAM + name, 'w') as f:
++        f.write(str(value))
++
++
++def pipeline(size=(W, H), fourcc='GB14'):
++    """Connects sensor, receiver and capture engine; the device nodes of sensor, engine and lens"""
++    if not os.path.exists(PARAM):
++        sys.exit('This kernel has no camera: it came with v47.')
++    for media in sorted(glob.glob('/dev/media*')):
++        text = run('media-ctl', '-d', media, '-p', ok=True)
++        names = re.findall(r'^- entity \d+: (.+?) \(', text, re.M)
++
++        def entity(part):
++            return next((n for n in names if part in n), None)
++
++        sensor, rx = entity('s5khm2'), entity('seninf')
++        if rx:
++            break
++    else:
++        sys.exit('No camera pipeline.  See: dmesg | grep -iE "s5khm2|seninf|camsv|csi"')
++    engine = next((n for n in names if n.endswith('camsv')), None)
++    if not sensor or not engine:
++        sys.exit(f'Sensor: {sensor}, engine: {engine}.  See: dmesg | grep -iE "s5khm2|seninf|camsv"')
++    video = next(n for n in names if n.startswith(engine) and n != engine)
++    w, h = size
++    run('media-ctl', '-d', media, '-l', f'"{sensor}":0->"{rx}":0[1]')
++    run('media-ctl', '-d', media, '-l', f'"{rx}":1->"{engine}":0[1]')
++    for pad in (f'"{sensor}":0', f'"{rx}":0', f'"{rx}":1', f'"{engine}":0'):
++        run('media-ctl', '-d', media, '-V', f'{pad}[fmt:{CODE}/{w}x{h}]')
++    sub = run('media-ctl', '-d', media, '-e', sensor).strip()
++    node = run('media-ctl', '-d', media, '-e', video).strip()
++    lens = entity('dw9')
++    if lens:
++        lens = run('media-ctl', '-d', media, '-e', lens).strip()
++    run('v4l2-ctl', '-d', node, f'--set-fmt-video=width={w},height={h},pixelformat={fourcc}')
++    return sub, node, lens
++
++
++def frame(node, skip=2, size=(W, H), wait=4):
++    """One frame, or nothing if none comes"""
++    count = size[0] * size[1]
++    if os.path.exists(RAW):
++        os.unlink(RAW)
++    p = subprocess.Popen(['v4l2-ctl', '-d', node, '--stream-mmap=3', f'--stream-skip={skip}',
++                          '--stream-count=1', f'--stream-to={RAW}'],
++                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
++    try:
++        p.wait(wait)
++    except subprocess.TimeoutExpired:
++        p.terminate()
++        p.wait()
++    try:
++        with open(RAW, 'rb') as f:
++            data = f.read()
++        os.unlink(RAW)
++    except FileNotFoundError:
++        return None
++    if len(data) < 2 * count:
++        return None
++    return array.array('H', data[:2 * count])
++
++
++def control(fd, number, value):
++    """VIDIOC_S_CTRL"""
++    fcntl.ioctl(fd, 0xc008561c, struct.pack('Ii', number, value))
++
++
++EXPOSURE, GAIN, FOCUS = 0x00980911, 0x009e0903, 0x009a090a
++
++
++class Preview:
++    """Small frames one after another, so that light and focus can be set while they come"""
++    W, H = 1920, 1080
++    LINE = 3.56                 # microseconds; 10.4 in the large mode
++
++    def __init__(self):
++        self.sub, node, self.lens = pipeline((self.W, self.H))
++        self.subfd = os.open(self.sub, os.O_RDWR)
++        self.p = subprocess.Popen(['v4l2-ctl', '-d', node, '--stream-mmap=3', '--stream-to=-'],
++                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
++
++    def next(self, skip=0):
++        size = 2 * self.W * self.H
++        for _ in range(skip + 1):
++            data = self.p.stdout.read(size)
++            if len(data) < size:
++                return None
++        return array.array('H', data)
++
++    def close(self):
++        self.p.terminate()
++        self.p.stdout.close()
++        self.p.wait()
++        os.close(self.subfd)
++
++    def light(self):
++        """The product of exposure in microseconds and gain that gives a middling picture"""
++        time_, gain = 10000, 128
++        for _ in range(8):
++            control(self.subfd, EXPOSURE, int(time_ / self.LINE) & ~1)
++            control(self.subfd, GAIN, int(gain))
++            raw = self.next(5)
++            if not raw:
++                return None
++            now = level(raw, self.W, self.H)
++            if 0.12 < now < 0.3:
++                break
++            want = time_ * gain * min(max(0.2 / max(now, 0.002), 1 / 16), 16)
++            gain = min(max(want / 32000, 32), 1280)
++            time_ = min(max(want / gain, 25), 32000)
++        return time_ * gain
++
++    def sharpness(self):
++        """Differences between neighbours of the same colour in the middle"""
++        raw = self.next(5)
++        if not raw:
++            return 0
++        total = 0
++        for y in range(self.H // 3, 2 * self.H // 3, 8):
++            line = raw[y * self.W + self.W // 3:y * self.W + 2 * self.W // 3:2]
++            total += sum((a - b) ** 2 for a, b in zip(line, line[2:]))
++        return total
++
++    def focus(self, fd):
++        """Moves the lens where the middle is sharpest, first in large steps"""
++        def try_all(places):
++            seen = {}
++            for place in places:
++                control(fd, FOCUS, place)
++                seen[place] = self.sharpness()
++            return seen
++
++        seen = try_all(range(0, 1001, 100))
++        best = max(seen, key=seen.get)
++        fine = try_all(range(max(best - 80, 0), min(best + 81, 1024), 20))
++        fine_best = max(fine, key=fine.get)
++        control(fd, FOCUS, max(fine_best - 100, 0))     # always from the same side
++        time.sleep(0.05)
++        control(fd, FOCUS, fine_best)
++        top, low = max(seen.values()), min(seen.values())
++        print(f'focus {fine_best} of 1023, sharpness {top / max(low, 1):.1f} times the least: ' +
++              ' '.join(f'{k}:{v * 100 // max(top, 1)}' for k, v in seen.items()))
++
++
++def level(raw, w=W, h=H):
++    """How bright the frame is on average, 0 to 1"""
++    part = raw[w * (h // 15):w * (h - h // 15):1001]
++    return max(sum(part) / len(part) - BLACK, 0) / (FULL - BLACK)
++
++
++def find(node):
++    param('report', 1)
++    good = []
++    try:
++        for port in (3, 0, 1, 2):
++            for settle in (0x27, 0x10, 0x18, 0x38):
++                param('csi_port', port)
++                param('settle', settle)
++                raw = frame(node, 0)
++                said = [x for x in run('dmesg').splitlines() if 'packets 0x' in x][-1:]
++                print(f'port {port} settle {settle:#x}: ' + ('frame' if raw else 'nothing') + '  ' +
++                      ' '.join(x.split(': ', 1)[-1] for x in said), flush=True)
++                if 'CAMSV reset failed' in ''.join(run('dmesg').splitlines()[-4:]):
++                    give_up('The capture engine itself does not answer: no use in going on.')
++                if raw:
++                    good.append((port, settle))
++            if good:
++                break
++    finally:
++        param('report', 0)
++    if not good:
++        give_up('No frames from any receiver.  Please send all of this.')
++    port, settle = good[0]
++    with open(FOUND, 'w') as f:
++        f.write(f'{port} {settle}\n')
++    print(f'The sensor is on receiver {port}; settle delays that work: ' +
++          ', '.join(hex(s) for _, s in good))
++
++
++def expose(sub, node, light):
++    gain = int(min(max(light / 32000, 32), 1280))       # 32 is a gain of 1
++    lines = int(min(max(light / gain / 10.4, 6), 3100))
++    raw = None
++    for _ in range(6):
++        run('v4l2-ctl', '-d', sub, f'--set-ctrl=exposure={lines & ~1},analogue_gain={gain}')
++        raw = frame(node)
++        if not raw:
++            give_up('No frame.  If the kernel complains about nothing below: sudo agate-camera find')
++        now = level(raw)
++        if 0.12 < now < 0.3:
++            break
++        want = lines * gain * min(max(0.2 / max(now, 0.002), 1 / 16), 16)
++        gain = int(min(max(want / 3100, 32), 1280))
++        lines = int(min(max(want / gain, 6), 3100))
++    print(f'brightness {now:.2f}, exposure {lines} lines of 10.4 us, gain {gain / 32:.1f}')
++    return raw
++
++
++def png(raw, name):
++    """Half the size, white balance by the average, turned upright"""
++    w, h = W // 2, H // 2
++    rows = []
++    for y in range(0, H, 2):                # G B / R G
++        a, b = raw[y * W:(y + 1) * W], raw[(y + 1) * W:(y + 2) * W]
++        rows.append((b[0::2], a[0::2], a[1::2]))
++    span = FULL - BLACK
++    mean = [sum(sum(r[c][::16]) / len(r[c][::16]) for r in rows[::16]) / len(rows[::16]) - BLACK
++            for c in range(3)]
++    tables = []
++    for c in range(3):
++        k = mean[1] / max(mean[c], 1)
++        tables.append(bytes(min(255, int(255 * min(1, max(0, ((i << 4) - BLACK) * k / span)) **
++                                         (1 / 2.2) + 0.5)) for i in range(4096)))
++    lines = []
++    for r in rows:
++        line = bytearray(3 * w)
++        for c in range(3):
++            t = tables[c]
++            line[c::3] = bytes([t[v >> 4 & 4095] for v in r[c]])
++        lines.append(line)
++    # a quarter turn to the right
++    out = bytearray()
++    for x in range(w):
++        row = bytearray(3 * h)
++        for c in range(3):
++            row[c::3] = bytes([lines[h - 1 - y][3 * x + c] for y in range(h)])
++        out += b'\0' + row
++
++    def chunk(kind, data):
++        return (struct.pack('>I', len(data)) + kind + data +
++                struct.pack('>I', zlib.crc32(kind + data)))
++
++    with open(name, 'wb') as f:
++        f.write(b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', h, w, 8, 2, 0, 0, 0)) +
++                chunk(b'IDAT', zlib.compress(bytes(out), 4)) + chunk(b'IEND', b''))
++    user = os.environ.get('SUDO_UID')
++    if user:
++        os.chown(name, int(user), int(os.environ['SUDO_GID']))
++
++
++def main():
++    if '-h' in sys.argv or '--help' in sys.argv:
++        print(__doc__)
++        return
++    if os.geteuid():
++        sys.exit('Needs root: sudo agate-camera')
++    args = sys.argv[1:]
++    if args[:1] == ['find']:
++        args = args[1:]
++        find(pipeline()[1])
++    if os.path.exists(FOUND):
++        port, settle = open(FOUND).read().split()
++        param('csi_port', port)
++        param('settle', settle)
++    preview = Preview()
++    lens = None
++    try:
++        light = preview.light()
++        if light and preview.lens:
++            lens = os.open(preview.lens, os.O_RDWR)     # it lets go when nobody holds it
++            preview.focus(lens)
++        elif not preview.lens:
++            print('No lens motor: see dmesg | grep dw97')
++    finally:
++        preview.close()
++    if not light:
++        print('Nothing from the small mode, trying the large one.')
++    sub, node, _ = pipeline()
++    raw = expose(sub, node, light or 10000 * 128)
++    if lens is not None:
++        os.close(lens)
++    name = args[0] if args else time.strftime('camera-%Y%m%d-%H%M%S.png')
++    print('Writing the picture, this takes a little...', flush=True)
++    png(raw, name)
++    print(name)
++
++
++main()
+diff --git a/tools/agate/arch/agate-compass b/tools/agate/arch/agate-compass
+new file mode 100755
+index 000000000..bdde58247
+--- /dev/null
++++ b/tools/agate/arch/agate-compass
+@@ -0,0 +1,193 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: GPL-2.0-only
++"""Compass: measures once what the magnets of the phone itself add to the field.
++
++  sudo agate-compass              calibrate: turn the phone around all its axes
++  sudo agate-compass show         the heading, until Ctrl-C
++  sudo agate-compass forget       back to no compass
++
++The result goes to /etc/udev/rules.d/71-agate-compass.rules, from where udev gives it to
++the driver at every start.  Do it again after a change of the case or of a magnet in it.
++"""
++import glob
++import itertools
++import math
++import os
++import sys
++import time
++
++RULE = '/etc/udev/rules.d/71-agate-compass.rules'
++
++
++def find(name):
++    for f in glob.glob('/sys/bus/iio/devices/iio:device*/name'):
++        if open(f).read().strip() == name:
++            return os.path.realpath(os.path.dirname(f))
++    sys.exit(f'No {name}: this needs the kernel of v45 or later')
++
++
++def solve(a, b):
++    """a x = b"""
++    n = len(b)
++    m = [list(row) + [y] for row, y in zip(a, b)]
++    for i in range(n):
++        p = max(range(i, n), key=lambda r: abs(m[r][i]))
++        if abs(m[p][i]) < 1e-12:
++            return None
++        m[i], m[p] = m[p], m[i]
++        for r in range(n):
++            if r != i:
++                f = m[r][i] / m[i][i]
++                m[r] = [x - f * y for x, y in zip(m[r], m[i])]
++    return [m[i][n] / m[i][i] for i in range(n)]
++
++
++def sphere(points):
++    """centre and radius: x^2 + y^2 + z^2 = 2 c.p + k"""
++    mid = [sum(p[i] for p in points) / len(points) for i in range(3)]
++    a, b = [[0.0] * 4 for _ in range(4)], [0.0] * 4
++    for p in points:
++        q = [p[i] - mid[i] for i in range(3)] + [1.0]
++        s = q[0] ** 2 + q[1] ** 2 + q[2] ** 2
++        for i in range(4):
++            b[i] += q[i] * s
++            for j in range(4):
++                a[i][j] += q[i] * q[j]
++    x = solve(a, b)
++    if not x:
++        return None
++    c = [v / 2 for v in x[:3]]
++    r2 = x[3] + sum(v * v for v in c)
++    return ([c[i] + mid[i] for i in range(3)], math.sqrt(r2)) if r2 > 0 else None
++
++
++def away(p, c, r):
++    return math.dist(p, c) - r
++
++
++def axes(samples, c):
++    """The angle between the field and the gravity is the same whatever the position, but
++    only if both sensors mean the same axes.  Returns the best way to turn the field."""
++    found = []
++    for order in itertools.permutations(range(3)):
++        for sign in itertools.product((1, -1), repeat=3):
++            dots = []
++            for a, m in samples:
++                g, f = math.hypot(*a), math.dist(m, c)
++                if not 8800 < g < 10800 or not f:
++                    continue
++                dots.append(sum(a[i] * sign[i] * (m[order[i]] - c[order[i]]) for i in range(3)) / g / f)
++            if len(dots) < 50:
++                return None
++            mean = sum(dots) / len(dots)
++            if mean < 0:		# the field points down here
++                spread = math.sqrt(sum((d - mean) ** 2 for d in dots) / len(dots))
++                found.append((spread, order, sign, mean))
++    return sorted(found)
++
++
++def name(order, sign):
++    return ' '.join(('-' if s < 0 else '+') + 'xyz'[o] for o, s in zip(order, sign))
++
++
++def calibrate():
++    dev = find('mt6885-nanohub')
++    motion = os.path.dirname(dev) + '/motion'
++    print('Away from magnets, laptops and steel.  Turn the phone slowly around all its axes:\n'
++          'screen up, down, each edge down, and figures of eight.  Up to two minutes.')
++    samples, seen, start = [], {}, time.time()
++    try:
++        while time.time() - start < 120:
++            v = [int(x) for x in open(motion).read().split()]
++            a, m = v[:3], v[3:]
++            samples.append((a, m))
++            g = math.hypot(*a) or 1
++            # which way is down, out of 26 directions
++            way = tuple(round(x / g * 1.2) for x in a)
++            seen[way] = seen.get(way, 0) + 1
++            done = sum(n >= 5 for n in seen.values())
++            print(f'\r  {done} of 18 positions, {time.time() - start:3.0f} s ', end='', flush=True)
++            if done >= 18:
++                break
++            time.sleep(0.07)
++    except KeyboardInterrupt:
++        print('\nstopped, nothing is changed')
++        return 1
++    print()
++    points = [m for _, m in samples]
++    fit = sphere(points)
++    for _ in range(3):		# without what a shake or a passing magnet spoiled
++        if not fit:
++            break
++        near = [p for p in points if abs(away(p, *fit)) < 0.2 * fit[1]]
++        if len(near) < 0.7 * len(points):
++            break
++        fit = sphere(near)
++    if not fit:
++        sys.exit('The numbers fit no sphere: the compass does not answer or did not turn.')
++    c, r = fit
++    error = math.sqrt(sum(away(p, c, r) ** 2 for p in points) / len(points)) / r
++    print(f'magnets of the phone: {" ".join(f"{x / 100:.1f}" for x in c)} uT, field {r / 100:.1f} uT '
++          f'(20 to 70 is right), error {error * 100:.0f} %')
++    ways = axes(samples, c)
++    if ways:
++        spread, order, sign, mean = ways[0]
++        same = next((w for w in ways if w[1] == (0, 1, 2) and w[2] == (1, 1, 1)), None)
++        print(f'axes: best {name(order, sign)} (spread {spread:.3f}, dip {-math.degrees(math.asin(mean)):.0f} degrees), '
++              f'as they are {f"{same[0]:.3f}" if same else "impossible"}')
++        if not same or same[0] > 1.5 * spread + 0.03:
++            print('The compass sits turned: the heading will be wrong until the driver knows. Send these lines.')
++    if not 2000 < r < 7000 or error > 0.15 or sum(n >= 5 for n in seen.values()) < 10:
++        sys.exit('Not good enough, nothing is changed.  Again, slower, in all positions and away from metal.')
++    values = [round(x) for x in c]
++    rule = 'ACTION!="remove", SUBSYSTEM=="iio", ATTR{name}=="mt6885-nanohub", ' + ', '.join(
++        f'ATTR{{in_magn_{n}_calibbias}}="{v}"' for n, v in zip('xyz', values)) + '\n'
++    for n, v in zip('xyz', values):
++        with open(f'{dev}/in_magn_{n}_calibbias', 'w') as f:
++            f.write(str(v))
++    with open(RULE + '.new', 'w') as f:
++        f.write('# by agate-compass\n' + rule)
++        f.flush()
++        os.fsync(f.fileno())
++    os.replace(RULE + '.new', RULE)
++    print('Saved.  Look: sudo agate-compass show')
++    return 0
++
++
++def show():
++    f = find('magn_3d') + '/in_rot_from_north_magnetic_tilt_comp_raw'
++    try:
++        while True:
++            try:
++                h = int(open(f).read()) / 10
++                print(f'\r  the upper edge points to {h:5.1f} degrees, '
++                      f'{("N", "NE", "E", "SE", "S", "SW", "W", "NW")[round(h / 45) % 8]:2} ', end='', flush=True)
++            except OSError as e:
++                if not os.path.exists(RULE):
++                    sys.exit('Not calibrated: sudo agate-compass')
++                print(f'\r  {e.strerror:60}', end='', flush=True)
++            time.sleep(0.3)
++    except KeyboardInterrupt:
++        print()
++    return 0
++
++
++def main():
++    if os.geteuid():
++        sys.exit('Needs root: sudo agate-compass')
++    if sys.argv[1:] == []:
++        return calibrate()
++    if sys.argv[1:] == ['show']:
++        return show()
++    if sys.argv[1:] == ['forget']:
++        for n in 'xyz':
++            with open(f'{find("mt6885-nanohub")}/in_magn_{n}_calibbias', 'w') as f:
++                f.write('0')
++        if os.path.exists(RULE):
++            os.remove(RULE)
++        return 0
++    sys.exit(__doc__)
++
++
++if __name__ == '__main__':
++    sys.exit(main())
+-- 
+2.43.0
+

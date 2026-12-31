@@ -1,0 +1,582 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 31 Dec 2026 18:45:13 +0200
+Subject: [PATCH] drm/panfrost: MT6893: power the GPU through its power domains
+
+As on other MediaTek chips: runtime PM as in Linux 7.3 and the voltages from the speed table, up to
+886 MHz at 0.8 V.  Gone is the sequence for chopin.  The islands go off when the GPU is idle, and
+then g3d_config needs its settings again.
+
+Mesa has the Mali-G57 in its table of models but not the G77, and treats both the same: tell it G57.
+g77_as_g57=0 turns that off.
+---
+ drivers/gpu/drm/panfrost/panfrost_devfreq.c |  55 +++-
+ drivers/gpu/drm/panfrost/panfrost_device.c  | 289 ++++----------------
+ drivers/gpu/drm/panfrost/panfrost_device.h  |   9 +-
+ drivers/gpu/drm/panfrost/panfrost_drv.c     |  28 +-
+ 4 files changed, 136 insertions(+), 245 deletions(-)
+
+diff --git a/drivers/gpu/drm/panfrost/panfrost_devfreq.c b/drivers/gpu/drm/panfrost/panfrost_devfreq.c
+index b51c30778..03947ba42 100644
+--- a/drivers/gpu/drm/panfrost/panfrost_devfreq.c
++++ b/drivers/gpu/drm/panfrost/panfrost_devfreq.c
+@@ -6,7 +6,9 @@
+ #include <linux/devfreq_cooling.h>
+ #include <linux/nvmem-consumer.h>
+ #include <linux/platform_device.h>
++#include <linux/delay.h>
+ #include <linux/pm_opp.h>
++#include <linux/regulator/consumer.h>
+ 
+ #include <drm/drm_print.h>
+ 
+@@ -116,6 +118,55 @@ static int panfrost_read_speedbin(struct device *dev)
+ 	return devm_pm_opp_set_supported_hw(dev, &val, 1);
+ }
+ 
++/*
++ * MT6893: the memories of the GPU have a supply of their own, which has to follow the
++ * one of the logic: never more than 0.1 V below it.  So it goes up first and down last.
++ */
++static int panfrost_config_regulators(struct device *dev, struct dev_pm_opp *old_opp,
++				   struct dev_pm_opp *new_opp,
++				   struct regulator **regulators, unsigned int count)
++{
++	struct regulator *mali = regulators[0], *sram = regulators[1];
++	struct dev_pm_opp_supply new[2];
++	int now, ret;
++
++	ret = dev_pm_opp_get_supplies(new_opp, new);
++	if (ret)
++		return ret;
++	now = regulator_get_voltage(mali);
++	if (now < 0)
++		return now;
++
++	if (new[0].u_volt >= now) {
++		ret = regulator_set_voltage(sram, new[1].u_volt, new[1].u_volt_max);
++		if (!ret)
++			ret = regulator_set_voltage(mali, new[0].u_volt, new[0].u_volt_max);
++		/* the clock comes next: let them settle */
++		fsleep(20 + (new[0].u_volt - now) / 2500);
++	} else {
++		ret = regulator_set_voltage(mali, new[0].u_volt, new[0].u_volt_max);
++		if (!ret)
++			ret = regulator_set_voltage(sram, new[1].u_volt, new[1].u_volt_max);
++	}
++	if (ret)
++		dev_err_ratelimited(dev, "cannot set %lu uV: %d\n", new[0].u_volt, ret);
++
++	return ret;
++}
++
++static int panfrost_opp_set_regulators(struct panfrost_device *pfdev)
++{
++	struct dev_pm_opp_config config = {
++		.regulator_names = pfdev->comp->supply_names,
++		.config_regulators = panfrost_config_regulators,
++	};
++
++	if (pfdev->comp->sram_supply)
++		return devm_pm_opp_set_config(pfdev->base.dev, &config);
++
++	return devm_pm_opp_set_regulators(pfdev->base.dev, pfdev->comp->supply_names);
++}
++
+ int panfrost_devfreq_init(struct panfrost_device *pfdev)
+ {
+ 	int ret;
+@@ -127,7 +178,7 @@ int panfrost_devfreq_init(struct panfrost_device *pfdev)
+ 	struct panfrost_devfreq *pfdevfreq = &pfdev->pfdevfreq;
+ 	unsigned long freq = ULONG_MAX;
+ 
+-	if (pfdev->comp->num_supplies > 1) {
++	if (pfdev->comp->num_supplies > 1 && !pfdev->comp->sram_supply) {
+ 		/*
+ 		 * GPUs with more than 1 supply require platform-specific handling:
+ 		 * continue without devfreq
+@@ -140,7 +191,7 @@ int panfrost_devfreq_init(struct panfrost_device *pfdev)
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = devm_pm_opp_set_regulators(dev, pfdev->comp->supply_names);
++	ret = panfrost_opp_set_regulators(pfdev);
+ 	if (ret) {
+ 		/* Continue if the optional regulator is missing */
+ 		if (ret != -ENODEV) {
+diff --git a/drivers/gpu/drm/panfrost/panfrost_device.c b/drivers/gpu/drm/panfrost/panfrost_device.c
+index 335870a9e..6c04228cb 100644
+--- a/drivers/gpu/drm/panfrost/panfrost_device.c
++++ b/drivers/gpu/drm/panfrost/panfrost_device.c
+@@ -38,90 +38,6 @@ static void panfrost_reset_fini(struct panfrost_device *pfdev)
+ 	reset_control_assert(pfdev->rstc);
+ }
+ 
+-/*
+- * chopin: retune the GPU clock safely.
+- *
+- * The GPU takes its clock straight from mfgpll through the mfg_sel mux, so
+- * calling clk_set_rate() on the mux makes the clock framework raise the PLL
+- * *while the mux still points at it*.  The relock glitch stalls the GPU's AXI
+- * bus and the next register access never returns - that is what hung the
+- * machine twice (the DT OPP table at probe, and a raw clk_set_rate at runtime).
+- *
+- * The vendor gpufreq driver avoids this by moving the mux onto a slow parent
+- * first.  mfg_sel's parents are clk26m, mfgpll, univpll_d6 and mainpll_d5_d2
+- * ("clk_possible_parents" in debugfs), so do the same:
+- *
+- *   mfg_sel -> clk26m        (GPU drops to 26 MHz, PLL has no consumer)
+- *   mfgpll  -> new rate      (safe to relock now)
+- *   mfg_sel -> mfgpll        (back at the new rate)
+- */
+-static struct panfrost_device *chopin_pfdev;
+-static struct clk *chopin_core_pll;
+-static struct clk *chopin_core_slow;
+-
+-static int chopin_gpu_set_rate(struct panfrost_device *pfdev, unsigned long hz)
+-{
+-	int ret;
+-
+-	if (!chopin_core_pll || !chopin_core_slow || !pfdev->clock)
+-		return -ENODEV;
+-
+-	/* Park the GPU on 26 MHz so the PLL is free. */
+-	ret = clk_set_parent(pfdev->clock, chopin_core_slow);
+-	if (ret)
+-		return ret;
+-
+-	ret = clk_set_rate(chopin_core_pll, hz);
+-
+-	/* Switch back to the PLL even if the retune failed, otherwise the GPU
+-	 * would be left running at 26 MHz. */
+-	if (clk_set_parent(pfdev->clock, chopin_core_pll))
+-		return -EIO;
+-
+-	return ret;
+-}
+-
+-static ssize_t core_clk_rate_show(struct device *dev,
+-				  struct device_attribute *attr, char *buf)
+-{
+-	if (!chopin_pfdev || !chopin_pfdev->clock)
+-		return -ENODEV;
+-	return sprintf(buf, "%lu\n", clk_get_rate(chopin_pfdev->clock));
+-}
+-
+-static ssize_t core_clk_rate_store(struct device *dev,
+-				   struct device_attribute *attr,
+-				   const char *buf, size_t count)
+-{
+-	unsigned long rate;
+-	int ret;
+-
+-	if (!chopin_pfdev)
+-		return -ENODEV;
+-
+-	ret = kstrtoul(buf, 0, &rate);
+-	if (ret)
+-		return ret;
+-
+-	/* Below the boot rate is pointless; far above it is certainly unsafe
+-	 * without GPU voltage control (MT6315 is not reachable from Linux). */
+-	if (rate < 350000000UL || rate > 900000000UL)
+-		return -EINVAL;
+-
+-	dev_info(dev, "chopin: GPU core %lu -> %lu Hz\n",
+-		 clk_get_rate(chopin_pfdev->clock), rate);
+-
+-	ret = chopin_gpu_set_rate(chopin_pfdev, rate);
+-	if (ret)
+-		return ret;
+-
+-	dev_info(dev, "chopin: GPU core clock is now %lu Hz\n",
+-		 clk_get_rate(chopin_pfdev->clock));
+-	return count;
+-}
+-
+-static DEVICE_ATTR_RW(core_clk_rate);
+-
+ static int panfrost_clk_init(struct panfrost_device *pfdev)
+ {
+ 	int err;
+@@ -140,16 +56,6 @@ static int panfrost_clk_init(struct panfrost_device *pfdev)
+ 	if (err)
+ 		return err;
+ 
+-	chopin_core_pll = devm_clk_get_optional(pfdev->base.dev, "core_pll");
+-	if (IS_ERR(chopin_core_pll))
+-		chopin_core_pll = NULL;
+-	chopin_core_slow = devm_clk_get_optional(pfdev->base.dev, "core_slow");
+-	if (IS_ERR(chopin_core_slow))
+-		chopin_core_slow = NULL;
+-	chopin_pfdev = pfdev;
+-	if (device_create_file(pfdev->base.dev, &dev_attr_core_clk_rate))
+-		dev_warn(pfdev->base.dev, "chopin: no core_clk_rate knob\n");
+-
+ 	pfdev->bus_clock = devm_clk_get_optional(pfdev->base.dev, "bus");
+ 	if (IS_ERR(pfdev->bus_clock)) {
+ 		dev_err(pfdev->base.dev, "get bus_clock failed %ld\n",
+@@ -290,6 +196,7 @@ static int panfrost_pm_domain_init(struct panfrost_device *pfdev)
+ 				pfdev->comp->pm_domain_names[i], i, err);
+ 			goto err;
+ 		}
++
+ 		pfdev->pm_domain_links[i] =
+ 			device_link_add(pfdev->base.dev,
+ 					pfdev->pm_domain_devs[i], DL_FLAG_PM_RUNTIME |
+@@ -309,143 +216,50 @@ static int panfrost_pm_domain_init(struct panfrost_device *pfdev)
+ 	return err;
+ }
+ 
+-static const char * const chopin_mtcmos_names[7] = {
+-	"mtcmos_mfg_async",
+-	"mtcmos_mfg",
+-	"mtcmos_mfg_core0",
+-	"mtcmos_mfg_core1_2",
+-	"mtcmos_mfg_core3_4",
+-	"mtcmos_mfg_core5_6",
+-	"mtcmos_mfg_core7_8",
+-};
+-
+-static int chopin_mtcmos_get(struct panfrost_device *pfdev)
+-{
+-	struct device *dev = pfdev->base.dev;
+-	int i;
+-
+-	if (!of_machine_is_compatible("mediatek,MT6893"))
+-		return 0;
+-
+-	for (i = 0; i < ARRAY_SIZE(chopin_mtcmos_names); i++) {
+-		struct clk *clk;
+-
+-		clk = devm_clk_get_optional(dev, chopin_mtcmos_names[i]);
+-		if (IS_ERR(clk))
+-			return dev_err_probe(dev, PTR_ERR(clk), "mtcmos %s\n",
+-					     chopin_mtcmos_names[i]);
+-
+-		pfdev->mtcmos_clks[i] = clk;
+-	}
+-
+-	return 0;
+-}
+-
+-static void chopin_mtcmos_on(struct panfrost_device *pfdev)
+-{
+-	int i;
+-
+-	for (i = 0; i < ARRAY_SIZE(pfdev->mtcmos_clks); i++)
+-		if (pfdev->mtcmos_clks[i])
+-			clk_prepare_enable(pfdev->mtcmos_clks[i]);
+-}
+-
+-static void chopin_gpu_rails_on(struct device *dev)
+-{
+-	struct regulator *vsram, *vgpu;
+-
+-	if (!of_machine_is_compatible("mediatek,MT6893"))
+-		return;
+-
+-	/* Same order as the vendor gpufreq driver.  Going through the SPM
+-	 * domain-supply path instead hard-resets this board. */
+-	vsram = regulator_get(NULL, "vsram_others");
+-	if (!IS_ERR_OR_NULL(vsram))
+-		regulator_enable(vsram);
+-
+-	vgpu = regulator_get(NULL, "vgpu11");
+-	if (!IS_ERR_OR_NULL(vgpu))
+-		regulator_enable(vgpu);
+-}
+-
+ /*
+- * MediaTek MFG AXI / clock-gating setup.
+- *
+- * The vendor gpufreq driver runs this right after the MFG MTCMOS islands
+- * are powered on (mt_gpufreq_external_cg_control()): it enables the memory
+- * port clock gating, stops the free-running clocks and turns on the SOC-in
+- * AXI clock and the Q-channel.  Mainline never did this, so the GPU ran
+- * with every MFG clock forced on; doing it matches the vendor power
+- * sequence and lets the GPU gate its idle clocks.
++ * MT6893: g3d_config between the GPU and the bus.  It loses its settings together with
++ * the power, so this comes after each power-up and before the first GPU register.  The
++ * vendor kernel does the same (mt_gpufreq_external_cg_control).
+  *
+- * The registers live in g3d_config@13fbf000, which the board DT exposes as
+- * "mediatek,mt6893-mfgcfg".  The "bus" clock (the g3d_config gate) is
+- * already enabled by panfrost_clk_init() when this runs.
++ * The gate in it must not be described as a clock: reading its state while the GPU has
++ * no power, as clk_summary does, hangs the bus.
+  */
+-static void chopin_mfg_axi_config(struct device *dev)
++int panfrost_mt6893_power_up(struct panfrost_device *pfdev)
+ {
+-	struct device_node *np;
+-	struct resource res;
+-	void __iomem *mfg;
+-	u32 val;
++	void __iomem *mfg = pfdev->mfgcfg;
+ 
+-	if (!of_machine_is_compatible("mediatek,MT6893"))
+-		return;
++	if (!mfg) {
++		struct device_node *np;
+ 
+-	np = of_find_compatible_node(NULL, NULL, "mediatek,mt6893-mfgcfg");
+-	if (!np)
+-		return;
+-	if (of_address_to_resource(np, 0, &res)) {
++		np = of_find_compatible_node(NULL, NULL, "mediatek,mt6893-mfgcfg");
++		if (!np)
++			return -ENODEV;
++		mfg = devm_of_iomap(pfdev->base.dev, np, 0, NULL);
+ 		of_node_put(np);
+-		return;
+-	}
+-	mfg = devm_ioremap(dev, res.start, resource_size(&res));
+-	of_node_put(np);
+-	if (!mfg) {
+-		dev_warn(dev, "chopin: cannot map MFG config\n");
+-		return;
++		if (IS_ERR(mfg))
++			return PTR_ERR(mfg);
++		pfdev->mfgcfg = mfg;
+ 	}
+ 
+-	/* MFG_ASYNC_CON: MEM0/1 master+slave clock gating. */
+-	val = readl(mfg + 0x0020);
+-	val |= BIT(22) | BIT(23) | BIT(24) | BIT(25);
+-	writel(val, mfg + 0x0020);
++	/* MFG_CG_CLR: the clock of the GPU */
++	writel(BIT(0), mfg + 0x08);
++	/* MFG_ASYNC_CON, _CON_3: gate the clocks of the memory ports when idle */
++	writel(readl(mfg + 0x20) | GENMASK(25, 22), mfg + 0x20);
++	writel(readl(mfg + 0x2c) | GENMASK(15, 12), mfg + 0x2c);
++	/* MFG_GLOBAL_CON: no free-running clocks */
++	writel(readl(mfg + 0xb0) & ~(GENMASK(10, 8) | BIT(19)), mfg + 0xb0);
++	/* MFG_QCHANNEL_CON */
++	writel(readl(mfg + 0xb4) | BIT(4), mfg + 0xb4);
++	/* MFG_ASYNC_CON_1: the AXI clock on the side of the SoC */
++	writel(readl(mfg + 0x24) | BIT(0), mfg + 0x24);
+ 
+-	/* MFG_ASYNC_CON_3: MEM0_1/MEM1_1 clock gating. */
+-	val = readl(mfg + 0x002c);
+-	val |= BIT(12) | BIT(13) | BIT(14) | BIT(15);
+-	writel(val, mfg + 0x002c);
+-
+-	/* MFG_GLOBAL_CON: stop GPU/SOC AXI and power-CG free-run clocks. */
+-	val = readl(mfg + 0x00b0);
+-	val &= ~(BIT(8) | BIT(9) | BIT(10) | BIT(19));
+-	writel(val, mfg + 0x00b0);
+-
+-	/* MFG_QCHANNEL_CON: enable the Q-channel. */
+-	val = readl(mfg + 0x00b4);
+-	val |= BIT(4);
+-	writel(val, mfg + 0x00b4);
+-
+-	/* MFG_ASYNC_CON_1: enable the SOC-in AXI clock. */
+-	val = readl(mfg + 0x0024);
+-	val |= BIT(0);
+-	writel(val, mfg + 0x0024);
+-
+-	dev_info(dev, "chopin MFG AXI/CG configured\n");
++	return 0;
+ }
+ 
+-
+ int panfrost_device_init(struct panfrost_device *pfdev)
+ {
+ 	int err;
+ 
+-	err = chopin_mtcmos_get(pfdev);
+-	if (err)
+-		return err;
+-
+-	chopin_gpu_rails_on(pfdev->base.dev);
+-	chopin_mtcmos_on(pfdev);
+-
+ 	mutex_init(&pfdev->sched_lock);
+ 	INIT_LIST_HEAD(&pfdev->as_lru_list);
+ 
+@@ -458,22 +272,10 @@ int panfrost_device_init(struct panfrost_device *pfdev)
+ 	INIT_LIST_HEAD(&pfdev->debugfs.gems_list);
+ #endif
+ 
+-	pfdev->iomem = devm_platform_ioremap_resource(to_platform_device(pfdev->base.dev), 0);
+-	if (IS_ERR(pfdev->iomem)) {
+-		err = PTR_ERR(pfdev->iomem);
+-		goto out_regulator;
+-	}
+-
+ 	err = panfrost_pm_domain_init(pfdev);
+ 	if (err)
+ 		return err;
+ 
+-	/* Power the attached PM domains before touching the GPU registers.
+-	 * panfrost_probe() used to enable runtime PM only after this function
+-	 * returned, so the first reset ran with every MFG domain off. */
+-	pm_runtime_enable(pfdev->base.dev);
+-	pm_runtime_get_sync(pfdev->base.dev);
+-
+ 	err = panfrost_reset_init(pfdev);
+ 	if (err) {
+ 		dev_err(pfdev->base.dev, "reset init failed %d\n", err);
+@@ -486,8 +288,6 @@ int panfrost_device_init(struct panfrost_device *pfdev)
+ 		goto out_reset;
+ 	}
+ 
+-	chopin_mfg_axi_config(pfdev->base.dev);
+-
+ 	err = panfrost_devfreq_init(pfdev);
+ 	if (err) {
+ 		if (err != -EPROBE_DEFER)
+@@ -502,6 +302,18 @@ int panfrost_device_init(struct panfrost_device *pfdev)
+ 			goto out_devfreq;
+ 	}
+ 
++	pfdev->iomem = devm_platform_ioremap_resource(to_platform_device(pfdev->base.dev), 0);
++	if (IS_ERR(pfdev->iomem)) {
++		err = PTR_ERR(pfdev->iomem);
++		goto out_regulator;
++	}
++
++	if (pfdev->comp->power_up) {
++		err = pfdev->comp->power_up(pfdev);
++		if (err)
++			goto out_regulator;
++	}
++
+ 	err = panfrost_gpu_init(pfdev);
+ 	if (err)
+ 		goto out_regulator;
+@@ -515,14 +327,11 @@ int panfrost_device_init(struct panfrost_device *pfdev)
+ 		goto out_mmu;
+ 
+ 	/*
+-	 * MT6893: the first job submitted after probe is accepted by the JM
+-	 * but never executed (no interrupt, no fault, slot left idle), while
+-	 * the identical submission works after the timeout recovery's
+-	 * panfrost_device_reset().  Repeat that reset here now that the MMU
+-	 * and job manager are initialised, so the very first userspace job
+-	 * already runs in the recovered state.
++	 * MT6893: after the first power-up the first job is accepted, but never runs.
++	 * After another reset it does.
+ 	 */
+-	panfrost_device_reset(pfdev, true);
++	if (pfdev->comp->power_up)
++		panfrost_device_reset(pfdev, true);
+ 
+ 	err = panfrost_perfcnt_init(pfdev);
+ 	if (err)
+@@ -698,6 +507,14 @@ static int panfrost_device_runtime_resume(struct device *dev)
+ 			goto err_bus_ace_clk;
+ 	}
+ 
++	if (pfdev->comp->power_up) {
++		ret = pfdev->comp->power_up(pfdev);
++		if (ret)
++			return ret;
++		/* once more below, see panfrost_device_init() */
++		panfrost_device_reset(pfdev, false);
++	}
++
+ 	panfrost_device_reset(pfdev, true);
+ 	panfrost_devfreq_resume(pfdev);
+ 
+diff --git a/drivers/gpu/drm/panfrost/panfrost_device.h b/drivers/gpu/drm/panfrost/panfrost_device.h
+index b084b0ae3..4144069fa 100644
+--- a/drivers/gpu/drm/panfrost/panfrost_device.h
++++ b/drivers/gpu/drm/panfrost/panfrost_device.h
+@@ -107,6 +107,12 @@ struct panfrost_compatible {
+ 	/* Only required if num_pm_domains > 1. */
+ 	const char * const *pm_domain_names;
+ 
++	/* Between the power domains and the first access to the GPU, optional */
++	int (*power_up)(struct panfrost_device *pfdev);
++
++	/* The second supply is that of the memories and follows the first one */
++	bool sram_supply;
++
+ 	/* Vendor implementation quirks callback */
+ 	void (*vendor_quirk)(struct panfrost_device *pfdev);
+ 
+@@ -137,7 +143,7 @@ struct panfrost_device {
+ 	struct clk *clock;
+ 	struct clk *bus_clock;
+ 	struct clk *bus_ace_clock;
+-	struct clk *mtcmos_clks[7];
++	void __iomem *mfgcfg;	/* MT6893 only */
+ 	struct regulator_bulk_data *regulators;
+ 	struct reset_control *rstc;
+ 	/* pm_domains for devices with more than one. */
+@@ -256,6 +262,7 @@ static inline bool panfrost_model_eq(struct panfrost_device *pfdev, s32 id)
+ 
+ int panfrost_unstable_ioctl_check(void);
+ 
++int panfrost_mt6893_power_up(struct panfrost_device *pfdev);
+ int panfrost_device_init(struct panfrost_device *pfdev);
+ void panfrost_device_fini(struct panfrost_device *pfdev);
+ void panfrost_device_reset(struct panfrost_device *pfdev, bool enable_job_int);
+diff --git a/drivers/gpu/drm/panfrost/panfrost_drv.c b/drivers/gpu/drm/panfrost/panfrost_drv.c
+index f3d4f841f..4706f50a6 100644
+--- a/drivers/gpu/drm/panfrost/panfrost_drv.c
++++ b/drivers/gpu/drm/panfrost/panfrost_drv.c
+@@ -50,6 +50,15 @@ static int panfrost_ioctl_query_timestamp(struct panfrost_device *pfdev,
+ 	return 0;
+ }
+ 
++/*
++ * Mesa has the Mali-G57 in its table of models, but not the G77.  Both are
++ * Valhall v9 with a job manager and it treats them the same, so with this the
++ * Mesa of any distribution works.  Turn it off for a Mesa that knows the G77.
++ */
++static bool g77_as_g57 = true;
++module_param(g77_as_g57, bool, 0644);
++MODULE_PARM_DESC(g77_as_g57, "Tell user space that a Mali-G77 is a Mali-G57");
++
+ static int panfrost_ioctl_get_param(struct drm_device *ddev, void *data, struct drm_file *file)
+ {
+ 	struct drm_panfrost_get_param *param = data;
+@@ -71,7 +80,11 @@ static int panfrost_ioctl_get_param(struct drm_device *ddev, void *data, struct
+ 		break
+ 
+ 	switch (param->param) {
+-		PANFROST_FEATURE(GPU_PROD_ID, id);
++	case DRM_PANFROST_PARAM_GPU_PROD_ID:
++		param->value = pfdev->features.id;
++		if (g77_as_g57 && param->value == 0x9080)
++			param->value = 0x9093;
++		break;
+ 		PANFROST_FEATURE(GPU_REVISION, revision);
+ 		PANFROST_FEATURE(SHADER_PRESENT, shader_present);
+ 		PANFROST_FEATURE(TILER_PRESENT, tiler_present);
+@@ -998,7 +1011,9 @@ static int panfrost_probe(struct platform_device *pdev)
+ 		goto err_out0;
+ 	}
+ 
++	pm_runtime_set_active(pfdev->base.dev);
+ 	pm_runtime_mark_last_busy(pfdev->base.dev);
++	pm_runtime_enable(pfdev->base.dev);
+ 	pm_runtime_set_autosuspend_delay(pfdev->base.dev, 50); /* ~3 frames */
+ 	pm_runtime_use_autosuspend(pfdev->base.dev);
+ 
+@@ -1142,12 +1157,13 @@ static const struct panfrost_compatible mediatek_mt8188_data = {
+ 	.gpu_quirks = BIT(GPU_QUIRK_FORCE_AARCH64_PGTABLE),
+ };
+ 
+-/* The GPU rails and the MFG MTCMOS islands are driven explicitly by the
+- * chopin hooks in panfrost_device.c; going through SPM power domains or
+- * regulators on this board hard-resets it. */
+ static const struct panfrost_compatible mediatek_mt6893_data = {
+-	.num_supplies = 0,
+-	.num_pm_domains = 0,
++	.num_supplies = ARRAY_SIZE(legacy_supplies) - 1,
++	.supply_names = legacy_supplies,
++	.sram_supply = true,
++	.num_pm_domains = 5,
++	.pm_domain_names = mediatek_pm_domains,
++	.power_up = panfrost_mt6893_power_up,
+ };
+ 
+ static const struct panfrost_compatible mediatek_mt8192_data = {
+-- 
+2.43.0
+

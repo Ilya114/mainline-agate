@@ -1,0 +1,43 @@
+# ModemManager for the modem inside the MT6893 of the Xiaomi 11T, with the plugin mtk-ccci.
+# Used by builders/build-arch.sh, which puts the patched sources into the folder "source"
+# beside this file.  Where the patches come from: patches/README.md.
+#
+# On the phone the modem is set up once:  sudo agate-modem phosh [APN]
+# No QMI and MBIM: they are for USB and Qualcomm modems and need a newer libqmi than Arch has.
+_url=https://gitlab.freedesktop.org/mobile-broadband/ModemManager.git
+_tag=
+_commit=7f0bf17ab518cd78925cf7e53cc0d5c42f88b41a
+pkgname=modemmanager-agate
+pkgver=1.25.95
+pkgrel=8
+pkgdesc='Mobile broadband modem management service, with MediaTek CCCI (SoC modem) support'
+arch=(aarch64)
+url='https://www.freedesktop.org/wiki/Software/ModemManager/'
+license=(GPL-2.0-or-later LGPL-2.1-or-later)
+depends=(dbus glib2 glibc libgudev mobile-broadband-provider-info polkit systemd-libs)
+makedepends=(gettext glib2-devel meson systemd)
+provides=("modemmanager=$pkgver" "libmm-glib=$pkgver" libmm-glib.so=0-64)
+conflicts=(modemmanager libmm-glib)
+options=(!debug)
+
+build() {
+  # not arch-meson: that one switches all the other plugins on
+  meson setup "$startdir/source" build \
+    --prefix=/usr --libexecdir=lib --sbindir=bin --localstatedir=/var --sysconfdir=/etc \
+    --buildtype=plain --auto-features=disabled --wrap-mode=nodownload -D b_pie=true \
+    -D plugin_generic=enabled \
+    -D plugin_mtk_ccci=enabled \
+    -D qmi=false -D mbim=false -D qrtr=false \
+    -D polkit=permissive \
+    -D systemd_suspend_resume=true \
+    -D introspection=false \
+    -D man=false \
+    -D bash_completion=false \
+    -D examples=false \
+    -D tests=false
+  meson compile -C build
+}
+
+package() {
+  meson install -C build --destdir "$pkgdir"
+}

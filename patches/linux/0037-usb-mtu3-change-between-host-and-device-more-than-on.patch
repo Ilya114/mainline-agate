@@ -1,0 +1,209 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 31 Dec 2026 18:45:17 +0200
+Subject: [PATCH] usb: mtu3: change between host and device more than once,
+ tell the power supply what the host allows
+
+Taking port0 away stops the xHC.  With the port switched at once after the unplug the hub driver was
+still removing the devices, its command timed out, and host mode worked only once per boot.  Turn
+vbus off, wait until the devices are gone, then switch.  And mtu3_dev_on_off() writes softconnect,
+so mtu3_stop() made mtu3_start() forget it.
+
+"usb-psy-name" as in dwc3.
+---
+ drivers/usb/mtu3/mtu3.h        |  5 ++++
+ drivers/usb/mtu3/mtu3_core.c   |  5 +++-
+ drivers/usb/mtu3/mtu3_dr.c     |  3 ++-
+ drivers/usb/mtu3/mtu3_dr.h     |  1 +
+ drivers/usb/mtu3/mtu3_gadget.c | 32 +++++++++++++++++++++++++
+ drivers/usb/mtu3/mtu3_host.c   | 43 ++++++++++++++++++++++++++++++++++
+ 6 files changed, 87 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/usb/mtu3/mtu3.h b/drivers/usb/mtu3/mtu3.h
+index aaaf5011d..7c2d67d67 100644
+--- a/drivers/usb/mtu3/mtu3.h
++++ b/drivers/usb/mtu3/mtu3.h
+@@ -342,6 +342,11 @@ struct mtu3 {
+ 	void __iomem *ippc_base;
+ 	int irq;
+ 
++	/* tells the power supply that a host has configured us */
++	const char *usb_psy_name;
++	unsigned int vbus_draw_ma;
++	struct work_struct vbus_draw_work;
++
+ 	struct mtu3_fifo_info tx_fifo;
+ 	struct mtu3_fifo_info rx_fifo;
+ 
+diff --git a/drivers/usb/mtu3/mtu3_core.c b/drivers/usb/mtu3/mtu3_core.c
+index 2c7a14e3c..10138a165 100644
+--- a/drivers/usb/mtu3/mtu3_core.c
++++ b/drivers/usb/mtu3/mtu3_core.c
+@@ -384,8 +384,11 @@ void mtu3_stop(struct mtu3 *mtu)
+ 
+ 	mtu3_intr_disable(mtu);
+ 
+-	if (mtu->softconnect)
++	/* the gadget still wants to be connected: mtu3_start() has to know after host mode */
++	if (mtu->softconnect) {
+ 		mtu3_dev_on_off(mtu, 0);
++		mtu->softconnect = 1;
++	}
+ 
+ 	mtu->is_active = 0;
+ 	mtu3_dev_power_down(mtu);
+diff --git a/drivers/usb/mtu3/mtu3_dr.c b/drivers/usb/mtu3/mtu3_dr.c
+index ffa5b9401..df62a4692 100644
+--- a/drivers/usb/mtu3/mtu3_dr.c
++++ b/drivers/usb/mtu3/mtu3_dr.c
+@@ -159,9 +159,10 @@ static void ssusb_mode_sw_work(struct work_struct *work)
+ 		ssusb->is_host = true;
+ 		break;
+ 	case USB_ROLE_DEVICE:
++		ssusb_set_vbus(otg_sx, 0);
++		ssusb_host_wait_idle(ssusb);
+ 		ssusb_set_force_mode(ssusb, MTU3_DR_FORCE_DEVICE);
+ 		ssusb->is_host = false;
+-		ssusb_set_vbus(otg_sx, 0);
+ 		switch_port_to_device(ssusb);
+ 		mtu3_start(mtu);
+ 		break;
+diff --git a/drivers/usb/mtu3/mtu3_dr.h b/drivers/usb/mtu3/mtu3_dr.h
+index e325508bd..83208adc2 100644
+--- a/drivers/usb/mtu3/mtu3_dr.h
++++ b/drivers/usb/mtu3/mtu3_dr.h
+@@ -19,6 +19,7 @@ int ssusb_wakeup_of_property_parse(struct ssusb_mtk *ssusb,
+ int ssusb_host_resume(struct ssusb_mtk *ssusb, bool p0_skipped);
+ int ssusb_host_suspend(struct ssusb_mtk *ssusb);
+ void ssusb_wakeup_set(struct ssusb_mtk *ssusb, bool enable);
++void ssusb_host_wait_idle(struct ssusb_mtk *ssusb);
+ 
+ #else
+ 
+diff --git a/drivers/usb/mtu3/mtu3_gadget.c b/drivers/usb/mtu3/mtu3_gadget.c
+index f224f2ee3..6b66a7931 100644
+--- a/drivers/usb/mtu3/mtu3_gadget.c
++++ b/drivers/usb/mtu3/mtu3_gadget.c
+@@ -7,7 +7,10 @@
+  * Author: Chunfeng Yun <chunfeng.yun@mediatek.com>
+  */
+ 
++#include <linux/power_supply.h>
++#include <linux/property.h>
+ #include <linux/string_choices.h>
++#include <linux/workqueue.h>
+ #include "mtu3.h"
+ #include "mtu3_trace.h"
+ 
+@@ -623,7 +626,32 @@ static void mtu3_gadget_async_callbacks(struct usb_gadget *g, bool enable)
+ 	spin_unlock_irqrestore(&mtu->lock, flags);
+ }
+ 
++/* As in dwc3: the supply named by "usb-psy-name" learns what the host allows. */
++static void mtu3_vbus_draw_work(struct work_struct *work)
++{
++	struct mtu3 *mtu = container_of(work, struct mtu3, vbus_draw_work);
++	union power_supply_propval val = { .intval = READ_ONCE(mtu->vbus_draw_ma) * 1000 };
++	struct power_supply *psy = power_supply_get_by_name(mtu->usb_psy_name);
++
++	if (!psy)
++		return;
++	power_supply_set_property(psy, POWER_SUPPLY_PROP_CURRENT_MAX, &val);
++	power_supply_put(psy);
++}
++
++static int mtu3_gadget_vbus_draw(struct usb_gadget *g, unsigned int ma)
++{
++	struct mtu3 *mtu = gadget_to_mtu3(g);
++
++	if (!mtu->usb_psy_name)
++		return -EOPNOTSUPP;
++	WRITE_ONCE(mtu->vbus_draw_ma, ma);
++	schedule_work(&mtu->vbus_draw_work);
++	return 0;
++}
++
+ static const struct usb_gadget_ops mtu3_gadget_ops = {
++	.vbus_draw = mtu3_gadget_vbus_draw,
+ 	.get_frame = mtu3_gadget_get_frame,
+ 	.wakeup = mtu3_gadget_wakeup,
+ 	.set_selfpowered = mtu3_gadget_set_self_powered,
+@@ -716,6 +744,9 @@ int mtu3_gadget_setup(struct mtu3 *mtu)
+ 	mtu->is_active = 0;
+ 	mtu->delayed_status = false;
+ 
++	INIT_WORK(&mtu->vbus_draw_work, mtu3_vbus_draw_work);
++	device_property_read_string(mtu->ssusb->dev, "usb-psy-name", &mtu->usb_psy_name);
++
+ 	mtu3_gadget_init_eps(mtu);
+ 
+ 	return usb_add_gadget_udc(mtu->dev, &mtu->g);
+@@ -724,6 +755,7 @@ int mtu3_gadget_setup(struct mtu3 *mtu)
+ void mtu3_gadget_cleanup(struct mtu3 *mtu)
+ {
+ 	usb_del_gadget_udc(&mtu->g);
++	cancel_work_sync(&mtu->vbus_draw_work);
+ }
+ 
+ void mtu3_gadget_resume(struct mtu3 *mtu)
+diff --git a/drivers/usb/mtu3/mtu3_host.c b/drivers/usb/mtu3/mtu3_host.c
+index 8138b3f30..f1b07672f 100644
+--- a/drivers/usb/mtu3/mtu3_host.c
++++ b/drivers/usb/mtu3/mtu3_host.c
+@@ -14,6 +14,7 @@
+ #include <linux/of.h>
+ #include <linux/of_platform.h>
+ #include <linux/regmap.h>
++#include <linux/usb.h>
+ 
+ #include "mtu3.h"
+ #include "mtu3_dr.h"
+@@ -391,3 +392,45 @@ void ssusb_host_exit(struct ssusb_mtk *ssusb)
+ 	of_platform_depopulate(ssusb->dev);
+ 	ssusb_host_cleanup(ssusb);
+ }
++
++/* any device plugged into a root hub of this controller */
++static int ssusb_is_root_child(struct usb_device *udev, void *data)
++{
++	struct ssusb_mtk *ssusb = data;
++
++	return udev->parent && !udev->parent->parent &&
++	       udev->bus->controller->parent == ssusb->dev;
++}
++
++/* hub_event() holds this lock until a disconnect is complete */
++static int ssusb_sync_root_hub(struct usb_device *udev, void *data)
++{
++	struct ssusb_mtk *ssusb = data;
++
++	if (!udev->parent && udev->bus->controller->parent == ssusb->dev) {
++		usb_lock_device(udev);
++		usb_unlock_device(udev);
++	}
++
++	return 0;
++}
++
++/*
++ * The xHC stops once port0 is taken away from it.  When that happens while
++ * the hub driver still removes the devices, the commands for it time out and
++ * the whole controller is given up.  Let the removal end first.
++ */
++void ssusb_host_wait_idle(struct ssusb_mtk *ssusb)
++{
++	unsigned long timeout = jiffies + msecs_to_jiffies(2000);
++
++	while (usb_for_each_dev(ssusb, ssusb_is_root_child)) {
++		if (time_after(jiffies, timeout)) {
++			dev_warn(ssusb->dev, "usb devices still there, leaving host mode anyway\n");
++			return;
++		}
++		msleep(20);
++	}
++
++	usb_for_each_dev(ssusb, ssusb_sync_root_hub);
++}
+-- 
+2.43.0
+

@@ -1,0 +1,92 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 31 Dec 2026 18:45:18 +0200
+Subject: [PATCH] usb: typec: mt6360: vbus from a regulator, reported by the
+ chip
+
+The chip makes the 5 V in its charger part, the TCPC commands for vbus have no effect.  The mask left
+out the power status: as a source TCPM waited 480 ms for vbus, never heard of it, and turned the 5 V
+off and on without end.
+
+The supply is not called "vbus": i2c-mt65xx asks for an optional one of that name, the regulator core
+finds the one of the TCPC below it, and the bus waits forever for a chip that sits on it.
+---
+ drivers/usb/typec/tcpm/tcpci_mt6360.c | 34 ++++++++++++++++++++++++++-
+ 1 file changed, 33 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/usb/typec/tcpm/tcpci_mt6360.c b/drivers/usb/typec/tcpm/tcpci_mt6360.c
+index e489a3665..0fa227237 100644
+--- a/drivers/usb/typec/tcpm/tcpci_mt6360.c
++++ b/drivers/usb/typec/tcpm/tcpci_mt6360.c
+@@ -11,6 +11,7 @@
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
+ #include <linux/regmap.h>
++#include <linux/regulator/consumer.h>
+ #include <linux/usb/role.h>
+ #include <linux/usb/tcpci.h>
+ #include <linux/usb/tcpm.h>
+@@ -41,6 +42,8 @@ struct mt6360_tcpc_info {
+ 	struct tcpci_data tdata;
+ 	struct tcpci *tcpci;
+ 	struct device *dev;
++	struct regulator *vbus;
++	bool sourcing;
+ 	int irq;
+ };
+ 
+@@ -151,6 +154,27 @@ static int mt6360_tcpc_init(struct tcpci *tcpci, struct tcpci_data *tdata)
+ 	return regmap_write(regmap, MT6360_REG_MODECTRL2, 0x7A);
+ }
+ 
++/* The 5 V come from the charger part of the chip, the commands of the TCPC do nothing. */
++static int mt6360_tcpc_set_vbus(struct tcpci *tcpci, struct tcpci_data *tdata,
++				bool source, bool sink)
++{
++	struct mt6360_tcpc_info *mti = container_of(tdata, struct mt6360_tcpc_info, tdata);
++	int ret;
++
++	if (source != mti->sourcing) {
++		ret = source ? regulator_enable(mti->vbus) : regulator_disable(mti->vbus);
++		if (ret) {
++			dev_err(mti->dev, "failed to turn vbus %s: %d\n",
++				source ? "on" : "off", ret);
++			return ret;
++		}
++		mti->sourcing = source;
++		dev_info(mti->dev, "vbus %s\n", source ? "on" : "off");
++	}
++
++	return 1;
++}
++
+ static irqreturn_t mt6360_irq(int irq, void *dev_id)
+ {
+ 	struct mt6360_tcpc_info *mti = dev_id;
+@@ -181,6 +205,13 @@ static int mt6360_tcpc_probe(struct platform_device *pdev)
+ 
+ 	mti->tdata.init = mt6360_tcpc_init;
+ 
++	if (device_property_present(&pdev->dev, "otg-vbus-supply")) {
++		mti->vbus = devm_regulator_get(&pdev->dev, "otg-vbus");
++		if (IS_ERR(mti->vbus))
++			return dev_err_probe(&pdev->dev, PTR_ERR(mti->vbus), "failed to get vbus\n");
++		mti->tdata.set_vbus = mt6360_tcpc_set_vbus;
++	}
++
+ 	mti->tcpci = tcpci_register_port(&pdev->dev, &mti->tdata);
+ 	if (IS_ERR(mti->tcpci)) {
+ 		dev_err(&pdev->dev, "Failed to register tcpci port\n");
+@@ -210,7 +241,8 @@ static int mt6360_tcpc_probe(struct platform_device *pdev)
+ 	{
+ 		u16 mask = TCPC_ALERT_TX_SUCCESS | TCPC_ALERT_TX_FAILED |
+ 			   TCPC_ALERT_TX_DISCARDED | TCPC_ALERT_RX_STATUS |
+-			   TCPC_ALERT_RX_HARD_RST | TCPC_ALERT_CC_STATUS;
++			   TCPC_ALERT_RX_HARD_RST | TCPC_ALERT_CC_STATUS |
++			   TCPC_ALERT_POWER_STATUS;
+ 
+ 		ret = mti->tdata.regmap ? mt6360_tcpc_write16(mti->tdata.regmap,
+ 							TCPC_ALERT_MASK, mask) : -ENODEV;
+-- 
+2.43.0
+

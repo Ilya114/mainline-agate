@@ -1,0 +1,48 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 31 Dec 2026 18:45:19 +0200
+Subject: [PATCH] power: supply: bq27xxx: the bq27z561 of the Xiaomi 11T
+
+AverageCurrent() stays 0 while Current() has the current; the vendor driver uses that one, too.
+It is charging as long as the charger says so.
+---
+ drivers/power/supply/bq27xxx_battery.c | 12 +++++++++++-
+ 1 file changed, 11 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/power/supply/bq27xxx_battery.c b/drivers/power/supply/bq27xxx_battery.c
+index cd30993b8..d9ba36efd 100644
+--- a/drivers/power/supply/bq27xxx_battery.c
++++ b/drivers/power/supply/bq27xxx_battery.c
+@@ -486,7 +486,7 @@ static u8
+ 		[BQ27XXX_REG_TEMP] = 0x06,
+ 		[BQ27XXX_REG_INT_TEMP] = INVALID_REG_ADDR,
+ 		[BQ27XXX_REG_VOLT] = 0x08,
+-		[BQ27XXX_REG_AI] = 0x14,
++		[BQ27XXX_REG_AI] = 0x0c,	/* Current(); AverageCurrent(), 0x14, can stay 0 */
+ 		[BQ27XXX_REG_FLAGS] = 0x0a,
+ 		[BQ27XXX_REG_TTE] = 0x16,
+ 		[BQ27XXX_REG_TTF] = 0x18,
+@@ -1900,10 +1900,20 @@ static int bq27xxx_battery_current_and_status(
+ 		val_curr->intval = curr;
+ 
+ 	if (val_status) {
++		union power_supply_propval charger;
++
+ 		if (bq27xxx_battery_is_full(di, flags))
+ 			val_status->intval = POWER_SUPPLY_STATUS_FULL;
+ 		else if (curr > 0)
+ 			val_status->intval = POWER_SUPPLY_STATUS_CHARGING;
++		/*
++		 * A charger that is at work, while the system takes more than it gives for
++		 * a moment: do not jump back and forth.
++		 */
++		else if (di->bat && !power_supply_get_property_from_supplier(di->bat,
++						POWER_SUPPLY_PROP_STATUS, &charger) &&
++			 charger.intval == POWER_SUPPLY_STATUS_CHARGING)
++			val_status->intval = POWER_SUPPLY_STATUS_CHARGING;
+ 		else if (curr < 0)
+ 			val_status->intval = POWER_SUPPLY_STATUS_DISCHARGING;
+ 		else
+-- 
+2.43.0
+

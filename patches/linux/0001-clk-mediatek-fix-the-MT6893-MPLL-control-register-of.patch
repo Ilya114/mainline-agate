@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: miyoubiix <dayesofficial@gmail.com>
+Date: Sat, 26 Dec 2026 07:40:05 +0800
+Subject: [PATCH] clk: mediatek: fix the MT6893 MPLL control register offset
+
+The MPLL entry aliases APLL2_CON0, so preparing the always-on MPLL
+also touches the audio PLL enable bit. Both the MT6885 and MT6893
+register maps place MPLL_CON0 at 0x390, immediately before the divider
+and PCW at 0x394. Use that address and leave APLL2 independent.
+
+Assisted-by: OpenAI Codex
+---
+ drivers/clk/mediatek/clk-mt6893-apmixedsys.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/clk/mediatek/clk-mt6893-apmixedsys.c b/drivers/clk/mediatek/clk-mt6893-apmixedsys.c
+index 9488ce5b9..276b49141 100644
+--- a/drivers/clk/mediatek/clk-mt6893-apmixedsys.c
++++ b/drivers/clk/mediatek/clk-mt6893-apmixedsys.c
+@@ -78,7 +78,7 @@ static const struct mtk_pll_data plls[] = {
+ 	    0, BIT(0), 32, 0x31c, 0x040, 0x00c, 0, 0x320),
+ 	PLL(CLK_APMIXED_APLL2, "apll2", 0x32c, 0x33c, 0,
+ 	    0, BIT(0), 32, 0x330, 0x044, 0x00c, 5, 0x334),
+-	PLL(CLK_APMIXED_MPLL, "mpll", 0x32c, 0x39c, 0,
++	PLL(CLK_APMIXED_MPLL, "mpll", 0x390, 0x39c, 0,
+ 	    PLL_AO, BIT(0), 22, 0x394, 0, 0, 0, 0x394),
+ 	PLL(CLK_APMIXED_APUPLL, "apupll", 0x3a0, 0x3ac, 0,
+ 	    0, BIT(0), 22, 0x3a4, 0, 0, 0, 0x3a4),
+-- 
+2.43.0
+

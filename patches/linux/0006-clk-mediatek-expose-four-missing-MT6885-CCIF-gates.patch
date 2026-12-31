@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: miyoubiix <dayesofficial@gmail.com>
+Date: Sun, 27 Dec 2026 13:37:33 +0800
+Subject: [PATCH] clk: mediatek: expose four missing MT6885 CCIF gates
+
+Describe both ends of CCIF2 and the modem sides of CCIF4 and CCIF5.
+Keep the firmware votes intact until the CCCI driver takes ownership.
+
+Assisted-by: OpenAI Codex
+---
+ drivers/clk/mediatek/clk-mt6893-infra_ao.c      | 8 ++++++++
+ include/dt-bindings/clock/mediatek,mt6893-clk.h | 4 ++++
+ 2 files changed, 12 insertions(+)
+
+diff --git a/drivers/clk/mediatek/clk-mt6893-infra_ao.c b/drivers/clk/mediatek/clk-mt6893-infra_ao.c
+index ab8890936..3db75b872 100644
+--- a/drivers/clk/mediatek/clk-mt6893-infra_ao.c
++++ b/drivers/clk/mediatek/clk-mt6893-infra_ao.c
+@@ -152,12 +152,20 @@ static const struct mtk_gate infra_ao_clks[] = {
+ 	GATE_INFRA_AO4(CLK_INFRA_AO_I2C6, "infra_ao_i2c6", "i2c_sel", 6),
+ 	GATE_INFRA_AO4(CLK_INFRA_AO_AP_MSDC0, "infra_ao_ap_msdc0", "axi_sel", 7),
+ 	GATE_INFRA_AO4(CLK_INFRA_AO_MD_MSDC0, "infra_ao_md_msdc0", "axi_sel", 8),
++	GATE_INFRA_AO4_FLAGS(CLK_INFRA_AO_CCIF5_MD, "infra_ao_ccif5_md", "axi_sel", 10,
++			     CLK_IGNORE_UNUSED),
++	GATE_INFRA_AO4_FLAGS(CLK_INFRA_AO_CCIF2_AP, "infra_ao_ccif2_ap", "axi_sel", 16,
++			     CLK_IGNORE_UNUSED),
++	GATE_INFRA_AO4_FLAGS(CLK_INFRA_AO_CCIF2_MD, "infra_ao_ccif2_md", "axi_sel", 17,
++			     CLK_IGNORE_UNUSED),
+ 	GATE_INFRA_AO4(CLK_INFRA_AO_I2C7, "infra_ao_i2c7", "i2c_sel", 22),
+ 	GATE_INFRA_AO4(CLK_INFRA_AO_I2C8, "infra_ao_i2c8", "i2c_sel", 23),
+ 	GATE_INFRA_AO4(CLK_INFRA_AO_FBIST2FPC, "infra_ao_fbist2fpc", "msdc50_0_sel", 24),
+ 	GATE_INFRA_AO4_FLAGS(CLK_INFRA_AO_DEVICE_DAPC_SYNC, "infra_ao_dapc_sync", "axi_sel", 25,
+ 			     CLK_IS_CRITICAL),
+ 	GATE_INFRA_AO4(CLK_INFRA_AO_DPMAIF_MAIN, "infra_ao_dpmaif_main", "dpmaif_main_sel", 26),
++	GATE_INFRA_AO4_FLAGS(CLK_INFRA_AO_CCIF4_MD, "infra_ao_ccif4_md", "axi_sel", 29,
++			     CLK_IGNORE_UNUSED),
+ 	GATE_INFRA_AO4(CLK_INFRA_AO_SPI6_CK, "infra_ao_spi6_ck", "spi_sel", 30),
+ 	GATE_INFRA_AO4(CLK_INFRA_AO_SPI7_CK, "infra_ao_spi7_ck", "spi_sel", 31),
+ };
+diff --git a/include/dt-bindings/clock/mediatek,mt6893-clk.h b/include/dt-bindings/clock/mediatek,mt6893-clk.h
+index 19d9828ac..a1c8650f5 100644
+--- a/include/dt-bindings/clock/mediatek,mt6893-clk.h
++++ b/include/dt-bindings/clock/mediatek,mt6893-clk.h
+@@ -258,6 +258,10 @@
+ #define CLK_INFRA_AO_SPI6_CK		71
+ #define CLK_INFRA_AO_SPI7_CK		72
+ #define CLK_INFRA_AO_APDMA		73
++#define CLK_INFRA_AO_CCIF5_MD		74
++#define CLK_INFRA_AO_CCIF2_AP		75
++#define CLK_INFRA_AO_CCIF2_MD		76
++#define CLK_INFRA_AO_CCIF4_MD		77
+ 
+ /* APMIXEDSYS */
+ #define CLK_APMIXED_ARMPLL_LL		0
+-- 
+2.43.0
+

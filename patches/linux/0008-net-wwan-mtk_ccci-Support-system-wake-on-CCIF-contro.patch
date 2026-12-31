@@ -1,0 +1,51 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: miyoubiix <dayesofficial@gmail.com>
+Date: Tue, 29 Dec 2026 09:58:59 +0800
+Subject: [PATCH] net: wwan: mtk_ccci: Support system wake on CCIF control
+ traffic
+
+Register the normal receive interrupt as a managed wake IRQ on
+platforms that specify wakeup-source. The CCIF receive rings carry
+modem indications while userspace is frozen. The PM core now arms
+the line over system sleep and honours the device wakeup setting.
+Leave the data plane and exception interrupts unchanged.
+
+OpenAI Codex inspected the receive path and generated the change.
+---
+ drivers/net/wwan/mtk_ccci/mtk_ccci_core.c | 13 +++++++++++++
+ 1 file changed, 13 insertions(+)
+
+diff --git a/drivers/net/wwan/mtk_ccci/mtk_ccci_core.c b/drivers/net/wwan/mtk_ccci/mtk_ccci_core.c
+index b7101ae93..87a934d5c 100644
+--- a/drivers/net/wwan/mtk_ccci/mtk_ccci_core.c
++++ b/drivers/net/wwan/mtk_ccci/mtk_ccci_core.c
+@@ -16,6 +16,8 @@
+ #include <linux/of_reserved_mem.h>
+ #include <linux/platform_device.h>
+ #include <linux/pm_runtime.h>
++#include <linux/pm_wakeirq.h>
++#include <linux/pm_wakeup.h>
+ #include <linux/random.h>
+ #include <linux/slab.h>
+ #include <linux/timekeeping.h>
+@@ -1519,6 +1521,17 @@ static int mtk_ccci_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		goto err_unmap;
+ 
++	/* Incoming call and SMS indications arrive on the CCIF RX rings. */
++	if (device_property_read_bool(dev, "wakeup-source")) {
++		ret = devm_device_init_wakeup(dev);
++		if (ret)
++			goto err_ccif;
++
++		ret = devm_pm_set_wake_irq(dev, md->ccif_irq0);
++		if (ret)
++			goto err_ccif;
++	}
++
+ 	irq_set_status_flags(md->wdt_irq, IRQ_NOAUTOEN);
+ 	ret = devm_request_irq(dev, md->wdt_irq, mtk_ccci_wdt_irq, 0, "md1-wdt", md);
+ 	if (ret)
+-- 
+2.43.0
+

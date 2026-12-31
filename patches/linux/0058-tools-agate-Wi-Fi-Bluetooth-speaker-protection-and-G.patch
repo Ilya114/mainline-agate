@@ -1,0 +1,477 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 31 Dec 2026 18:45:29 +0200
+Subject: [PATCH] tools: agate: Wi-Fi, Bluetooth, speaker protection and GPS
+
+The firmware and the calibration are copied from the phone's own partitions, which are only read.
+---
+ tools/agate/arch/agate-wifi-files | 285 ++++++++++++++++++++++++++++++
+ tools/agate/arch/agate-wireless   | 164 +++++++++++++++++
+ 2 files changed, 449 insertions(+)
+ create mode 100644 tools/agate/arch/agate-wifi-files
+ create mode 100755 tools/agate/arch/agate-wireless
+
+diff --git a/tools/agate/arch/agate-wifi-files b/tools/agate/arch/agate-wifi-files
+new file mode 100644
+index 000000000..2b22c555a
+--- /dev/null
++++ b/tools/agate/arch/agate-wifi-files
+@@ -0,0 +1,285 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: GPL-2.0-only
++"""Copy what the Wi-Fi chip and the amplifiers need from the phone's own Android partitions.
++
++Everything is opened read-only.  The files belong to MediaTek, Cirrus and Xiaomi: they
++stay on the phone, do not publish them.
++
++  agate-wifi-files                    firmware and the default calibration, from vendor
++  agate-wifi-files --own-calibration  the calibration of this very phone and its MAC
++                                      address instead, from nvdata.  Private.
++  agate-wifi-files --sound            the speaker protection for the amplifiers, from vendor
++  agate-wifi-files --gps              the program for the GPS processor, from vendor
++"""
++import glob
++import hashlib
++import os
++import shutil
++import struct
++import subprocess
++import sys
++
++FW = '/usr/lib/firmware'
++CAL = FW + '/agate/WIFI'
++MNT = '/run/agate-mnt'
++CAL_MAX = 8192
++
++
++def partition(name):
++    for path in glob.glob('/sys/class/block/sd*/uevent'):
++        if f'PARTNAME={name}\n' in open(path).read():
++            return '/dev/' + path.split('/')[4]
++    sys.exit(f'no partition {name}')
++
++
++def logical(dev):
++    """The logical partitions in super: name -> [(sectors, first sector in super)]"""
++    found = {}
++    with open(dev, 'rb') as f:
++        f.seek(4096)
++        g = f.read(4096)
++        magic, _ = struct.unpack_from('<II', g)
++        assert magic == 0x616c4467, 'super has no geometry block'
++        meta_max, slots, _ = struct.unpack_from('<III', g, 40)
++        for slot in range(slots):
++            at = 4096 * 3 + slot * meta_max
++            f.seek(at)
++            h = f.read(256)
++            if struct.unpack_from('<I', h)[0] != 0x414c5030:
++                continue
++            hsize = struct.unpack_from('<I', h, 8)[0]
++            tsize = struct.unpack_from('<I', h, 44)[0]
++            po, pn, pe, eo, en, ee = struct.unpack_from('<6I', h, 80)
++            f.seek(at + hsize)
++            t = f.read(tsize)
++            for i in range(pn):
++                p = t[po + i * pe:]
++                name = p[:36].split(b'\0')[0].decode()
++                _, first, num = struct.unpack_from('<III', p, 36)
++                ext = [struct.unpack_from('<QIQI', t, eo + j * ee) for j in range(first, first + num)]
++                if ext and all(kind == 0 and src == 0 for _, kind, _, src in ext):
++                    found.setdefault(name, []).append([(n, start) for n, _, start, _ in ext])
++    return found
++
++
++def run(*cmd, **kw):
++    return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, **kw)
++
++
++class Mounted:
++    def __init__(self, dev):
++        self.dev = dev
++
++    def __enter__(self):
++        os.makedirs(MNT, exist_ok=True)
++        errors = []
++        for kind, opt in (('ext4', 'ro,noload'), ('erofs', 'ro'), ('f2fs', 'ro,norecovery')):
++            r = run('mount', '-t', kind, '-o', opt, self.dev, MNT)
++            if r.returncode == 0:
++                return MNT
++            errors.append(r.stderr.strip())
++        raise OSError('; '.join(errors))
++
++    def __exit__(self, *_):
++        run('umount', MNT)
++
++
++def defaults(path):
++    """Tables called ...WifiCfgDefault... in the library: name -> bytes"""
++    b = open(path, 'rb').read()
++    if b[4] != 2:		# the 32-bit copy
++        return {}
++    shoff, = struct.unpack_from('<Q', b, 40)
++    phoff, = struct.unpack_from('<Q', b, 32)
++    phsize, phnum, shsize, shnum = struct.unpack_from('<4H', b, 54)
++    loads = [struct.unpack_from('<IIQQQQQQ', b, phoff + i * phsize) for i in range(phnum)]
++    sections = [struct.unpack_from('<IIQQQQIIQQ', b, shoff + i * shsize) for i in range(shnum)]
++    out = {}
++    for s in sections:
++        if s[1] not in (2, 11):		# symbol tables
++            continue
++        names = sections[s[6]][4]
++        for at in range(s[4], s[4] + s[5], 24):
++            n, _, _, _, value, size = struct.unpack_from('<IBBHQQ', b, at)
++            name = b[names + n:b.index(b'\0', names + n)].decode(errors='replace')
++            if 'wificfgdefault' not in name.lower() or not 1024 <= size <= CAL_MAX:
++                continue
++            for kind, _, off, vaddr, _, filesz, *_ in loads:
++                if kind == 1 and vaddr <= value and value + size <= vaddr + filesz:
++                    out[name] = b[off + value - vaddr:off + value - vaddr + size]
++    return out
++
++
++def save_calibration(data, what):
++    os.makedirs(os.path.dirname(CAL), exist_ok=True)
++    with open(os.open(CAL, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'wb') as f:
++        f.write(data)
++    print(f'calibration: {what}, {len(data)} bytes')
++
++
++def own_address(what):
++    """An address of our own, the same after each start: the default calibration has
++    none, and the driver would make up a new one every time."""
++    seed = b''
++    for path in ('/sys/firmware/devicetree/base/serial-number', '/etc/machine-id'):
++        if os.path.exists(path):
++            seed = open(path, 'rb').read()
++            break
++    return b'\x02' + hashlib.sha256(what + seed).digest()[:5]
++
++
++def from_vendor(top):
++    fw = os.path.join(top, 'firmware')
++    if not os.path.isdir(fw):
++        return False
++    names = sorted(n for n in os.listdir(fw)
++                   if n.startswith(('soc3_0_', 'WIFI_RAM_CODE_soc3_0')) or
++                   n in ('conninfra.cfg', 'WMT_SOC.cfg', 'wifi.cfg', 'BT_FW.cfg'))
++    if not any(n.startswith('soc3_0_') for n in names):
++        return False
++    os.makedirs(FW, exist_ok=True)
++    for n in names:
++        shutil.copyfile(os.path.join(fw, n), os.path.join(FW, n))
++        print(f'  {os.path.getsize(os.path.join(FW, n)):8} {n}')
++    print('other Wi-Fi settings there:', ' '.join(sorted(
++        n for n in os.listdir(fw) if 'wifi' in n.lower() and n not in names)) or 'none')
++
++    # the driver asks for the names with "1a"; some phones only have those with "1"
++    for n in names:
++        alias = n.replace('_1_1', '_1a_1')
++        if alias != n and not os.path.exists(os.path.join(FW, alias)):
++            os.symlink(n, os.path.join(FW, alias))
++            print(f'  {alias} -> {n}')
++
++    if '--own-calibration' in sys.argv:
++        return True
++    tables = {}
++    for lib in glob.glob(top + '/lib*/libcustom_nvram.so'):
++        try:
++            tables.update(defaults(lib))
++        except (struct.error, ValueError, IndexError) as e:
++            print(f'cannot read {lib}: {e}')
++    print('default calibrations:', ' '.join(f'{n}({len(d)})' for n, d in tables.items()) or 'none found')
++    pick = [n for n in tables if any(x in n.lower() for x in ('agate', 'k11t'))] or \
++           [n for n in tables if n.lower().endswith('wificfgdefault')] or list(tables)
++    if pick:
++        data = tables[pick[0]]
++        save_calibration(data[:4] + own_address(b'agate-wifi') + data[10:], pick[0])	# aucMacAddress
++    else:
++        print('No default calibration in vendor.  The one of this phone would do:\n'
++              '  agate-wifi-files --own-calibration')
++    return True
++
++
++AMP = 'cs35l41-dsp1-spk-prot'
++
++
++def sound_from_vendor(top):
++    """The program for the processor in the amplifiers, and the settings of each speaker.
++    Android puts the prefix RCV before those of the upper one, which is "Left" here."""
++    found = {}
++    for folder in ('firmware', 'etc/firmware'):
++        for path in sorted(glob.glob(f'{top}/{folder}/**/*cs35l41*', recursive=True)):
++            if os.path.isfile(path):
++                print(f'  {os.path.getsize(path):8} {os.path.relpath(path, top)}')
++                found.setdefault(os.path.basename(path), path)
++    upper = [n for n in found if n.endswith(f'-{AMP}.bin')]
++    if f'RCV-{AMP}.bin' in upper:
++        upper = [f'RCV-{AMP}.bin']
++    if f'{AMP}.wmfw' not in found or f'{AMP}.bin' not in found or len(upper) != 1:
++        return False
++    for path, magic in ((found[f'{AMP}.wmfw'], b'WMFW'), (found[f'{AMP}.bin'], b'WMDR'), (found[upper[0]], b'WMDR')):
++        with open(path, 'rb') as f:
++            if f.read(4) != magic:
++                print(f'{os.path.basename(path)} is not what its name says')
++                return False
++    os.makedirs(FW + '/cirrus', exist_ok=True)
++    # the program last: its name tells the service that everything is there
++    for name, new in ((f'{AMP}.bin', '-right.bin'), (upper[0], '-left.bin'), (f'{AMP}.wmfw', '.wmfw')):
++        to = f'{FW}/cirrus/{AMP}-xiaomi-agate{new}'
++        shutil.copyfile(found[name], to + '.new')
++        os.chmod(to + '.new', 0o644)
++        os.replace(to + '.new', to)
++        print(f'{name} -> {to}')
++    os.sync()
++    return True
++
++
++GPS = '/var/lib/opengps-agate/l1.bin'
++# MT6893_E1 L1 (MIUI releases differ), the same list is in opengps-agate
++GPS_SHA = ('ec252e49c9e5e338', 'b649114cf1692e43')
++
++
++def gps_from_vendor(top):
++    """One of the images in the library of the Android receiver.  It is only read."""
++    seen = []
++    for path in sorted(set(map(os.path.realpath, glob.glob(top + '/lib64/**/libmnl.so', recursive=True)))):
++        if not path.startswith(top) or not os.path.isfile(path):
++            continue
++        b = open(path, 'rb').read()
++        print(f'  {len(b):8} {os.path.relpath(path, top)}')
++        # words in the image, where it goes, where it starts, version
++        at = b.find(b'\x00\x74\x04\x74')
++        while at >= 2:
++            words, = struct.unpack_from('<H', b, at - 2)
++            image = b[at - 2:at + 6 + 2 * words]
++            if words > 20000 and len(image) == 8 + 2 * words:
++                sha = hashlib.sha256(image).hexdigest()
++                if sha[:16] in GPS_SHA:
++                    os.makedirs(os.path.dirname(GPS), mode=0o700, exist_ok=True)
++                    with open(os.open(GPS + '.new', os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'wb') as f:
++                        f.write(image)
++                        os.fsync(f.fileno())
++                    os.replace(GPS + '.new', GPS)
++                    print(f'{len(image)} bytes -> {GPS}')
++                    return True
++                seen.append(f'  {at - 2:#x} {words} {sha[:16]}')
++            at = b.find(b'\x00\x74\x04\x74', at + 1)
++    if seen:
++        print('another version of the GPS software, with these images:', *seen, sep='\n')
++    return False
++
++
++def main():
++    if sys.argv[1:] not in ([], ['--own-calibration'], ['--sound'], ['--gps']):
++        sys.exit(__doc__)
++    sound = '--sound' in sys.argv
++    gps = '--gps' in sys.argv
++    dev = partition('super')
++    done = False
++    names = ('vendor', 'vendor_a', 'vendor_b') + (('odm', 'odm_a', 'odm_b') if sound else ())
++    for name, versions in sorted(logical(dev).items(), key=lambda x: (x[0][:6] != 'vendor', x[0])):
++        if done or name not in names:
++            continue
++        for ext in versions:
++            table, at = [], 0
++            for n, start in ext:
++                table.append(f'{at} {n} linear {dev} {start}')
++                at += n
++            run('dmsetup', 'remove', 'agate-vendor')
++            r = run('dmsetup', 'create', 'agate-vendor', '--readonly', input='\n'.join(table) + '\n')
++            if r.returncode:
++                sys.exit('dmsetup: ' + r.stderr)
++            try:
++                with Mounted('/dev/mapper/agate-vendor') as top:
++                    print(f'{name}, {at >> 11} MiB:')
++                    done = (gps_from_vendor if gps else sound_from_vendor if sound else from_vendor)(top)
++            except OSError as e:
++                print(f'{name}: {e}')
++            finally:
++                run('udevadm', 'settle')
++                run('dmsetup', 'remove', 'agate-vendor')
++            if done:
++                break
++    if not done:
++        sys.exit('no ' + ('GPS image' if gps else 'speaker protection' if sound else 'Wi-Fi firmware') +
++                 ' found in vendor')
++
++    if '--own-calibration' in sys.argv:
++        with Mounted(partition('nvdata')) as top:
++            data = open(top + '/APCFG/APRDEB/WIFI', 'rb').read()
++        assert 1024 <= len(data) <= CAL_MAX, f'odd size: {len(data)}'
++        save_calibration(data, 'of this phone, from nvdata')
++
++
++main()
+diff --git a/tools/agate/arch/agate-wireless b/tools/agate/arch/agate-wireless
+new file mode 100755
+index 000000000..488df8416
+--- /dev/null
++++ b/tools/agate/arch/agate-wireless
+@@ -0,0 +1,164 @@
++#!/bin/sh
++# Wi-Fi and Bluetooth: one chip, started by agate-wireless.service with "agate-wireless".
++usage() {
++	cat <<-EOF
++	agate-wireless               both, at the start of the phone
++	agate-wireless wifi          Wi-Fi by hand
++	agate-wireless bt            Bluetooth by hand, and Wi-Fi before it
++	agate-wireless log           what the drivers said
++	EOF
++	exit 1
++}
++CAL=/usr/lib/firmware/agate/WIFI
++P=/sys/module/bt_drv_6893/parameters/start
++FW=/usr/lib/firmware
++ADDR=$FW/mediatek/mt6893/BT_Addr
++log() {
++	dmesg | grep -iE 'conninfra|consys|connsys|wlan|wifi|wmt|gen4m|pre_cal|vcn|cfg80211|btmtk|\[bt\]|btif|bluetooth|hci|Oops|Call trace|Unable to handle' |
++		grep -v systemd
++}
++
++wifi() {
++	[ -e /sys/class/net/wlan0 ] && { echo "wlan0 is there already"; return 0; }
++	[ -s $CAL ] || agate-wifi-files || return 1
++	[ -n "$AGATE_QUIET" ] || dmesg -n 8
++	echo "1/4 common part of the chip"
++	echo 1 > /sys/module/conninfra/parameters/start || { echo "conninfra did not start"; return 1; }
++	# this creates the device; the chip's own calibration then waits for ours
++	[ -c /dev/wmtWifi ] || sleep 2
++	[ -c /dev/wmtWifi ] || { echo "no /dev/wmtWifi: the driver did not start"; return 1; }
++	echo "2/4 calibration"
++	size=$(stat -c %s $CAL)
++	# the driver takes it in a single write only
++	{ printf WR-BUF:NVRAM; cat $CAL; } |
++		dd of=/dev/wmtWifi bs=$((size + 12)) count=1 iflag=fullblock status=none ||
++		{ echo "the driver refused the calibration"; return 1; }
++	sleep 5
++	echo "3/4 Wi-Fi part, up to a minute"
++	timeout 90 sh -c 'echo 1 > /dev/wmtWifi' || echo "the driver reports a failure"
++	n=0
++	while [ ! -e /sys/class/net/wlan0 ] && [ $n -lt 20 ]; do sleep 0.5; n=$((n + 1)); done
++	[ -e /sys/class/net/wlan0 ] || { echo "FAIL: no wlan0"; return 1; }
++	echo "4/4 address"
++	# the chip may use another address than Linux shows; setting it makes both match
++	a=$(cat /sys/class/net/wlan0/address) l=${a##*:}
++	ip link set wlan0 down
++	ip link set wlan0 address "${a%:*}:$(printf %02x $((0x$l ^ 1)))"
++	ip link set wlan0 address "$a"
++	ip link set wlan0 up
++	# now NetworkManager may have it, also after a restart of its own
++	mkdir -p /run/NetworkManager/conf.d
++	printf '[device-wlan0]\nmatch-device=interface-name:wlan0\nmanaged=1\nwifi.scan-rand-mac-address=no\n' \
++		> /run/NetworkManager/conf.d/60-agate.conf
++	nmcli general reload conf 2>/dev/null
++	nmcli device set wlan0 managed yes 2>/dev/null
++	echo "PASS: wlan0 is up"
++}
++
++A='org.bluez /org/bluez/hci0 org.bluez.Adapter1 Powered'
++powered() { [ "$(busctl get-property $A 2>/dev/null)" = 'b true' ]; }
++power() { busctl --timeout=20 set-property $A b "$1" 2>&1; }
++OFF="Bluetooth is switched off in the settings, and stays off"
++blocked() {	# systemd-rfkill and the desktop remember the switch and set it again
++	local r
++	for r in /sys/class/rfkill/rfkill*; do
++		[ "$(cat $r/type 2>/dev/null)$(cat $r/soft 2>/dev/null)" = bluetooth1 ] && return 0
++	done
++	return 1
++}
++smp() { # low-energy devices do not pair without this channel
++	[ -r /sys/kernel/debug/bluetooth/l2cap ] || return 0
++	awk '$7 == "0x0006" { t = 1 } END { exit !t }' /sys/kernel/debug/bluetooth/l2cap
++}
++
++bt() {
++	[ -e $P ] || { echo "this kernel has no Bluetooth driver"; return 1; }
++	[ -e /sys/class/bluetooth/hci0 ] && powered && { echo "Bluetooth is on already"; return 0; }
++	blocked && { echo "$OFF"; return 0; }
++	[ -s $FW/soc3_0_ram_bt_1a_1_hdr.bin ] || agate-wifi-files || return 1
++	if [ ! -e /sys/class/net/wlan0 ]; then
++		echo "== Wi-Fi first, it prepares the chip"
++		wifi || return 1
++		# Bluetooth right after Wi-Fi broke Wi-Fi on the OnePlus Nord 2T
++		echo "== waiting 10 s"
++		sleep 10
++	fi
++	if [ ! -s $ADDR ]; then
++		# An address of our own, the same after each boot.  The real one is in a
++		# private partition that this does not read.
++		mkdir -p ${ADDR%/*}
++		python3 - $ADDR <<-'PY'
++			import glob, hashlib, os, sys
++			id = b''
++			for p in ('/sys/firmware/devicetree/base/serial-number', '/etc/machine-id'):
++			    if os.path.exists(p):
++			        id = open(p, 'rb').read()
++			        break
++			h = hashlib.sha256(b'agate-bt' + id).digest()
++			open(sys.argv[1], 'wb').write(h[:5] + b'\x02')
++		PY
++	fi
++	[ -n "$AGATE_QUIET" ] || dmesg -n 8
++	echo "1/3 driver"
++	echo 1 > $P || { echo "FAIL: the driver did not start"; return 1; }
++	n=0
++	while [ ! -e /sys/class/bluetooth/hci0 ] && [ $n -lt 40 ]; do sleep 0.5; n=$((n + 1)); done
++	[ -e /sys/class/bluetooth/hci0 ] || { echo "FAIL: no hci0"; return 1; }
++	echo "2/3 firmware, up to a minute"
++	# it ignores a controller that had no address when it first looked
++	systemctl restart bluetooth
++	n=0
++	while ! powered && [ $n -lt 15 ]; do
++		sleep 2
++		blocked && { echo "$OFF"; return 0; }
++		said=$(power true)
++		n=$((n + 1))
++	done
++	powered || { echo "FAIL: it does not power on: $said"; return 1; }
++	echo "3/3 low energy"
++	sleep 2
++	n=0
++	while ! smp && ! blocked && [ $n -lt 3 ]; do
++		power false; sleep 2
++		power true; sleep 3
++		n=$((n + 1))
++	done
++	smp || echo "warning: no SMP channel, low-energy mice will not pair"
++	blocked && { echo "$OFF"; return 0; }
++	powered || { echo "FAIL: it is off again"; return 1; }
++	timeout 5 bluetoothctl show | grep -E 'Controller|Powered|Name'
++	[ -e /sys/class/net/wlan0 ] && iw dev wlan0 link | head -2
++	echo "PASS: Bluetooth is on."
++}
++
++# Both.  If the phone hung in the middle of this, the next start goes without, so that it
++# cannot end in a boot loop.
++both() {
++	S=/var/lib/agate/wireless-starting
++	mkdir -p /var/lib/agate
++	if [ -e $S ]; then
++		echo "The last start stopped in the middle of this: skipped once. By hand: agate-wireless bt"
++		rm -f $S; sync
++		return 0
++	fi
++	date > $S; sync
++	bad=0
++	wifi || bad=1
++	if [ $bad = 0 ]; then
++		sleep 10	# Bluetooth right after Wi-Fi broke Wi-Fi on the OnePlus Nord 2T
++		bt || bad=1
++	fi
++	rm -f $S; sync
++	return $bad
++}
++
++case $1 in
++'') what=both ;;
++wifi | bt) what=$1 ;;
++log) log; exit ;;
++*) usage ;;
++esac
++$what; r=$?
++[ -n "$AGATE_QUIET" ] || dmesg -n 5
++[ $r = 0 ] || { echo "== the last messages, all: agate-wireless log"; log | tail -60; }
++exit $r
+-- 
+2.43.0
+

@@ -1,0 +1,101 @@
+From f766608c881d92a6e1e61789317225dda9024654 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 31 Dec 2026 16:01:12 +0200
+Subject: [PATCH] simple: follow a lamp quickly
+
+Larger exposure steps far from the target, and no new autofocus scan because of a light that goes on or off.
+---
+ src/ipa/simple/algorithms/af.cpp  | 15 +++++++++++++++
+ src/ipa/simple/algorithms/af.h    |  1 +
+ src/ipa/simple/algorithms/agc.cpp | 12 ++++++++++--
+ 3 files changed, 26 insertions(+), 2 deletions(-)
+
+diff --git a/src/ipa/simple/algorithms/af.cpp b/src/ipa/simple/algorithms/af.cpp
+index 0ca2e30..dad7741 100644
+--- a/src/ipa/simple/algorithms/af.cpp
++++ b/src/ipa/simple/algorithms/af.cpp
+@@ -34,6 +34,11 @@ static constexpr double kMinContrast = 1.25;
+ /* Statistics that have to differ before a new scan */
+ static constexpr unsigned int kChangedFocused = 3;
+ static constexpr unsigned int kChangedFailed = 8;
++/*
++ * A lamp that goes on or off does not change the distance. No new scan until
++ * the exposure has followed and a picture with flash is taken.
++ */
++static constexpr unsigned int kLampHold = 14;
+ 
+ int Af::init(IPAContext &context, const ValueNode &tuningData)
+ {
+@@ -101,6 +106,7 @@ void Af::restart()
+ {
+ 	state_ = State::Settle;
+ 	count_ = 0;
++	hold_ = 0;
+ 	lastBrightness_ = 0;
+ }
+ 
+@@ -214,6 +220,15 @@ void Af::step(IPAContext &context, int32_t lens, double sharpness, double bright
+ /* Has the picture changed, and is it at rest again? */
+ void Af::watch(double sharpness, double brightness)
+ {
++	double jump = brightness / lastBrightness_;
++	if (jump > 1.5 || jump < 0.67)
++		hold_ = kLampHold;
++	if (hold_ > 0) {
++		hold_--;
++		count_ = 0;
++		return;
++	}
++
+ 	double ratio = sharpness / refSharpness_;
+ 	double light = brightness / refBrightness_;
+ 
+diff --git a/src/ipa/simple/algorithms/af.h b/src/ipa/simple/algorithms/af.h
+index 0d6f8a6..d6d9376 100644
+--- a/src/ipa/simple/algorithms/af.h
++++ b/src/ipa/simple/algorithms/af.h
+@@ -68,6 +68,7 @@ private:
+ 	double lastBrightness_ = 0;
+ 	double refSharpness_ = 0;
+ 	double refBrightness_ = 0;
++	unsigned int hold_ = 0;
+ };
+ 
+ } /* namespace ipa::soft::algorithms */
+diff --git a/src/ipa/simple/algorithms/agc.cpp b/src/ipa/simple/algorithms/agc.cpp
+index a13a755..1314375 100644
+--- a/src/ipa/simple/algorithms/agc.cpp
++++ b/src/ipa/simple/algorithms/agc.cpp
+@@ -55,11 +55,18 @@ static constexpr float kExposureSatisfactory = 0.2;
+  */
+ static constexpr float kExpProportionalGain = 0.04;
+ 
++/*
++ * Far from the target, as after a lamp was switched on, small steps would
++ * take seconds.
++ */
++static constexpr float kExpFarError = 0.7;
++static constexpr float kExpFarGain = 0.12;
++
+ /*
+  * Maximum multiplicative step per frame, to bound the correction when the
+  * scene changes dramatically.
+  */
+-static constexpr float kExpMaxStep = 0.15;
++static constexpr float kExpMaxStep = 0.3;
+ 
+ Agc::Agc()
+ {
+@@ -80,7 +87,8 @@ void Agc::updateExposure(IPAContext &context, IPAFrameContext &frameContext, dou
+ 	 * determines the direction: positive error means too dark (increase),
+ 	 * negative means too bright (decrease).
+ 	 */
+-	float step = std::clamp(static_cast<float>(error) * kExpProportionalGain,
++	float gain = std::abs(error) > kExpFarError ? kExpFarGain : kExpProportionalGain;
++	float step = std::clamp(static_cast<float>(error) * gain,
+ 				-kExpMaxStep, kExpMaxStep);
+ 	float factor = 1.0f + step;
+ 
+-- 
+2.43.0
+

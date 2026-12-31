@@ -1,0 +1,43 @@
+From 94f9ff0a12ef916a86c0140b690e8295adf46a60 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 30 Dec 2026 19:23:38 +0200
+Subject: [PATCH] mtk-ccci: ignore an all-zero address
+
+The modem of the Xiaomi 11T (MT6893) answers AT+EPDN=<aid>,"addr" for an IPv4
+only PDN with both lines:
+
+  +EPDN: 0, "addr", 1, "100.82.228.26"
+  +EPDN: 0, "addr", 5, "0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0/0"
+
+Do not offer :: as an address.
+---
+ src/plugins/mtk-ccci/mm-broadband-bearer-mtk-ccci.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/src/plugins/mtk-ccci/mm-broadband-bearer-mtk-ccci.c b/src/plugins/mtk-ccci/mm-broadband-bearer-mtk-ccci.c
+index 7ca2781..72b7208 100644
+--- a/src/plugins/mtk-ccci/mm-broadband-bearer-mtk-ccci.c
++++ b/src/plugins/mtk-ccci/mm-broadband-bearer-mtk-ccci.c
+@@ -102,6 +102,7 @@ parse_address (const gchar *str,
+     g_autofree gchar *addr = NULL;
+     const gchar   *slash;
+     guint8         bytes[16];
++    guint8         any = 0;
+     gchar          buf[INET6_ADDRSTRLEN];
+     guint          n, i;
+ 
+@@ -123,7 +124,11 @@ parse_address (const gchar *str,
+         if (!mm_get_uint_from_str (parts[i], &v) || v > 255)
+             return NULL;
+         bytes[i] = v;
++        any |= bytes[i];
+     }
++    /* A PDN with one family only has the other one's address as zeros */
++    if (!any)
++        return NULL;
+     if (!inet_ntop (n == 4 ? AF_INET : AF_INET6, bytes, buf, sizeof (buf)))
+         return NULL;
+     if (out_ipv6)
+-- 
+2.43.0
+

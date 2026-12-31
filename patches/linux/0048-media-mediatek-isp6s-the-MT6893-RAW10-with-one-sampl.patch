@@ -1,0 +1,270 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 31 Dec 2026 18:45:23 +0200
+Subject: [PATCH] media: mediatek: isp6s: the MT6893, RAW10 with one sample per
+ word
+
+The capture engine works without the IOMMU here: it is the one of the display.
+mtk_seninf6s.csi_port and .settle replace what the device tree says, .report tells what came in.
+
+The software ISP of libcamera wants the 10 bits of a sample in the lower bits of 16.  The packer does
+that in mode 0x2d, found by trying them all; 0x0c to 0x1f write every second sample as zero.
+---
+ .../platform/mediatek/isp6s/camsv/mtk_camsv.c |  1 -
+ .../platform/mediatek/isp6s/camsv/mtk_camsv.h |  1 +
+ .../mediatek/isp6s/camsv/mtk_camsv_hw.c       | 40 ++++++++++++++++++-
+ .../mediatek/isp6s/camsv/mtk_camsv_video.c    | 31 +++++++++++++-
+ .../mediatek/isp6s/seninf/mtk_seninf.c        | 40 ++++++++++++++++++-
+ 5 files changed, 109 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/media/platform/mediatek/isp6s/camsv/mtk_camsv.c b/drivers/media/platform/mediatek/isp6s/camsv/mtk_camsv.c
+index cf9f86be5..95f8c3e18 100644
+--- a/drivers/media/platform/mediatek/isp6s/camsv/mtk_camsv.c
++++ b/drivers/media/platform/mediatek/isp6s/camsv/mtk_camsv.c
+@@ -232,7 +232,6 @@ static int mtk_cam_get_fmt(struct v4l2_subdev *sd,
+ }
+ 
+ static int mtk_cam_set_fmt(struct v4l2_subdev *sd,
+-			   const struct v4l2_subdev_client_info *ci,
+ 			   struct v4l2_subdev_state *sd_state,
+ 			   struct v4l2_subdev_format *fmt)
+ {
+diff --git a/drivers/media/platform/mediatek/isp6s/camsv/mtk_camsv.h b/drivers/media/platform/mediatek/isp6s/camsv/mtk_camsv.h
+index 280928f18..521005081 100644
+--- a/drivers/media/platform/mediatek/isp6s/camsv/mtk_camsv.h
++++ b/drivers/media/platform/mediatek/isp6s/camsv/mtk_camsv.h
+@@ -40,6 +40,7 @@ struct mtk_cam_format_info {
+ 	u32 code;
+ 	u32 fourcc;
+ 	bool packed;
++	bool low_bits;
+ 	u8 bpp;
+ };
+ 
+diff --git a/drivers/media/platform/mediatek/isp6s/camsv/mtk_camsv_hw.c b/drivers/media/platform/mediatek/isp6s/camsv/mtk_camsv_hw.c
+index 3bd279da6..7047bb2c5 100644
+--- a/drivers/media/platform/mediatek/isp6s/camsv/mtk_camsv_hw.c
++++ b/drivers/media/platform/mediatek/isp6s/camsv/mtk_camsv_hw.c
+@@ -58,6 +58,24 @@ static const struct mtk_cam_conf mt6877_camsv_conf = {
+ 	.larb_ostdl = mt6877_larb_ostdl,
+ };
+ 
++/* The first CAMSV of MT6893 without the IOMMU: only its own port, larb14 port 3. */
++static const u8 mt6893_larb_ostdl[] = { 0x28 };
++
++static const struct mtk_cam_conf mt6893_camsv_conf = {
++	.tg_sen_mode = 0x00010002U,
++	.module_en = 0x50000001U,
++	.dma_special_fun = 0x61000000U,
++	.imgo_con = 0x80000080U,
++	.imgo_con2 = 0x00400030U,
++	.imgo_con3 = 0x00200010U,
++	.enableFH = false,
++	.pak_clk_always = true,
++	.imgo_bus_size_en = true,
++	.larb_port_first = 3,
++	.larb_port_last = 3,
++	.larb_ostdl = mt6893_larb_ostdl,
++};
++
+ static void fmt_to_sparams(const struct mtk_cam_format_info *fmtinfo,
+ 			   struct mtk_cam_sparams *sparams)
+ {
+@@ -114,6 +132,13 @@ static void fmt_to_sparams(const struct mtk_cam_format_info *fmtinfo,
+ 	default:
+ 		break;
+ 	}
++
++	/* Through the packer.  Mode 0x21 gives no frames; found on MT6893 by trying them all. */
++	if (fmtinfo->low_bits) {
++		sparams->module_en_pak = 0x4;
++		sparams->pak = 0x2d;
++		sparams->pak_con = 0x0;
++	}
+ }
+ 
+ static u32 mtk_camsv_read(struct mtk_cam_dev *priv, u32 reg)
+@@ -210,7 +235,7 @@ static int mtk_camsv_larb_physical(struct mtk_cam_dev *cam_dev)
+ 		con = cam_dev->regs_larb + SMI_LARB_NONSEC_CON(port);
+ 		writel(readl(con) & ~SMI_LARB_MMU_EN, con);
+ 		if (readl(con) & SMI_LARB_MMU_EN) {
+-			dev_err(cam_dev->dev, "larb13 port %u stays in MMU mode\n", port);
++			dev_err(cam_dev->dev, "larb port %u stays in MMU mode\n", port);
+ 			return -EIO;
+ 		}
+ 	}
+@@ -262,6 +287,11 @@ static int mtk_camsv_setup(struct mtk_cam_dev *cam_dev, u32 w, u32 h, u32 bpl)
+ 					(val & mask) == mask, 10, 100000);
+ 	if (ret) {
+ 		dev_err(cam_dev->dev, "CAMSV reset failed, CAMSV_SW_CTL: 0x%x\n", val);
++		dev_err(cam_dev->dev, "sen mode %#x (wrote %#x), larb %#x %#x %#x\n",
++			mtk_camsv_read(cam_dev, CAMSV_TG_SEN_MODE), conf->tg_sen_mode,
++			cam_dev->regs_larb ? readl(cam_dev->regs_larb) : 0,
++			cam_dev->regs_larb ? readl(cam_dev->regs_larb + SMI_LARB_OSTDL_PORT(3)) : 0,
++			cam_dev->regs_larb ? readl(cam_dev->regs_larb + SMI_LARB_NONSEC_CON(3)) : 0);
+ 		spin_unlock_irqrestore(&cam_dev->irqlock, flags);
+ 		pm_runtime_put_autosuspend(cam_dev->dev);
+ 		return ret;
+@@ -595,6 +625,10 @@ static int mtk_camsv_probe(struct platform_device *pdev)
+ 			return -ENOMEM;
+ 	}
+ 
++	if (of_device_is_compatible(dev->of_node, "mediatek,mt6893-camsv") &&
++	    !device_iommu_mapped(dev) && !cam_dev->regs_larb)
++		return dev_err_probe(dev, -ENODEV, "neither IOMMU nor larb registers\n");
++
+ 	cam_dev->num_clks = ARRAY_SIZE(clk_names);
+ 	cam_dev->clks = devm_kcalloc(dev, cam_dev->num_clks,
+ 				     sizeof(*cam_dev->clks), GFP_KERNEL);
+@@ -680,6 +714,10 @@ static const struct of_device_id mtk_camsv_of_ids[] = {
+ 		.compatible = "mediatek,mt6877-camsv",
+ 		.data = &mt6877_camsv_conf,
+ 	},
++	{
++		.compatible = "mediatek,mt6893-camsv",
++		.data = &mt6893_camsv_conf,
++	},
+ 	{
+ 		.compatible = "mediatek,mt8189-camsv",
+ 		.data = &camsv_conf,
+diff --git a/drivers/media/platform/mediatek/isp6s/camsv/mtk_camsv_video.c b/drivers/media/platform/mediatek/isp6s/camsv/mtk_camsv_video.c
+index ff5a6b0e0..49fe0b9c6 100644
+--- a/drivers/media/platform/mediatek/isp6s/camsv/mtk_camsv_video.c
++++ b/drivers/media/platform/mediatek/isp6s/camsv/mtk_camsv_video.c
+@@ -37,10 +37,35 @@ to_mtk_cam_dev_buffer(struct vb2_buffer *buf)
+ /*
+  * The unpacked mode writes RAW10 shifted left by 4 into each 16-bit word (seen
+  * with the SENINF test pattern and the IMX111 on MT6789), so RAW10 is offered
+- * as the 14-bit fourccs only.
++ * as the 14-bit fourccs. The packer can put it into the lower bits.
+  */
+ static const struct mtk_cam_format_info mtk_cam_format_info[] = {
++	/* the first one of a bus code is the one that applications are told */
+ 	{
++		.fourcc = V4L2_PIX_FMT_SBGGR10,
++		.code = MEDIA_BUS_FMT_SBGGR10_1X10,
++		.packed = false,
++		.low_bits = true,
++		.bpp = 16,
++	}, {
++		.fourcc = V4L2_PIX_FMT_SGBRG10,
++		.code = MEDIA_BUS_FMT_SGBRG10_1X10,
++		.packed = false,
++		.low_bits = true,
++		.bpp = 16,
++	}, {
++		.fourcc = V4L2_PIX_FMT_SGRBG10,
++		.code = MEDIA_BUS_FMT_SGRBG10_1X10,
++		.packed = false,
++		.low_bits = true,
++		.bpp = 16,
++	}, {
++		.fourcc = V4L2_PIX_FMT_SRGGB10,
++		.code = MEDIA_BUS_FMT_SRGGB10_1X10,
++		.packed = false,
++		.low_bits = true,
++		.bpp = 16,
++	}, {
+ 		.fourcc = V4L2_PIX_FMT_SBGGR14,
+ 		.code = MEDIA_BUS_FMT_SBGGR10_1X10,
+ 		.packed = false,
+@@ -651,6 +676,10 @@ static const u32 stream_out_fmts[] = {
+ 	V4L2_PIX_FMT_SBGGR14,
+ 	V4L2_PIX_FMT_SGBRG14,
+ 	V4L2_PIX_FMT_SRGGB14,
++	V4L2_PIX_FMT_SGRBG10,
++	V4L2_PIX_FMT_SBGGR10,
++	V4L2_PIX_FMT_SGBRG10,
++	V4L2_PIX_FMT_SRGGB10,
+ 	V4L2_PIX_FMT_Y14,
+ 	V4L2_PIX_FMT_SGRBG12,
+ 	V4L2_PIX_FMT_SBGGR12,
+diff --git a/drivers/media/platform/mediatek/isp6s/seninf/mtk_seninf.c b/drivers/media/platform/mediatek/isp6s/seninf/mtk_seninf.c
+index 9bf1bf1aa..d2d090d9f 100644
+--- a/drivers/media/platform/mediatek/isp6s/seninf/mtk_seninf.c
++++ b/drivers/media/platform/mediatek/isp6s/seninf/mtk_seninf.c
+@@ -38,6 +38,7 @@
+ #include "mtk_seninf.h"
+ #include "mtk_seninf_ops.h"
+ #include "mtk_seninf_route.h"
++#include "mtk_seninf_csi2.h"
+ 
+ #define sd_to_ctx(__sd) container_of(__sd, struct seninf_ctx, subdev)
+ #define notifier_to_ctx(__n) container_of(__n, struct seninf_ctx, notifier)
+@@ -47,6 +48,20 @@ struct platform_driver seninf_pdrv;
+ 
+ struct mtk_seninf_ops *g_seninf_ops;
+ 
++/*
++ * For bringing up a board: which receiver the sensor is wired to and when to start listening
++ * are not written anywhere in the vendor kernel, so both can be tried without a new kernel.
++ */
++static int csi_port = -1;
++module_param(csi_port, int, 0644);
++MODULE_PARM_DESC(csi_port, "receiver 0-3 to use instead of the one of the device tree");
++static int settle = -1;
++module_param(settle, int, 0644);
++MODULE_PARM_DESC(settle, "settle delay to use instead of the one of the device tree");
++static bool report;
++module_param(report, bool, 0644);
++MODULE_PARM_DESC(report, "tell what the receiver has seen when a stream ends");
++
+ static const char * const csi_port_names[] = {
+ 	SENINF_CSI_PORT_NAMES
+ };
+@@ -712,7 +727,6 @@ static int seninf_set_routing(struct v4l2_subdev *sd,
+ }
+ 
+ static int mtk_seninf_set_fmt(struct v4l2_subdev *sd,
+-				  const struct v4l2_subdev_client_info *ci,
+ 				  struct v4l2_subdev_state *sd_state,
+ 				  struct v4l2_subdev_format *fmt)
+ {
+@@ -1304,6 +1318,20 @@ static int seninf_s_stream(struct v4l2_subdev *sd, int enable)
+ 
+ 		port_ctx = phy_get_drvdata(ctx->phy);
+ 
++		if (csi_port >= 0) {
++			ret = mtk_mipi_cdphy_select(ctx->phy, csi_port);
++			if (!ret)
++				ret = g_seninf_ops->_init_port(ctx, csi_port);
++			if (ret) {
++				pm_runtime_put_sync(ctx->dev);
++				return ret;
++			}
++		}
++		if (settle >= 0) {
++			port_ctx->cphy_settle_delay_dt = settle;
++			port_ctx->dphy_settle_delay_dt = settle;
++		}
++
+ 		dev_dbg(ctx->dev, "phy rx: cphy_settle_delay_dt %d dphy_settle_delay_dt %d settle_delay_ck %d hs_trail_parameter %d",
+ 			 port_ctx->cphy_settle_delay_dt,
+ 			 port_ctx->dphy_settle_delay_dt,
+@@ -1352,6 +1380,15 @@ static int seninf_s_stream(struct v4l2_subdev *sd, int enable)
+ 
+ 		// g_seninf_ops->_debug(ctx);
+ 	} else {
++		if (report) {
++			void __iomem *csi2 = ctx->reg_if_csi2[ctx->seninf_idx];
++
++			dev_info(ctx->dev, "port %d settle 0x%x: packets 0x%x status 0x%x\n",
++				 ctx->port, ((struct mtk_mipi_cdphy_port *)
++					     phy_get_drvdata(ctx->phy))->cphy_settle_delay_dt,
++				 SENINF_READ_REG(csi2, SENINF_CSI2_PACKET_CNT_STATUS),
++				 SENINF_READ_REG(csi2, SENINF_CSI2_IRQ_STATUS));
++		}
+ 		phy_power_off(ctx->phy);
+ 		ret = v4l2_subdev_call(ctx->sensor_sd, video, s_stream, 0);
+ 		if (ret) {
+@@ -2151,6 +2188,7 @@ static const struct of_device_id mtk_seninf_of_match[] = {
+ 	{ .compatible = "mediatek,mt6858-seninf-core", .data = &mt6789_data },
+ 	{ .compatible = "mediatek,mt6877-seninf-core", .data = &mt6877_data },
+ 	{ .compatible = "mediatek,mt6885-seninf-core", .data = &mt6877_data },
++	{ .compatible = "mediatek,mt6893-seninf-core", .data = &mt6877_data },
+ 	{ .compatible = "mediatek,mt8189-seninf-core", .data = &mt8189_data },
+ 	{ /* sentinel */ },
+ };
+-- 
+2.43.0
+

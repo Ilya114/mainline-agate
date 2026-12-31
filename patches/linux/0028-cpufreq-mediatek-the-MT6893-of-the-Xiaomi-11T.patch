@@ -1,0 +1,183 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 31 Dec 2026 18:45:13 +0200
+Subject: [PATCH] cpufreq: mediatek: the MT6893 of the Xiaomi 11T
+
+A PLL whose intermediate clock is the parent of the CPU clock can be retuned in place.  Keep the
+SRAM and the logic supply less than 250 mV apart.  The CCI of this board stays as the bootloader
+set it, so its absence does not stop the driver; the supply it shares with the Cortex-A55 then
+never goes below the voltage found at boot.
+---
+ drivers/cpufreq/mediatek-cpufreq.c | 69 +++++++++++++++++++++++++++---
+ 1 file changed, 64 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/cpufreq/mediatek-cpufreq.c b/drivers/cpufreq/mediatek-cpufreq.c
+index 12f7a2f0d..307398626 100644
+--- a/drivers/cpufreq/mediatek-cpufreq.c
++++ b/drivers/cpufreq/mediatek-cpufreq.c
+@@ -16,6 +16,7 @@
+ #include <linux/pm_opp.h>
+ #include <linux/regulator/consumer.h>
+ #include <linux/soc/mediatek/mtk-dvfs-lock.h>
++#include <linux/units.h>
+ 
+ struct mtk_cpufreq_platform_data {
+ 	int min_volt_shift;
+@@ -58,8 +59,13 @@ struct mtk_cpu_dvfs_info {
+ 	const struct mtk_cpufreq_platform_data *soc_data;
+ 	int vtrack_max;
+ 	bool ccifreq_bound;
++	unsigned long boot_freq;
++	bool retune_in_place;	/* the PLL changes safely below running cores */
+ };
+ 
++/* The Xiaomi 11T: check what the bootloader left before changing it. */
++static bool mtk_cpufreq_check_boot;
++
+ static struct platform_device *cpufreq_pdev;
+ 
+ static LIST_HEAD(dvfs_info_list);
+@@ -196,6 +202,9 @@ static bool is_ccifreq_ready(struct mtk_cpu_dvfs_info *info)
+ 	if (info->ccifreq_bound)
+ 		return true;
+ 
++	if (!info->cci_dev)
++		return false;
++
+ 	sup_link = device_link_add(info->cpu_dev, info->cci_dev,
+ 				   DL_FLAG_AUTOREMOVE_CONSUMER);
+ 	if (!sup_link) {
+@@ -276,7 +285,7 @@ static int mtk_cpufreq_set_target(struct cpufreq_policy *policy,
+ 	}
+ 
+ 	/* Reparent the CPU clock to intermediate clock. */
+-	ret = clk_set_parent(cpu_clk, info->inter_clk);
++	ret = info->retune_in_place ? 0 : clk_set_parent(cpu_clk, info->inter_clk);
+ 	if (ret) {
+ 		dev_err(cpu_dev,
+ 			"cpu%d: failed to re-parent cpu clock!\n", policy->cpu);
+@@ -295,7 +304,7 @@ static int mtk_cpufreq_set_target(struct cpufreq_policy *policy,
+ 	}
+ 
+ 	/* Set parent of CPU clock back to the original PLL. */
+-	ret = clk_set_parent(cpu_clk, armpll);
++	ret = info->retune_in_place ? 0 : clk_set_parent(cpu_clk, armpll);
+ 	if (ret) {
+ 		dev_err(cpu_dev,
+ 			"cpu%d: failed to re-parent cpu clock!\n", policy->cpu);
+@@ -312,9 +321,11 @@ static int mtk_cpufreq_set_target(struct cpufreq_policy *policy,
+ 		if (ret) {
+ 			dev_err(cpu_dev,
+ 				"cpu%d: failed to scale down voltage!\n", policy->cpu);
+-			clk_set_parent(cpu_clk, info->inter_clk);
++			if (!info->retune_in_place)
++				clk_set_parent(cpu_clk, info->inter_clk);
+ 			clk_set_rate(armpll, pre_freq_hz);
+-			clk_set_parent(cpu_clk, armpll);
++			if (!info->retune_in_place)
++				clk_set_parent(cpu_clk, armpll);
+ 			goto out;
+ 		}
+ 	}
+@@ -387,6 +398,12 @@ static struct device *of_get_cci(struct device *cpu_dev)
+ 	if (!np)
+ 		return ERR_PTR(-ENODEV);
+ 
++	/* A board may leave the CCI as the bootloader set it. */
++	if (!of_device_is_available(np)) {
++		of_node_put(np);
++		return NULL;
++	}
++
+ 	pdev = of_find_device_by_node(np);
+ 	of_node_put(np);
+ 	if (!pdev)
+@@ -499,6 +516,32 @@ static int mtk_cpu_dvfs_info_init(struct mtk_cpu_dvfs_info *info, int cpu)
+ 		}
+ 	}
+ 
++	info->boot_freq = clk_get_rate(info->cpu_clk);
++	if (mtk_cpufreq_check_boot) {
++		int vsram = info->sram_reg ? regulator_get_voltage(info->sram_reg) : 0;
++
++		dev_info(cpu_dev, "cpu%d: at boot %lu MHz, Vproc %d uV, Vsram %d uV\n", cpu,
++			 info->boot_freq / HZ_PER_MHZ, info->vproc_on_boot, vsram);
++		/* Only go on from what a bootloader can have left. */
++		if (info->boot_freq < 400 * HZ_PER_MHZ || info->boot_freq > 2100 * HZ_PER_MHZ ||
++		    info->vproc_on_boot < 600000 ||
++		    info->vproc_on_boot > info->soc_data->proc_max_volt ||
++		    vsram < info->vproc_on_boot || vsram > info->soc_data->sram_max_volt) {
++			ret = dev_err_probe(cpu_dev, -EBUSY, "cpu%d: not the expected state\n", cpu);
++			goto out_disable_inter_clock;
++		}
++	}
++
++	/*
++	 * With the PLL itself as intermediate clock there is no detour: its driver
++	 * takes care of the cores while it changes.
++	 */
++	info->retune_in_place = clk_is_match(clk_get_parent(info->cpu_clk), info->inter_clk);
++	if (info->retune_in_place) {
++		info->intermediate_voltage = 0;
++		goto intermediate_done;
++	}
++
+ 	/* Search a safe voltage for intermediate frequency. */
+ 	rate = clk_get_rate(info->inter_clk);
+ 	opp = dev_pm_opp_find_freq_ceil(cpu_dev, &rate);
+@@ -510,6 +553,7 @@ static int mtk_cpu_dvfs_info_init(struct mtk_cpu_dvfs_info *info, int cpu)
+ 	info->intermediate_voltage = dev_pm_opp_get_voltage(opp);
+ 	dev_pm_opp_put(opp);
+ 
++intermediate_done:
+ 	mutex_init(&info->reg_lock);
+ 	info->current_freq = clk_get_rate(info->cpu_clk);
+ 
+@@ -618,6 +662,18 @@ static int mtk_cpufreq_init(struct cpufreq_policy *policy)
+ 	policy->driver_data = info;
+ 	policy->clk = info->cpu_clk;
+ 
++	if (mtk_cpufreq_check_boot) {
++		/* What the bootloader finds after a reboot: no faster than it left it. */
++		unsigned long freq = info->boot_freq + info->boot_freq / 50;
++		struct dev_pm_opp *opp = dev_pm_opp_find_freq_floor(info->cpu_dev, &freq);
++
++		if (!IS_ERR(opp)) {
++			policy->suspend_freq = freq / HZ_PER_KHZ;
++			dev_pm_opp_put(opp);
++		}
++		policy->transition_delay_us = info->retune_in_place ? 2000 : 5000;
++	}
++
+ 	return 0;
+ }
+ 
+@@ -637,6 +693,7 @@ static struct cpufreq_driver mtk_cpufreq_driver = {
+ 	.get = cpufreq_generic_get,
+ 	.init = mtk_cpufreq_init,
+ 	.exit = mtk_cpufreq_exit,
++	.suspend = cpufreq_generic_suspend,
+ 	.register_em = cpufreq_register_em_with_opp,
+ 	.set_boost = cpufreq_boost_set_sw,
+ 	.name = "mtk-cpufreq",
+@@ -699,7 +756,7 @@ static struct platform_driver mtk_cpufreq_platdrv = {
+ 
+ static const struct mtk_cpufreq_platform_data mt6893_platform_data = {
+ 	.min_volt_shift = 100000,
+-	.max_volt_shift = 250000,
++	.max_volt_shift = 237500,	/* the vendor: less than 250 mV */
+ 	.proc_max_volt = 1050000,
+ 	.sram_min_volt = 850000,
+ 	.sram_max_volt = 1118750,
+@@ -799,6 +856,8 @@ static int __init mtk_cpufreq_driver_init(void)
+ 		return -ENODEV;
+ 	}
+ 
++	mtk_cpufreq_check_boot = of_machine_is_compatible("xiaomi,agate");
++
+ 	err = platform_driver_register(&mtk_cpufreq_platdrv);
+ 	if (err)
+ 		return err;
+-- 
+2.43.0
+

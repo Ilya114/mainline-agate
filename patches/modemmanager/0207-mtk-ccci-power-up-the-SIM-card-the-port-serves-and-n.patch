@@ -1,0 +1,223 @@
+From df2607d80cce7b41455b37923eb89ffa13ece073 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 31 Dec 2026 07:48:08 +0200
+Subject: [PATCH] mtk-ccci: power up the SIM card the port serves, and name an
+ operator by its code
+
+The radio of the second SIM card is bit 1 of +EFUN. Ask which protocol stack the port
+has been given to and switch on that one.
+
+Right after registration the modem has only the code of the network, "25501", and nothing
+asks again when the name comes: look it up in mobile-broadband-provider-info.
+---
+ .../mtk-ccci/mm-broadband-modem-mtk-ccci.c    | 152 +++++++++++++++++-
+ 1 file changed, 149 insertions(+), 3 deletions(-)
+
+diff --git a/src/plugins/mtk-ccci/mm-broadband-modem-mtk-ccci.c b/src/plugins/mtk-ccci/mm-broadband-modem-mtk-ccci.c
+index 1600da3..6c3ddea 100644
+--- a/src/plugins/mtk-ccci/mm-broadband-modem-mtk-ccci.c
++++ b/src/plugins/mtk-ccci/mm-broadband-modem-mtk-ccci.c
+@@ -22,6 +22,7 @@
+ #include "mm-base-modem-at.h"
+ #include "mm-bearer-list.h"
+ #include "mm-iface-modem.h"
++#include "mm-iface-modem-3gpp.h"
+ #include "mm-iface-modem-voice.h"
+ #include "mm-iface-modem-messaging.h"
+ #include "mm-iface-modem-3gpp-ussd.h"
+@@ -44,13 +45,16 @@
+ static void iface_modem_init (MMIfaceModemInterface *iface);
+ static void iface_modem_voice_init (MMIfaceModemVoiceInterface *iface);
+ static void iface_modem_messaging_init (MMIfaceModemMessagingInterface *iface);
++static void iface_modem_3gpp_init (MMIfaceModem3gppInterface *iface);
+ static void iface_modem_3gpp_ussd_init (MMIfaceModem3gppUssdInterface *iface);
+ static void netagent_pdn_down (MMBroadbandModemMtkCcci *self, guint id);
+ 
++static MMIfaceModem3gppInterface *iface_modem_3gpp_parent;
+ static MMIfaceModemVoiceInterface *iface_modem_voice_parent;
+ 
+ G_DEFINE_TYPE_EXTENDED (MMBroadbandModemMtkCcci, mm_broadband_modem_mtk_ccci, MM_TYPE_BROADBAND_MODEM, 0,
+                         G_IMPLEMENT_INTERFACE (MM_TYPE_IFACE_MODEM, iface_modem_init)
++                        G_IMPLEMENT_INTERFACE (MM_TYPE_IFACE_MODEM_3GPP, iface_modem_3gpp_init)
+                         G_IMPLEMENT_INTERFACE (MM_TYPE_IFACE_MODEM_VOICE, iface_modem_voice_init)
+                         G_IMPLEMENT_INTERFACE (MM_TYPE_IFACE_MODEM_MESSAGING, iface_modem_messaging_init)
+                         G_IMPLEMENT_INTERFACE (MM_TYPE_IFACE_MODEM_3GPP_USSD, iface_modem_3gpp_ussd_init))
+@@ -568,7 +572,11 @@ modem_create_bearer (MMIfaceModem        *self,
+  * This modem switches its radio with MediaTek's +EFUN; +EFUN=1 also powers
+  * SIM 1 and takes seconds. Both directions print NO CARRIER before their OK,
+  * which the generic parser takes as the reply, so it is filtered out while
+- * an +EFUN runs. */
++ * an +EFUN runs.
++ *
++ * The value is a mask of the two SIM cards. Whoever started the modem may have
++ * given the port to the protocol stack of the second one (+ESUO: 5): then it is
++ * the radio of that one to switch on. */
+ 
+ static void
+ filter_no_carrier (MMBroadbandModemMtkCcci *self,
+@@ -697,6 +705,21 @@ efun_ready (MMBaseModem  *self,
+     g_object_unref (task);
+ }
+ 
++static void
++esuo_ready (MMBaseModem  *self,
++            GAsyncResult *res,
++            GTask        *task)
++{
++    const gchar *result;
++
++    /* "+ESUO: 4, 4" or "+ESUO: 5, 5"; without an answer it is the first one */
++    result = mm_base_modem_at_command_finish (self, res, NULL);
++    if (result)
++        result = mm_strip_tag (result, "+ESUO:");
++    mm_base_modem_at_command (self, (result && result[0] == '5') ? "+EFUN=2" : "+EFUN=1", 60, FALSE,
++                              (GAsyncReadyCallback) efun_ready, task);
++}
++
+ static void
+ efun (MMIfaceModem        *self,
+       gboolean             on,
+@@ -708,8 +731,12 @@ efun (MMIfaceModem        *self,
+     task = g_task_new (self, NULL, callback, user_data);
+     g_task_set_task_data (task, GINT_TO_POINTER (on), NULL);
+     filter_no_carrier (MM_BROADBAND_MODEM_MTK_CCCI (self), TRUE);
+-    mm_base_modem_at_command (MM_BASE_MODEM (self), on ? "+EFUN=1" : "+EFUN=0", 60, FALSE,
+-                              (GAsyncReadyCallback) efun_ready, task);
++    if (on)
++        mm_base_modem_at_command (MM_BASE_MODEM (self), "+ESUO?", 5, FALSE,
++                                  (GAsyncReadyCallback) esuo_ready, task);
++    else
++        mm_base_modem_at_command (MM_BASE_MODEM (self), "+EFUN=0", 60, FALSE,
++                                  (GAsyncReadyCallback) efun_ready, task);
+ }
+ 
+ static void
+@@ -1492,6 +1519,125 @@ modem_3gpp_ussd_encode (MMIfaceModem3gppUssd  *self,
+     return g_strdup (command);
+ }
+ 
++/*****************************************************************************/
++/* Operator name (3GPP interface)
++ *
++ * Until the network has sent its name, the modem gives the code in place of it
++ * (+COPS: 0,0,"25501",7), and nothing asks again when the name comes. Look the
++ * code up in the list of mobile-broadband-provider-info. */
++
++#define PROVIDERS_PATH "/usr/share/mobile-broadband-provider-info/serviceproviders.xml"
++
++typedef struct {
++    const gchar *code;       /* MCC and MNC */
++    gboolean     in_name;    /* the <name> of a provider, not of an APN */
++    GString     *name;
++    gchar       *found;
++} ProviderSearch;
++
++static void
++provider_start (GMarkupParseContext  *context,
++                const gchar          *element,
++                const gchar         **names,
++                const gchar         **values,
++                gpointer              user_data,
++                GError              **error)
++{
++    ProviderSearch *search = user_data;
++    const GSList   *stack;
++    const gchar    *mcc = NULL;
++    const gchar    *mnc = NULL;
++    guint           i;
++
++    if (search->found)
++        return;
++    if (g_str_equal (element, "provider")) {
++        g_string_truncate (search->name, 0);
++    } else if (g_str_equal (element, "name")) {
++        stack = g_markup_parse_context_get_element_stack (context);
++        /* the first one without a language */
++        search->in_name = (stack && stack->next && g_str_equal (stack->next->data, "provider") &&
++                           !names[0] && !search->name->len);
++    } else if (g_str_equal (element, "network-id")) {
++        for (i = 0; names[i]; i++) {
++            if (g_str_equal (names[i], "mcc"))
++                mcc = values[i];
++            else if (g_str_equal (names[i], "mnc"))
++                mnc = values[i];
++        }
++        if (mcc && mnc && search->name->len &&
++            g_str_has_prefix (search->code, mcc) && g_str_equal (search->code + strlen (mcc), mnc))
++            search->found = g_strdup (search->name->str);
++    }
++}
++
++static void
++provider_end (GMarkupParseContext  *context,
++              const gchar          *element,
++              gpointer              user_data,
++              GError              **error)
++{
++    ((ProviderSearch *) user_data)->in_name = FALSE;
++}
++
++static void
++provider_text (GMarkupParseContext  *context,
++               const gchar          *text,
++               gsize                 len,
++               gpointer              user_data,
++               GError              **error)
++{
++    ProviderSearch *search = user_data;
++
++    if (search->in_name)
++        g_string_append_len (search->name, text, len);
++}
++
++static gchar *
++provider_name (const gchar *code)
++{
++    static const GMarkupParser      parser = { provider_start, provider_end, provider_text, NULL, NULL };
++    g_autoptr(GMarkupParseContext)  context = NULL;
++    g_autofree gchar               *contents = NULL;
++    ProviderSearch                  search = { .code = code };
++    gsize                           len;
++
++    if (!g_file_get_contents (PROVIDERS_PATH, &contents, &len, NULL))
++        return NULL;
++    search.name = g_string_new (NULL);
++    context = g_markup_parse_context_new (&parser, 0, &search, NULL);
++    g_markup_parse_context_parse (context, contents, len, NULL);
++    g_string_free (search.name, TRUE);
++    return search.found;
++}
++
++static gchar *
++modem_3gpp_load_operator_name_finish (MMIfaceModem3gpp  *self,
++                                      GAsyncResult      *res,
++                                      GError           **error)
++{
++    gchar *name;
++    gchar *known;
++
++    name = iface_modem_3gpp_parent->load_operator_name_finish (self, res, error);
++    if (!name || strlen (name) < 5 || strspn (name, "0123456789") != strlen (name))
++        return name;
++    known = provider_name (name);
++    if (!known)
++        return name;
++    mm_obj_dbg (self, "the network has not sent its name yet: %s is %s", name, known);
++    g_free (name);
++    return known;
++}
++
++static void
++iface_modem_3gpp_init (MMIfaceModem3gppInterface *iface)
++{
++    iface_modem_3gpp_parent = g_type_interface_peek_parent (iface);
++
++    iface->load_operator_name_finish = modem_3gpp_load_operator_name_finish;
++}
++
+ static void
+ iface_modem_3gpp_ussd_init (MMIfaceModem3gppUssdInterface *iface)
+ {
+-- 
+2.43.0
+
