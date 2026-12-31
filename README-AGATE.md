@@ -34,8 +34,8 @@
 | 🧭 Sensors             | Except proximity (virtual ultrasonic sensor)    | ✅            |
 | 📞 Cellular Calls      | Including sound and microphone in calls         | ✅            |
 | 🔌 Charge              | LN8000, limited to 18W, offline also works      | ✅            |
+| 🛰️ GPS                 | L5 not yet finished, so weak signal             | ✅            |
 | 🎙️ Microphones         | Only internal bottom                            | ⚠️            |
-| 🛰️ GPS                 |                                                 | ❌            |
 | 📸 Camera Flash        |                                                 | ❌            |
 | 🏷️ NFC                 |                                                 | ❌            |
 | 📸 Camera              |                                                 | ❌            |
