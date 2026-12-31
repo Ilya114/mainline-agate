@@ -36,7 +36,7 @@
 | 🔌 Charge              | LN8000, limited to 18W, offline also works      | ✅            |
 | 🛰️ GPS                 | L5 not yet finished, so weak signal             | ✅            |
 | 🎙️ Microphones         | All three mic works                             | ✅            |
-| 📸 Camera              | WIP                                             | ⚠️            |
+| 📸 Camera              | Main camera works, with autofocus (forked libcamera) | ⚠️            |
 | 📸 Camera Flash        | WIP                                             | ⚠️            |
 | 🏷️ NFC                 |                                                 | ❌            |
 | 🧬 Fingerprint scanner |                                                 | ❌            |
