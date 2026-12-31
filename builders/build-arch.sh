@@ -7,6 +7,9 @@
 #   bash builders/build-arch.sh src                  only clone and patch the packages
 #   bash builders/build-arch.sh packages             only build the packages
 #   bash builders/build-arch.sh --no-packages        without the patched packages
+#   bash builders/build-arch.sh --apn internet       access point, asked for when not given
+#   bash builders/build-arch.sh --no-modem           do not set up the modem at the first start
+#   bash builders/build-arch.sh --no-gps             the same for the GPS
 #   bash builders/build-arch.sh --add tmux           one more package (can be repeated)
 #   bash builders/build-arch.sh --ssh-key ~/.ssh/id_ed25519.pub    ssh over Wi-Fi
 #   bash builders/build-arch.sh --mirror http://...  this mirror and not the fastest one
@@ -32,11 +35,14 @@ MKARCH=$BUILD/linux/tools/agate/mkarch.py
 
 die() { echo "ERROR: $*" >&2; exit 1; }
 
-what=all packages=1 mirror=() args=()
+what=all packages=1 modem=1 apn= mirror=() args=()
 while [ $# -gt 0 ]; do
 	case $1 in
 	src | packages) what=$1 ;;
 	--no-packages) packages=0 ;;
+	--no-modem) modem=0; args+=("$1") ;;
+	--no-gps) args+=("$1") ;;
+	--apn) [ $# -ge 2 ] || die "$1 needs a value"; apn=$2; shift ;;
 	--mirror) [ $# -ge 2 ] || die "$1 needs a value"; mirror=(--mirror "$2"); shift ;;
 	--add | --ssh-key) [ $# -ge 2 ] || die "$1 needs a value"; args+=("$1" "$2"); shift ;;
 	*) die "unknown argument: $1" ;;
@@ -53,7 +59,7 @@ if [ $what != src ]; then
 	python3 -c 'import sys; sys.exit(sys.version_info < (3, 9))' || die "Python 3.9 or newer is needed"
 	[ "$(id -u)" != 0 ] || die "please run it as a user, not as root"
 	[ -f "$MKARCH" ] || die "no patched sources, run first: bash builders/build-kernel.sh"
-	grep -q -- --unpack "$MKARCH" || die "build/linux is too old, run first: bash builders/build-kernel.sh"
+	grep -q -- --no-gps "$MKARCH" || die "build/linux is too old, run first: bash builders/build-kernel.sh"
 fi
 [ $what != all ] || [ -f "$BOOT" ] || die "no $BOOT, run first: bash builders/build-kernel.sh"
 mkdir -p "$PKGS" "$CACHE" "$WORK/src"
@@ -217,6 +223,10 @@ while :; do
 done
 hash=$(printf '%s\n' "$pin" | openssl passwd -6 -stdin)
 unset pin again
+if [ $packages = 1 ] && [ $modem = 1 ] && [ -z "$apn" ]; then
+	read -rp "Access point (APN) of the mobile network [internet]: " apn
+fi
+[ -z "$apn" ] || args+=(--apn "$apn")
 
 lang=${LANG:-en_US.UTF-8}
 case $lang in *.UTF-8 | *.utf8) lang=${lang%.*}.UTF-8 ;; *) lang=en_US.UTF-8 ;; esac

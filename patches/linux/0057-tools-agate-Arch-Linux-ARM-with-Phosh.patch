@@ -1,13 +1,15 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
-Date: Thu, 31 Dec 2026 18:45:28 +0200
+Date: Thu, 31 Dec 2026 18:55:43 +0200
 Subject: [PATCH] tools: agate: Arch Linux ARM with Phosh
 
 mkarch.py makes the image of userdata without root: it downloads the packages, checks their signatures
 and unpacks them; what pacman would have done, the phone does at its first start.  Packages built on the
-PC can take the place of those of Arch.  agate-update brings our files into an installed system.
+PC can take the place of those of Arch.  agate-phone-setup sets up the modem and the GPS once, if the
+image says so.  agate-update brings our files into an installed system.
 ---
  tools/agate/arch/agate-firstboot              | 134 ++++
+ tools/agate/arch/agate-phone-setup            |  28 +
  tools/agate/arch/agate-setup                  |   8 +
  tools/agate/arch/agate-update                 | 136 ++++
  tools/agate/arch/phosh-touch.c                |  72 ++
@@ -26,6 +28,7 @@ PC can take the place of those of Arch.  agate-update brings our files into an i
  .../etc/systemd/system/agate-console.service  |   9 +
  .../systemd/system/agate-firstboot.service    |  12 +
  .../etc/systemd/system/agate-keyboard.service |   8 +
+ .../systemd/system/agate-phone-setup.service  |  11 +
  .../etc/systemd/system/agate-setup.service    |  10 +
  .../systemd/system/agate-sound-files.service  |  10 +
  .../etc/systemd/system/agate-wireless.service |  10 +
@@ -43,9 +46,10 @@ PC can take the place of those of Arch.  agate-update brings our files into an i
  .../agate/display-panels/xiaomi,agate.json    |  12 +
  .../alsa/ucm2/conf.d/mt6893_mt6359/HiFi.conf  | 109 +++
  .../conf.d/mt6893_mt6359/mt6893_mt6359.conf   |   8 +
- tools/agate/mkarch.py                         | 700 ++++++++++++++++++
- 37 files changed, 1363 insertions(+)
+ tools/agate/mkarch.py                         | 712 ++++++++++++++++++
+ 39 files changed, 1414 insertions(+)
  create mode 100644 tools/agate/arch/agate-firstboot
+ create mode 100755 tools/agate/arch/agate-phone-setup
  create mode 100644 tools/agate/arch/agate-setup
  create mode 100644 tools/agate/arch/agate-update
  create mode 100644 tools/agate/arch/phosh-touch.c
@@ -64,6 +68,7 @@ PC can take the place of those of Arch.  agate-update brings our files into an i
  create mode 100644 tools/agate/arch/root/etc/systemd/system/agate-console.service
  create mode 100644 tools/agate/arch/root/etc/systemd/system/agate-firstboot.service
  create mode 100644 tools/agate/arch/root/etc/systemd/system/agate-keyboard.service
+ create mode 100644 tools/agate/arch/root/etc/systemd/system/agate-phone-setup.service
  create mode 100644 tools/agate/arch/root/etc/systemd/system/agate-setup.service
  create mode 100644 tools/agate/arch/root/etc/systemd/system/agate-sound-files.service
  create mode 100644 tools/agate/arch/root/etc/systemd/system/agate-wireless.service
@@ -223,6 +228,40 @@ index 000000000..9b407dcac
 +
 +
 +sys.exit(main())
+diff --git a/tools/agate/arch/agate-phone-setup b/tools/agate/arch/agate-phone-setup
+new file mode 100755
+index 000000000..5098e6cbb
+--- /dev/null
++++ b/tools/agate/arch/agate-phone-setup
+@@ -0,0 +1,28 @@
++#!/bin/sh
++# SPDX-License-Identifier: GPL-2.0-only
++# First start: what the modem and the GPS need from the partitions of the phone, which are
++# only read.  mkarch.py leaves a note for each; it goes away when that part is done.
++S=/var/lib/agate
++bad=0
++
++if [ -f $S/want-modem ]; then
++	# it may have been started without its settings
++	systemctl stop ModemManager.service 2>/dev/null
++	if agate-modem phosh "$(cat $S/want-modem)"; then
++		rm -f $S/want-modem
++		agate-modem start || echo "The modem starts with the next start of the phone"
++	else
++		echo "The modem is not set up. By hand: sudo agate-modem phosh"
++		bad=1
++	fi
++fi
++
++if [ -f $S/want-gps ]; then
++	if agate-wifi-files --gps && systemctl enable --now opengps-agate.socket; then
++		rm -f $S/want-gps
++	else
++		echo "The GPS is not set up. By hand: sudo agate-wifi-files --gps"
++		bad=1
++	fi
++fi
++exit $bad
 diff --git a/tools/agate/arch/agate-setup b/tools/agate/arch/agate-setup
 new file mode 100644
 index 000000000..460e1d92b
@@ -638,6 +677,23 @@ index 000000000..eec4f24bc
 +ExecStart=/usr/local/bin/fbkeyboard -b 180
 +Restart=always
 +RestartSec=1
+diff --git a/tools/agate/arch/root/etc/systemd/system/agate-phone-setup.service b/tools/agate/arch/root/etc/systemd/system/agate-phone-setup.service
+new file mode 100644
+index 000000000..d19c0d40d
+--- /dev/null
++++ b/tools/agate/arch/root/etc/systemd/system/agate-phone-setup.service
+@@ -0,0 +1,11 @@
++[Unit]
++Description=Set up the modem and the GPS, first start only
++ConditionPathExists=|/var/lib/agate/want-modem
++ConditionPathExists=|/var/lib/agate/want-gps
++After=agate-firstboot.service agate-sound-files.service agate-wireless.service NetworkManager.service
++
++[Service]
++Type=oneshot
++TimeoutStartSec=5min
++Environment=HOME=/root LANG=C.UTF-8
++ExecStart=/usr/local/bin/agate-phone-setup
 diff --git a/tools/agate/arch/root/etc/systemd/system/agate-setup.service b/tools/agate/arch/root/etc/systemd/system/agate-setup.service
 new file mode 100644
 index 000000000..8690f012d
@@ -964,10 +1020,10 @@ index 000000000..ac7dc8263
 +}
 diff --git a/tools/agate/mkarch.py b/tools/agate/mkarch.py
 new file mode 100644
-index 000000000..acd634b1b
+index 000000000..0b98abbc3
 --- /dev/null
 +++ b/tools/agate/mkarch.py
-@@ -0,0 +1,700 @@
+@@ -0,0 +1,712 @@
 +#!/usr/bin/env python3
 +# SPDX-License-Identifier: GPL-2.0-only
 +"""Build userdata-agate.img: Arch Linux ARM with Phosh for the Xiaomi 11T.
@@ -1034,7 +1090,8 @@ index 000000000..acd634b1b
 +ENABLE += [(f'multi-user.target.wants/{u}.service', UNITS + u + '.service')
 +           for u in ('sshd', 'NetworkManager')]
 +ENABLE += [(f'multi-user.target.wants/{u}.service', f'/etc/systemd/system/{u}.service')
-+           for u in ('agate-sound-files', 'agate-firstboot', 'agate-wireless', 'agate-setup')]
++           for u in ('agate-sound-files', 'agate-firstboot', 'agate-wireless', 'agate-setup',
++                     'agate-phone-setup')]
 +# asks questions; would change the console font; would empty the crash log; wait for a network
 +ENABLE += [(u, '/dev/null') for u in (
 +    'systemd-firstboot.service', 'systemd-vconsole-setup.service', 'systemd-pstore.service',
@@ -1455,6 +1512,12 @@ index 000000000..acd634b1b
 +        'etc/greetd/config.toml': ours['etc/greetd/config.toml'].replace(b'@USER@', a.user.encode()),
 +        'var/lib/agate/user': a.user.encode() + b'\n'})
 +
++    # agate-phone-setup does the rest on the phone
++    if 'modemmanager-agate' in chosen and not a.no_modem:
++        ours['var/lib/agate/want-modem'] = a.apn.encode() + b'\n'
++    if 'opengps-agate' in chosen and not a.no_gps:
++        ours['var/lib/agate/want-gps'] = b''
++
 +    user, line = a.user, lambda *x: ':'.join(x).encode() + b'\n'
 +    edits = {
 +        'etc/passwd': lambda d: d + line(user, 'x', '1000', '1000', user, f'/home/{user}', '/usr/bin/bash'),
@@ -1620,6 +1683,9 @@ index 000000000..acd634b1b
 +    ap.add_argument('--mirror')
 +    ap.add_argument('--add', action='append', default=[])
 +    ap.add_argument('--local', action='append', default=[], help='a package file that was built here')
++    ap.add_argument('--apn', default='internet', help='access point of the mobile network')
++    ap.add_argument('--no-modem', action='store_true', help='do not set up the modem at the first start')
++    ap.add_argument('--no-gps', action='store_true', help='do not set up the GPS at the first start')
 +    ap.add_argument('--unpack', metavar='FOLDER', help='only unpack the packages of --add there')
 +    a = ap.parse_args()
 +    if a.unpack:
@@ -1629,6 +1695,8 @@ index 000000000..acd634b1b
 +        ap.error('BOOT_IMAGE and OUTPUT are needed')
 +    if not re.fullmatch(r'[a-z_][a-z0-9_-]{0,30}', a.user) or a.user == 'root':
 +        sys.exit(f'Имя {a.user} не подходит: нужны маленькие латинские буквы и цифры')
++    if not re.fullmatch(r'[A-Za-z0-9._-]{1,99}', a.apn):
++        sys.exit('В APN бывают только латинские буквы, цифры, точки и дефисы')
 +    if not re.fullmatch(r'\$6\$[./\w$=]+', a.password_hash):
 +        sys.exit('Нет пароля')
 +    if not shutil.which('gpg'):
