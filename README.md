@@ -1,7 +1,7 @@
-## Mainline Arch Linux ARM (Claude Opus 5.6-powered, WIP) on Xiaomi 11T (agate)
+# Mainline Arch Linux ARM (Claude Opus 5.6-powered, WIP) on Xiaomi 11T (agate)
 
 > [!IMPORTANT]
-> **This description is for reference only. It does not represent any commitment to develop mainline Linux on Xiaomi 11T in any way, nor does it mean that all functions will be available or development will be completed forever. You should not buy this device for the purpose of using mainline Linux on it, and hope that it will have complete functions in the end. The functions available today should be considered as the most you can get.We should take this into consideration when purchasing.**
+> **This description is for reference only. It does not represent any commitment to develop mainline Linux on Xiaomi 11T in any way, nor does it mean that all functions will be available or development will be completed forever. You should not buy this device for the purpose of using mainline Linux on it, and hope that it will have complete functions in the end. The functions available today should be considered as the most you can get. We should take this into consideration when purchasing.**
 
 > [!WARNING]
 > **This port has been written with Claude Opus 5.6. So, trash code, some bugs, some problems and etc could be present. This repository is only experimental to show, what agate can do.**
@@ -12,7 +12,7 @@
 <img width="216" height="479.8" alt="screenshot-2026-12-29-100620" src="https://github.com/user-attachments/assets/9e49f879-13f5-49d3-bc60-6c82c6e86730" />
 <img width="216" height="479.8" alt="screenshot-2026-12-29-100610" src="https://github.com/user-attachments/assets/b2c8973a-0f96-448c-895a-5d27cb0062b9" />
 
-### Status of port (probably doesn't list every bug)
+## Status of port (probably doesn't list every bug)
 | Feature                | Notes                                           | Status         |
 |------------------------|-------------------------------------------------|----------------|
 | ⌨️ Side buttons        |                                                 | ✅            |
@@ -41,16 +41,62 @@
 | 🏷️ NFC                 |                                                 | ❌            |
 | 🧬 Fingerprint scanner |                                                 | ❌            |
 
-### Installation
+## Installation
 
-WIP
+>
+> [!WARNING]  
+> All your data will be erased! Back up now if needed.
+>
+> Do not run the same command twice.
 
-### Build the custom kernel
+### Clone this repo:
 
-WIP
+`git clone github.com/Ilya114/mainline-agate -b 7.3.4-mt6893-xiaomi-agate --depth=1`
+
+### Enter the cloned repo and build kernel
+
+`cd mainline-agate && bash builders/build-kernel.sh`
+
+### Build the rootfs
+
+`bash builders/build-arch.sh all --with-panvk`
+
+By default, without `--with-panvk`, the rootfs builts without PanVK, only with Panfrost
+
+### Flash the rootfs and the kernel
+
+`fastboot flash userdata build/userdata-agate.img && fastboot flash build/boot-agate.img`
+
+### Reboot to the system (first boot will take a while because scripts will copy firmware files to bring up the modem, WiFi/BT etc.
+
+`fastboot reboot`
+
+### That's all!
+
+## Notes
+
+There are some scripts and daemons which are needed for the drivers and the system to work correctly (they are put into `/usr/local/bin`):
+
+- `agate-call`: for sound in calls (microphone, earpiece and speakers)
+- `agate-battery` and `agate-i2cget`: to check the current battery and charger status
+- `agate-modem`: to start the modem, give it its files and set up the APN and the SIM card
+- `agate-wireless`: to start Wi-Fi and Bluetooth
+- `agate-wifi-files`: to copy the Wi-Fi firmware, the speaker protection and the GPS program from the Android partitions of the phone (read-only)
+- `agate-sleep`: to put the phone to sleep, and back to sleep after a short wake-up by the modem
+- `fbkeyboard`: an on-screen keyboard for the text console, when the desktop is not running
+- `bootloader`: to reboot into fastboot (immediately, without asking)
+- `agate-tool`: the program behind `bootloader` and `agate-i2cget`, which are links to it
+
+Three more scripts are there only for the installation and are removed at the next start after they have done their work:
+
+- `agate-firstboot`: finishes the installation of the packages and gives the file system the whole partition
+- `agate-setup`: creates the keys for pacman
+- `agate-phone-setup`: sets up the modem and the GPS
+
+`agate-update` is inside the boot image. At every start it brings the files of this project on the phone up to date, so flashing `boot_a` is enough for an update.
+
+Most of them are started automatically. Only `agate-battery`, `bootloader` and the `status` commands (`agate-modem status`, `agate-call status`) are meant to be run by hand.
 
 ### Credits
 - [Twaik Yont](https://github.com/twaik)
-- [Xiaomi 11T downstream kernel](github.com/MiCode/Xiaomi_Kernel_OpenSource/tree/agate-u-oss)
-- [Xiaomi POCO X3 GT mainline kernel](https://github.com/MT6891-Mainline/linux/tree/7.3.4-mt6893-xiaomi-chopin)
-- [OPPO Reno 5 Pro mainline kernel](github.com/mt6889-mainline/linux)
+- [Others](patches/README.md)
