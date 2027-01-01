@@ -1,0 +1,1370 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 1 Jan 2027 22:06:27 +0200
+Subject: [PATCH] tools: agate: unlock the screen with a finger
+
+agate-fpd runs the program of FPC from the vendor partition as a part of itself, without the secure world;
+agate-fp enrolls and deletes fingers.  The PIN is needed first after each start, after five wrong fingers
+and after three days.
+---
+ tools/agate/arch/agate-fp                     |   14 +
+ tools/agate/arch/agate-fpd.c                  | 1300 +++++++++++++++++
+ .../systemd/system/agate-fingerprint.service  |   18 +
+ 3 files changed, 1332 insertions(+)
+ create mode 100644 tools/agate/arch/agate-fp
+ create mode 100644 tools/agate/arch/agate-fpd.c
+ create mode 100644 tools/agate/arch/root/etc/systemd/system/agate-fingerprint.service
+
+diff --git a/tools/agate/arch/agate-fp b/tools/agate/arch/agate-fp
+new file mode 100644
+index 000000000..da24333dd
+--- /dev/null
++++ b/tools/agate/arch/agate-fp
+@@ -0,0 +1,14 @@
++#!/bin/sh
++# SPDX-License-Identifier: GPL-2.0-only
++# agate-fp: fingerprints to unlock the screen.  agate-fp enroll NAME | verify | list | delete NAME | test
++# The work is done by agate-fpd; this stops the service for that time, as the sensor is there only once.
++[ "$(id -u)" = 0 ] || exec sudo "$0" "$@"
++D=/var/lib/agate/fingerprint
++S=agate-fingerprint.service
++umask 077
++mkdir -p "$D" && chmod 700 "$D"
++[ -s "$D/fpc.ta" ] || agate-wifi-files --fingerprint || exit 1
++trap : INT
++trap '[ ! -s "$D/fingers" ] || systemctl --no-block start $S' EXIT
++systemctl stop $S 2>/dev/null
++agate-fpd "$@"
+diff --git a/tools/agate/arch/agate-fpd.c b/tools/agate/arch/agate-fpd.c
+new file mode 100644
+index 000000000..89286b128
+--- /dev/null
++++ b/tools/agate/arch/agate-fpd.c
+@@ -0,0 +1,1300 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * agate-fpd: the fingerprint sensor of the Xiaomi 11T, FPC1542SA.  Called by agate-fp and, to unlock
++ * the screen, by agate-fingerprint.service.
++ *
++ * The sensor only makes pictures.  What learns and recognises a finger is a program of the maker, which
++ * Android runs in the secure world of the processor: /vendor/thh/ta/7778c03f...ta, a 32-bit ARM program
++ * that takes commands in a buffer.  Here it runs as a part of this ordinary program.  What it asks of its
++ * own system (memory, time, the SPI bus, a place for a file) it gets from the functions below.
++ *
++ * That this is possible was shown by Hecheng Yu for the Redmi Note 11T Pro,
++ * github.com/MT6895-Mainline/fpc1540-ta.  This is another program for another build of the maker's:
++ * nothing in it is changed and no address is assumed; the names and the commands are those that the
++ * library of Android uses (fingerprint.fpc_isee.so).
++ *
++ * The fingers are kept in /var/lib/agate/fingerprint, readable for root only, but not encrypted: whoever
++ * is root or takes the storage out can read them.  In Android they are better protected.
++ *
++ * Built against tools/include/nolibc, so no C library for 32 bits is needed.
++ */
++#include "nolibc.h"
++#include <linux/elf.h>
++#include <linux/ioctl.h>
++#include <sys/wait.h>
++
++#define PLACE		"/var/lib/agate/fingerprint"
++#define PROGRAM		PLACE "/fpc.ta"
++#define FINGERS		PLACE "/fingers"
++#define NAMES		PLACE "/names"
++
++/* include/uapi/linux/fpc1540.h */
++struct duplex { __u64 buf; __u32 len; __u32 pad; };
++#define IOC_RESET	_IO(0xfc, 0x02)
++#define IOC_FINGER	_IOR(0xfc, 0x08, __u32)
++#define IOC_DUPLEX	_IOWR(0xfc, 0x0b, struct duplex)
++
++static int sensor = -1, chatty;
++
++static void die(const char *fmt, ...)
++{
++	va_list ap;
++
++	va_start(ap, fmt);
++	vfprintf(stderr, fmt, ap);
++	va_end(ap);
++	fputs("\n", stderr);
++	exit(2);
++}
++
++/* ---- memory ---- */
++
++/* blocks of 16 bytes to 64 KiB from a pool, larger ones from the kernel; eight bytes before each */
++struct block { unsigned int size, magic; struct block *next; };
++#define MAGIC 0x61676174
++
++static struct block *spare[17];
++
++static void *ta_malloc(unsigned int n)
++{
++	static char *pool;
++	static unsigned int left;
++	struct block *b;
++	int c = 4;
++
++	if (n > 0x10000000)
++		return NULL;
++	n += 8;
++	if (n > 65536) {
++		n = (n + 4095) & ~4095U;
++		b = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++		if (b == MAP_FAILED)
++			return NULL;
++		b->size = n;
++	} else {
++		while ((1U << c) < n)
++			c++;
++		b = spare[c];
++		if (b) {
++			spare[c] = b->next;
++		} else {
++			if (left < 1U << c) {
++				pool = mmap(NULL, 1 << 20, PROT_READ | PROT_WRITE,
++					    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++				if (pool == MAP_FAILED) {
++					left = 0;
++					return NULL;
++				}
++				left = 1 << 20;
++			}
++			b = (struct block *)pool;
++			pool += 1 << c;
++			left -= 1 << c;
++		}
++		b->size = c;
++	}
++	b->magic = MAGIC;
++	return (char *)b + 8;
++}
++
++static void ta_free(void *p)
++{
++	struct block *b = (struct block *)((char *)p - 8);
++
++	if (!p)
++		return;
++	if (b->magic != MAGIC)
++		die("the program gives back memory it has not got: %p", p);
++	b->magic = 0;
++	if (b->size > 64) {
++		munmap(b, b->size);
++	} else {
++		b->next = spare[b->size];
++		spare[b->size] = b;
++	}
++}
++
++static void *ta_memmove(void *dst, const void *src, unsigned int n)
++{
++	unsigned char *d = dst;
++	const unsigned char *s = src;
++
++	if (d == s || !n)
++		return dst;
++	if (d < s || d >= s + n) {
++		if (!(((unsigned long)d | (unsigned long)s) & 3))
++			for (; n >= 4; n -= 4, d += 4, s += 4)
++				*(unsigned int *)d = *(const unsigned int *)s;
++		while (n--)
++			*d++ = *s++;
++	} else {
++		while (n--)
++			d[n] = s[n];
++	}
++	return dst;
++}
++
++static void *ta_memset(void *dst, int v, unsigned int n)
++{
++	unsigned char *d = dst;
++	unsigned int w = (v & 0xff) * 0x01010101U;
++
++	for (; n && ((unsigned long)d & 3); n--)
++		*d++ = v;
++	for (; n >= 4; n -= 4, d += 4)
++		*(unsigned int *)d = w;
++	while (n--)
++		*d++ = v;
++	return dst;
++}
++
++static int ta_memcmp(const void *a, const void *b, unsigned int n)
++{
++	const unsigned char *x = a, *y = b;
++
++	for (; n--; x++, y++)
++		if (*x != *y)
++			return *x - *y;
++	return 0;
++}
++
++static unsigned int ta_strlen(const char *s)
++{
++	unsigned int n = 0;
++
++	while (s[n])
++		n++;
++	return n;
++}
++
++static char *ta_strncpy(char *d, const char *s, unsigned int n)
++{
++	unsigned int i;
++
++	for (i = 0; i < n && s[i]; i++)
++		d[i] = s[i];
++	for (; i < n; i++)
++		d[i] = 0;
++	return d;
++}
++
++/* heap sort: no memory, no bad case */
++static void swap_bytes(char *a, char *b, unsigned int n)
++{
++	while (n--) {
++		char c = *a;
++
++		*a++ = *b;
++		*b++ = c;
++	}
++}
++
++static void sift(char *v, unsigned int i, unsigned int n, unsigned int w, int (*cmp)(const void *, const void *))
++{
++	unsigned int k;
++
++	while ((k = 2 * i + 1) < n) {
++		if (k + 1 < n && cmp(v + k * w, v + (k + 1) * w) < 0)
++			k++;
++		if (cmp(v + i * w, v + k * w) >= 0)
++			return;
++		swap_bytes(v + i * w, v + k * w, w);
++		i = k;
++	}
++}
++
++static void ta_qsort(void *base, unsigned int n, unsigned int w, int (*cmp)(const void *, const void *))
++{
++	char *v = base;
++	unsigned int i;
++
++	for (i = n / 2; i--;)
++		sift(v, i, n, w, cmp);
++	for (i = n; i-- > 1;) {
++		swap_bytes(v, v + i * w, w);
++		sift(v, 0, i, w, cmp);
++	}
++}
++
++/* ---- text ---- */
++
++struct text { char *s; unsigned int n, max; };
++
++static void put(struct text *t, char c)
++{
++	if (t->n < t->max)
++		t->s[t->n] = c;
++	t->n++;
++}
++
++static int format(char *out, unsigned int max, const char *f, va_list ap)
++{
++	struct text t = { out, 0, max - 1 };
++
++	for (; *f; f++) {
++		int left = 0, zero = 0, alt = 0, plus = 0, width = 0, prec = -1, longs = 0, neg = 0, n = 0, i;
++		unsigned long long v = 0;
++		unsigned int base = 10;
++		const char *s, *digits = "0123456789abcdef";
++		char num[48];
++
++		if (*f != '%') {
++			put(&t, *f);
++			continue;
++		}
++		for (f++; *f == '-' || *f == '0' || *f == '#' || *f == '+' || *f == ' '; f++) {
++			left |= *f == '-';
++			zero |= *f == '0';
++			alt |= *f == '#';
++			plus |= *f == '+';
++		}
++		if (*f == '*') {
++			width = va_arg(ap, int);
++			f++;
++		} else {
++			for (; *f >= '0' && *f <= '9'; f++)
++				width = width * 10 + *f - '0';
++		}
++		if (*f == '.') {
++			prec = 0;
++			if (*++f == '*') {
++				prec = va_arg(ap, int);
++				f++;
++			} else {
++				for (; *f >= '0' && *f <= '9'; f++)
++					prec = prec * 10 + *f - '0';
++			}
++		}
++		for (; *f == 'l' || *f == 'h' || *f == 'z' || *f == 't' || *f == 'j'; f++)
++			longs += *f == 'l' ? 1 : *f == 'j' ? 2 : 0;
++
++		switch (*f) {
++		case 0:
++			f--;
++			continue;
++		case 'c':
++			num[0] = va_arg(ap, int);
++			s = num;
++			n = 1;
++			zero = 0;
++			break;
++		case 's':
++			s = va_arg(ap, const char *);
++			if (!s)
++				s = "(null)";
++			while (s[n] && (prec < 0 || n < prec))
++				n++;
++			zero = 0;
++			break;
++		case 'f': case 'F': case 'e': case 'g': case 'G': case 'E': {
++			double d = va_arg(ap, double);
++			unsigned int whole, part;
++
++			if (d < 0) {
++				neg = 1;
++				d = -d;
++			}
++			if (!(d < 4e9)) {
++				s = d == d ? "large" : "nan";
++				n = ta_strlen(s);
++				break;
++			}
++			if (prec < 0 || prec > 6)
++				prec = 6;
++			for (i = 0, base = 1; i < prec; i++)
++				base *= 10;
++			whole = (unsigned int)d;
++			part = (unsigned int)((d - whole) * base + 0.5);
++			if (part >= base) {
++				whole++;
++				part -= base;
++			}
++			n = sizeof(num);
++			for (i = 0; i < prec; i++, part /= 10)
++				num[--n] = '0' + part % 10;
++			if (prec)
++				num[--n] = '.';
++			do
++				num[--n] = '0' + whole % 10;
++			while (whole /= 10);
++			s = num + n;
++			n = sizeof(num) - n;
++			break;
++		}
++		case 'd': case 'i': {
++			long long x = longs > 1 ? va_arg(ap, long long) : va_arg(ap, int);
++
++			neg = x < 0;
++			v = neg ? -x : x;
++			goto number;
++		}
++		case 'X':
++			digits = "0123456789ABCDEF";
++			/* fall through */
++		case 'x': case 'p':
++			base = 16;
++			alt |= *f == 'p';
++			/* fall through */
++		case 'o': case 'u':
++			if (*f == 'o')
++				base = 8;
++			v = longs > 1 ? va_arg(ap, unsigned long long) : va_arg(ap, unsigned int);
++number:
++			n = sizeof(num);
++			if (v >> 32) {
++				/* without a division of 64 bits: bit by bit */
++				do {
++					unsigned long long q = 0;
++					unsigned int r = 0;
++
++					for (i = 63; i >= 0; i--) {
++						r = r << 1 | (v >> i & 1);
++						if (r >= base) {
++							r -= base;
++							q |= 1ULL << i;
++						}
++					}
++					num[--n] = digits[r];
++					v = q;
++				} while (v);
++			} else {
++				unsigned int x = v;
++
++				do
++					num[--n] = digits[x % base];
++				while (x /= base);
++			}
++			while ((int)sizeof(num) - n < prec && n > 4)
++				num[--n] = '0';
++			if (alt && base == 16) {
++				num[--n] = *f == 'X' ? 'X' : 'x';
++				num[--n] = '0';
++			}
++			s = num + n;
++			n = sizeof(num) - n;
++			break;
++		default:
++			put(&t, *f);
++			continue;
++		}
++		neg = neg ? '-' : plus ? '+' : 0;
++		i = width - n - !!neg;
++		if (!left && !zero)
++			while (i-- > 0)
++				put(&t, ' ');
++		if (neg)
++			put(&t, neg);
++		if (!left && zero)
++			while (i-- > 0)
++				put(&t, '0');
++		while (n--)
++			put(&t, *s++);
++		if (left)
++			while (i-- > 0)
++				put(&t, ' ');
++	}
++	out[t.n < t.max ? t.n : t.max] = 0;
++	return t.n;
++}
++
++/* The program has buffers of 1 KiB for this and says nothing of their size */
++static int ta_vsprintf(char *out, const char *f, va_list ap)
++{
++	return format(out, 1024, f, ap);
++}
++
++static int ta_sprintf(char *out, const char *f, ...)
++{
++	va_list ap;
++	int n;
++
++	va_start(ap, f);
++	n = format(out, 1024, f, ap);
++	va_end(ap);
++	return n;
++}
++
++static int ta_log(int level, const char *f, ...)
++{
++	static char line[1400];
++	va_list ap;
++	int n;
++
++	if (!chatty)
++		return 0;
++	va_start(ap, f);
++	n = format(line, sizeof(line), f, ap);
++	va_end(ap);
++	if (n >= (int)sizeof(line))
++		n = sizeof(line) - 1;
++	write(2, line, n);
++	if (!n || line[n - 1] != '\n')
++		write(2, "\n", 1);
++	return 0;
++}
++
++/* ---- time, chance, the bus ---- */
++
++static unsigned int now_ms(void)
++{
++	struct { long long sec, nsec; } t = { 0, 0 };
++
++	syscall(__NR_clock_gettime64, 1 /* CLOCK_MONOTONIC */, &t);
++	return (unsigned int)t.sec * 1000 + (unsigned int)t.nsec / 1000000;
++}
++
++static int ta_time(unsigned int *sec, unsigned int *ms)
++{
++	struct { long long sec, nsec; } t = { 0, 0 };
++
++	syscall(__NR_clock_gettime64, 1, &t);
++	*sec = t.sec;
++	*ms = (unsigned int)t.nsec / 1000000;
++	return 0;
++}
++
++static int ta_random(void *ctx, unsigned char *buf, unsigned int n)
++{
++	while (n) {
++		int k = syscall(__NR_getrandom, buf, n > 256 ? 256 : n, 0);
++
++		if (k <= 0)
++			die("no random numbers");
++		buf += k;
++		n -= k;
++	}
++	return 0;
++}
++
++/* Write: n bytes and nothing to receive.  Read: one byte of command, what follows comes back. */
++static int ta_spi(const void *tx, unsigned char *rx, unsigned int ntx, unsigned int nrx, void *cfg, int flag)
++{
++	static unsigned char buf[65536];
++	struct duplex d = { (unsigned long)buf, ntx + nrx, 0 };
++	int ret;
++
++	if (d.len > sizeof(buf))
++		return -1;
++	ta_memmove(buf, tx, d.len);
++	ret = ioctl(sensor, IOC_DUPLEX, &d);
++	if (chatty > 1 || ret) {
++		unsigned int i;
++
++		fprintf(stderr, "spi %u+%u:", ntx, nrx);
++		for (i = 0; i < 12 && i < ntx; i++)
++			fprintf(stderr, " %x", ((const unsigned char *)tx)[i]);
++		fprintf(stderr, " ->");
++		for (i = 0; nrx && i < 12 && i < d.len; i++)
++			fprintf(stderr, " %x", buf[i]);
++		fprintf(stderr, " (%d)\n", ret);
++	}
++	if (ret)
++		return -1;
++	if (nrx)
++		ta_memmove(rx, buf, d.len);
++	return 0;
++}
++
++/* ---- the file ----
++ *
++ * The program has one, temp.txt, through which it encrypts the fingers: written one way and read the
++ * other.  Here both ways are the same.  The result goes to disk only from store() below.
++ */
++static unsigned char *file;
++static unsigned int file_len, file_at;
++
++static int ta_open(const char *name, int flags)
++{
++	if (flags & 0x40)
++		file_len = 0;
++	file_at = 0;
++	return 1;
++}
++
++static int ta_write(int fd, const void *buf, unsigned int n)
++{
++	unsigned char *more = ta_malloc(file_len + n);
++
++	if (!more)
++		return -1;
++	if (file) {
++		ta_memmove(more, file, file_len);
++		ta_free(file);
++	}
++	file = more;
++	ta_memmove(file + file_len, buf, n);
++	file_len += n;
++	return n;
++}
++
++static int ta_read(int fd, void *buf, unsigned int n)
++{
++	if (n > file_len - file_at)
++		n = file_len - file_at;
++	if (n)
++		ta_memmove(buf, file + file_at, n);
++	file_at += n;
++	return n;
++}
++
++static int ta_size(int fd)
++{
++	return file_len;
++}
++
++static int ta_eof(int fd)
++{
++	return file_at >= file_len;
++}
++
++static int ta_close(int fd)
++{
++	return 0;
++}
++
++static int ta_unlink(const char *name)
++{
++	if (file)
++		ta_memset(file, 0, file_len);
++	ta_free(file);
++	file = NULL;
++	file_len = file_at = 0;
++	return 0;
++}
++
++/* Only for the tokens of Android, which the program is told not to ask for. */
++static int ta_no_crypto(void)
++{
++	return -1;
++}
++
++static void ta_abort(void)
++{
++	die("the program of the sensor gave up");
++}
++
++/* ---- the program ---- */
++
++static const struct { const char *name; void *fn; } imports[] = {
++	{ "malloc", ta_malloc }, { "free", ta_free }, { "memcpy", ta_memmove }, { "memmove", ta_memmove },
++	{ "memset", ta_memset }, { "memcmp", ta_memcmp }, { "strlen", ta_strlen }, { "strncpy", ta_strncpy },
++	{ "qsort", ta_qsort }, { "vsprintf", ta_vsprintf }, { "sprintf", ta_sprintf },
++	{ "ut_pf_log_msg", ta_log }, { "ut_pf_time_get_system_time", ta_time },
++	{ "ut_pf_cp_rd_random", ta_random }, { "ut_pf_spi_send_and_receive", ta_spi },
++	{ "ut_pf_ts_open", ta_open }, { "ut_pf_ts_close", ta_close }, { "ut_pf_ts_unlink", ta_unlink },
++	{ "ut_pf_ts_write", ta_write }, { "ut_pf_ts_cp_write", ta_write }, { "ut_pf_ts_read", ta_read },
++	{ "ut_pf_ts_cp_read", ta_read }, { "ut_pf_ts_cp_size", ta_size }, { "ut_pf_ts_eof", ta_eof },
++	{ "ut_pf_cp_open", ta_no_crypto }, { "ut_pf_cp_close", ta_no_crypto },
++	{ "ut_pf_cp_mc_start", ta_no_crypto }, { "ut_pf_cp_mc_update", ta_no_crypto },
++	{ "ut_pf_cp_mc_finish", ta_no_crypto }, { "ut_pf_km_get_hmac_key", ta_no_crypto },
++};
++
++static int (*invoke)(unsigned int *result, void *buf, unsigned int len);
++
++static void load(const char *path)
++{
++	int fd = open(path, O_RDONLY), i, n;
++	Elf32_Sym *sym = NULL;
++	Elf32_Rel *rel[2] = { NULL, NULL };
++	unsigned int count[2] = { 0, 0 }, k;
++	const char *str = NULL;
++	Elf32_Phdr ph[16];
++	Elf32_Dyn *dyn = NULL;
++	Elf32_Ehdr eh;
++
++	if (fd < 0)
++		die("%s is not there: it comes from Android, /vendor/thh/ta/7778c03fc30c4dd0a319ea29643d4d4b.ta",
++		    path);
++	if (read(fd, &eh, sizeof(eh)) != sizeof(eh) || memcmp(eh.e_ident, "\177ELF\1\1", 6) ||
++	    eh.e_machine != 40 || eh.e_type != ET_EXEC || eh.e_phnum > 16 ||
++	    lseek(fd, eh.e_phoff, SEEK_SET) < 0 ||
++	    read(fd, ph, eh.e_phnum * sizeof(ph[0])) != (int)(eh.e_phnum * sizeof(ph[0])))
++		die("%s is not a 32-bit ARM program", path);
++
++	for (i = 0; i < eh.e_phnum; i++) {
++		unsigned int from = ph[i].p_vaddr & ~4095U, end = ph[i].p_vaddr + ph[i].p_filesz;
++		unsigned int top = (ph[i].p_vaddr + ph[i].p_memsz + 4095) & ~4095U;
++		unsigned int filetop = (end + 4095) & ~4095U;
++		int w = ph[i].p_flags & PF_W;
++
++		if (ph[i].p_type == PT_DYNAMIC)
++			dyn = (Elf32_Dyn *)ph[i].p_vaddr;
++		if (ph[i].p_type != PT_LOAD)
++			continue;
++		if (top < from || top > 0x10000000)
++			die("%s wants an address that is taken", path);
++		if (mmap((void *)from, filetop - from, PROT_READ | (w ? PROT_WRITE : PROT_EXEC),
++			 MAP_PRIVATE | MAP_FIXED, fd, ph[i].p_offset & ~4095U) == MAP_FAILED)
++			die("cannot map it at %p: error %d", (void *)from, errno);
++		if (w)
++			ta_memset((void *)end, 0, filetop - end);
++		if (top > filetop && mmap((void *)filetop, top - filetop, PROT_READ | PROT_WRITE,
++					  MAP_PRIVATE | MAP_FIXED | MAP_ANONYMOUS, -1, 0) == MAP_FAILED)
++			die("cannot map its memory: error %d", errno);
++	}
++	close(fd);
++	if (!dyn)
++		die("%s has no table of names", path);
++
++	n = 0;
++	for (; dyn->d_tag != DT_NULL; dyn++) {
++		switch (dyn->d_tag) {
++		case DT_SYMTAB:	sym = (Elf32_Sym *)dyn->d_un.d_ptr; break;
++		case DT_STRTAB:	str = (const char *)dyn->d_un.d_ptr; break;
++		case DT_HASH:	n = ((unsigned int *)dyn->d_un.d_ptr)[1]; break;
++		case DT_JMPREL:	rel[0] = (Elf32_Rel *)dyn->d_un.d_ptr; break;
++		case DT_PLTRELSZ: count[0] = dyn->d_un.d_val / sizeof(Elf32_Rel); break;
++		case DT_REL:	rel[1] = (Elf32_Rel *)dyn->d_un.d_ptr; break;
++		case DT_RELSZ:	count[1] = dyn->d_un.d_val / sizeof(Elf32_Rel); break;
++		}
++	}
++	if (!sym || !str)
++		die("%s has no names", path);
++	for (i = 0; i < n; i++)
++		if (sym[i].st_shndx && !strcmp(str + sym[i].st_name, "ut_pf_fp_invoke_command"))
++			invoke = (void *)sym[i].st_value;
++	if (!invoke)
++		die("%s is another kind of program", path);
++
++	for (i = 0; i < 2; i++) {
++		for (k = 0; k < count[i]; k++) {
++			unsigned int type = rel[i][k].r_info & 0xff, j;
++			Elf32_Sym *s = &sym[rel[i][k].r_info >> 8];
++			void *fn = NULL;
++
++			if (type != 21 && type != 22)	/* GLOB_DAT, JUMP_SLOT */
++				die("an entry of type %u", type);
++			for (j = 0; j < sizeof(imports) / sizeof(imports[0]); j++)
++				if (!strcmp(str + s->st_name, imports[j].name))
++					fn = imports[j].fn;
++			/* the weak ones are asked for before use */
++			if (!fn && type == 22)
++				fn = ta_abort;
++			*(void **)rel[i][k].r_offset = fn;
++		}
++	}
++}
++
++/* ---- commands ---- */
++
++enum { HW_AUTH = 3, DB = 4, SENSOR = 10, BIO = 11 };
++enum { S_INIT, S_LOST, S_WAIT_UP, S_WAIT_DOWN, S_CAPTURE, S_SLEEP, S_TOUCHED = 11 };
++enum { B_INIT, B_BEGIN, B_ENROL, B_END, B_IDENTIFY, B_UPDATE, B_EMPTY = 7, B_IDS, B_DELETE, B_GROUP,
++       B_LOAD = 0x13 };
++enum { D_SIZE = 6, D_OPEN = 14, D_CLOSE, D_READ, D_WRITE };
++
++#define CHUNK 4096
++static unsigned int msg[(CHUNK + 0x70) / 4];
++
++static int command(unsigned int module, unsigned int sub)
++{
++	unsigned int result[4] = { 0, 0, 0, 0 };
++
++	msg[0] = module;
++	msg[1] = sub;
++	if (invoke(result, msg, sizeof(msg)))
++		return -1;
++	if (chatty)
++		fprintf(stderr, "== %u/%u: 0x%x; %x %x %x %x %x %x %x\n", module, sub, result[2],
++			msg[2], msg[3], msg[4], msg[5], msg[6], msg[7], msg[8]);
++	return result[2];
++}
++
++static int simple(unsigned int module, unsigned int sub, unsigned int arg)
++{
++	ta_memset(msg, 0, 0x70);
++	msg[2] = arg;
++	return command(module, sub);
++}
++
++static void need(int ret, const char *what)
++{
++	if (ret < 0)
++		die("%s: error 0x%x.  See: agate-fp -v ... 2>log", what, ret);
++}
++
++static int finger_level(void)
++{
++	unsigned int v = 0;
++
++	if (ioctl(sensor, IOC_FINGER, &v))
++		die("the sensor is gone: error %d", errno);
++	return v;
++}
++
++/* While the screen is locked, somebody else may end the waiting, see watch() */
++static int (*still_wanted)(void);
++
++/* Until the sensor calls; 0 when it does not */
++static int wait_call(unsigned int ms)
++{
++	unsigned int end = now_ms() + ms;
++
++	while (!finger_level()) {
++		if ((int)(now_ms() - end) >= 0 || (still_wanted && !still_wanted()))
++			return 0;
++		usleep(4000);
++	}
++	return 1;
++}
++
++static int sense(unsigned int sub)
++{
++	int ret = simple(SENSOR, sub, 0);
++
++	if (ret < 0) {
++		ioctl(sensor, IOC_RESET, 0);
++		usleep(20000);
++		ret = simple(SENSOR, sub, 0);
++	}
++	return ret;
++}
++
++/* As fpc_tee_capture_image() of Android.  0: there is a picture; 1: no finger within the time */
++static int capture(unsigned int ms)
++{
++	unsigned int end = now_ms() + ms;
++	int ret, left;
++
++	while ((left = end - now_ms()) > 0 && !(still_wanted && !still_wanted())) {
++		need(sense(S_WAIT_DOWN), "waiting for a finger");
++		if (!wait_call(left))
++			break;
++		ta_memset(msg, 0, 0x70);
++		msg[2] = 1;		/* make sure that the finger lies still */
++		ret = command(SENSOR, S_CAPTURE);
++		if (!ret)
++			return 0;
++		if (ret < 0) {
++			ioctl(sensor, IOC_RESET, 0);
++			usleep(20000);
++		}
++	}
++	sense(S_SLEEP);
++	return 1;
++}
++
++static void wait_lifted(void)
++{
++	unsigned int end = now_ms() + 15000;
++
++	while ((int)(end - now_ms()) > 0 && !(still_wanted && !still_wanted())) {
++		if (sense(S_WAIT_UP) < 0)
++			return;
++		wait_call(1000);
++		if (sense(S_LOST))
++			return;
++	}
++}
++
++/* ---- the fingers ---- */
++
++static int read_file(const char *path, char *buf, int max)
++{
++	int fd = open(path, O_RDONLY), n = 0, k;
++
++	if (fd < 0)
++		return -1;
++	while (n < max && (k = read(fd, buf + n, max - n)) > 0)
++		n += k;
++	close(fd);
++	return n;
++}
++
++static void write_file(const char *path, const char *buf, int len)
++{
++	static char tmp[128];
++	int fd, n = 0, k;
++
++	ta_sprintf(tmp, "%s.new", path);
++	fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
++	if (fd < 0)
++		die("cannot write %s: error %d", tmp, errno);
++	while (n < len && (k = write(fd, buf + n, len - n)) > 0)
++		n += k;
++	if (n < len || syscall(__NR_fsync, fd))
++		die("cannot write %s: error %d", tmp, errno);
++	close(fd);
++	if (syscall(__NR_renameat2, AT_FDCWD, tmp, AT_FDCWD, path, 0))
++		die("cannot rename %s: error %d", tmp, errno);
++}
++
++static int open_db(int mode, unsigned int size)
++{
++	ta_memset(msg, 0, 0x70);
++	msg[3] = mode;
++	msg[4] = size;
++	return command(DB, D_OPEN);
++}
++
++static void store(void)
++{
++	unsigned int size, at = 0;
++	char *buf;
++
++	need(simple(DB, D_SIZE, 0), "the size of the fingers");
++	size = msg[2];
++	buf = ta_malloc(size);
++	if (!size || !buf)
++		die("no fingers to store");
++	need(open_db(0, size), "packing the fingers");
++	while (at < size) {
++		unsigned int n = size - at < CHUNK ? size - at : CHUNK;
++
++		need(simple(DB, D_READ, n), "reading the fingers");
++		ta_memmove(buf + at, msg + 3, n);
++		at += n;
++	}
++	simple(DB, D_CLOSE, 0);
++	write_file(FINGERS, buf, size);
++	ta_memset(buf, 0, size);
++	ta_free(buf);
++}
++
++static void restore(void)
++{
++	static const int most = 16 << 20;
++	char *buf = ta_malloc(most);
++	int size, at = 0;
++
++	if (!buf)
++		die("no memory");
++	size = read_file(FINGERS, buf, most);
++	if (size <= 0) {
++		need(simple(BIO, B_EMPTY, 0), "beginning without fingers");
++	} else {
++		need(open_db(1, size), "unpacking the fingers");
++		while (at < size) {
++			int n = size - at < CHUNK ? size - at : CHUNK;
++
++			ta_memset(msg, 0, 0x70);
++			msg[2] = n;
++			ta_memmove(msg + 3, buf + at, n);
++			need(command(DB, D_WRITE), "loading the fingers");
++			at += n;
++		}
++		simple(DB, D_CLOSE, 0);
++	}
++	ta_memset(buf, 0, size > 0 ? size : 0);
++	ta_free(buf);
++	need(simple(BIO, B_LOAD, 0), "giving the fingers to the recognition");
++	need(simple(BIO, B_GROUP, 0), "choosing the user");
++}
++
++static int finger_ids(unsigned int *ids, int max)
++{
++	int n, i;
++
++	need(simple(BIO, B_IDS, 5), "listing the fingers");
++	n = msg[2];
++	if (n > max)
++		n = max;
++	for (i = 0; i < n; i++)
++		ids[i] = msg[3 + i];
++	return n;
++}
++
++static char names[4096];
++
++static void read_names(void)
++{
++	int n = read_file(NAMES, names, sizeof(names) - 1);
++
++	names[n > 0 ? n : 0] = 0;
++}
++
++/* lines of "ID NAME" */
++static const char *name_of(unsigned int id)
++{
++	static char out[64];
++	char *s = names;
++
++	while (*s) {
++		char *end = strchr(s, '\n'), *sp = strchr(s, ' ');
++		int n;
++
++		if (!end || !sp || sp > end)
++			break;
++		n = end - sp - 1;
++		if (strtoul(s, NULL, 10) == id && n < (int)sizeof(out)) {
++			ta_memmove(out, sp + 1, n);
++			out[n] = 0;
++			return out;
++		}
++		s = end + 1;
++	}
++	return "?";
++}
++
++static void save_names(unsigned int drop, unsigned int add, const char *name)
++{
++	static char out[4200];
++	unsigned int ids[16];
++	int n = finger_ids(ids, 16), i, at = 0;
++
++	for (i = 0; i < n; i++)
++		if (ids[i] != drop)
++			at += ta_sprintf(out + at, "%u %.60s\n", ids[i],
++					 add && ids[i] == add ? name : name_of(ids[i]));
++	write_file(NAMES, out, at);
++}
++
++static void begin(void)
++{
++	sensor = open("/dev/fpc1540", O_RDWR);
++	if (sensor < 0)
++		die("/dev/fpc1540: error %d.  Is it root, and the kernel v81 or newer?", errno);
++	load(PROGRAM);
++	/* Android proves with a token that the PIN was right.  Here root decides who may do this. */
++	need(simple(HW_AUTH, 6, 0), "switching off the tokens");
++	need(sense(S_INIT), "starting the sensor");
++	need(simple(BIO, B_INIT, 0), "starting the recognition");
++	restore();
++	read_names();
++}
++
++static int enroll(const char *name)
++{
++	unsigned int left = ~0U, id, old[16], i;
++	int n = finger_ids(old, 16), ret, good = 0;
++
++	if (n >= 5)
++		die("five fingers are the most: delete one");
++	if (ta_strlen(name) > 60)
++		die("the name is too long");
++	for (i = 0; i < (unsigned int)n; i++)
++		if (!strcmp(name_of(old[i]), name))
++			die("there is a \"%s\" already", name);
++	need(simple(BIO, B_BEGIN, 0), "beginning");
++	printf("Put the finger on the power key, without pressing, lift it, and again, each time a little\n"
++	       "differently.  It ends by itself when no finger comes for 30 s.\n");
++	for (;;) {
++		if (capture(30000)) {
++			printf("no finger, nothing stored\n");
++			return 1;
++		}
++		ret = simple(BIO, B_ENROL, 0);
++		need(ret, "learning");
++		if (msg[2] < left) {
++			left = msg[2];
++			printf("%d: good, %u more\n", ++good, left);
++		} else {
++			printf("   once more, a little differently (%d)\n", ret);
++		}
++		if (!ret)
++			break;
++		wait_lifted();
++	}
++	need(simple(BIO, B_END, 0), "finishing");
++	id = msg[2];
++	store();
++	save_names(0, id, name);
++	sense(S_SLEEP);
++	printf("stored: %s\n", name);
++	return 0;
++}
++
++static int verify(unsigned int ms)
++{
++	unsigned int ids[16], id, score, t;
++	int tries, ret;
++
++	if (!finger_ids(ids, 16))
++		die("no finger is stored: agate-fp enroll NAME");
++	printf("Put a finger on the power key, without pressing.\n");
++	for (tries = 0; tries < 5; tries++) {
++		if (capture(ms)) {
++			printf("no finger\n");
++			return 1;
++		}
++		t = now_ms();
++		ret = simple(BIO, B_IDENTIFY, 0);
++		id = msg[2];
++		score = msg[7];
++		if (ret >= 0 && id) {
++			printf("yes: %s, score %u, %u ms\n", name_of(id), score, now_ms() - t);
++			/* it learns from a good picture */
++			if (!simple(BIO, B_UPDATE, 0) && msg[2])
++				store();
++			sense(S_SLEEP);
++			return 0;
++		}
++		printf("no (%d, score %u, %u ms)\n", ret, score, now_ms() - t);
++		simple(BIO, B_UPDATE, 0);
++		wait_lifted();
++	}
++	sense(S_SLEEP);
++	return 1;
++}
++
++static int forget(const char *name)
++{
++	unsigned int ids[16];
++	int n = finger_ids(ids, 16), i;
++
++	for (i = 0; i < n; i++) {
++		if (strcmp(name_of(ids[i]), name))
++			continue;
++		need(simple(BIO, B_DELETE, ids[i]), "deleting");
++		store();
++		save_names(ids[i], 0, NULL);
++		printf("deleted: %s\n", name);
++		return 0;
++	}
++	die("there is no \"%s\"", name);
++	return 1;
++}
++
++/* ---- the locked screen ---- */
++
++/*
++ * With the screen on and locked, a finger on the sensor unlocks it, as if the PIN had been given.  As in
++ * Android the PIN is needed the first time after the start, after five wrong fingers, and after three days.
++ * With the screen off the sensor sleeps: nothing happens in a pocket.
++ */
++#define WRONG_MAX	5
++#define PIN_DAYS	3
++
++static char session[32];
++
++static int screen_on(void)
++{
++	static char path[] = "/sys/class/drm/card0-DSI-1/dpms";
++	static int card = -1;
++	char s[8] = "";
++	int i;
++
++	for (i = 0; card < 0 && i < 4; i++) {
++		path[19] = '0' + i;
++		if (read_file(path, s, 4) > 0)
++			card = i;
++	}
++	if (card < 0)
++		die("no screen");
++	path[19] = '0' + card;
++	return read_file(path, s, 4) > 0 && !memcmp(s, "On", 2);
++}
++
++static unsigned int boot_seconds(void)
++{
++	struct { long long sec, nsec; } t = { 0, 0 };
++
++	syscall(__NR_clock_gettime64, 7 /* CLOCK_BOOTTIME, runs in sleep, too */, &t);
++	return t.sec;
++}
++
++/* loginctl WHAT SESSION ...: what it says, or -1 */
++static int loginctl(const char *what, char *out, int max)
++{
++	static char *env[] = { "PATH=/usr/bin", "LC_ALL=C", NULL };
++	char *show[] = { "loginctl", (char *)what, session, "-p", "LockedHint", "--value", NULL };
++	int p[2], pid, n = 0, k, status = -1;
++
++	if (!out)
++		show[3] = NULL;
++	if (pipe(p))
++		return -1;
++	pid = fork();
++	if (!pid) {
++		dup2(p[1], 1);
++		close(p[0]);
++		close(p[1]);
++		execve("/usr/bin/loginctl", show, env);
++		exit(127);
++	}
++	close(p[1]);
++	while (out && n < max - 1 && (k = read(p[0], out + n, max - 1 - n)) > 0)
++		n += k;
++	if (out)
++		out[n] = 0;
++	close(p[0]);
++	while (pid > 0 && waitpid(pid, &status, 0) < 0 && errno == EINTR)
++		;
++	return pid > 0 && !status ? n : -1;
++}
++
++/* The desktop: not the greeter, not a login over the network */
++static int find_session(void)
++{
++	static char s[2048], path[80];
++	struct dirent de, *d;
++	DIR *dir = opendir("/run/systemd/sessions");
++	int found = 0, n;
++
++	while (dir && !found && !readdir_r(dir, &de, &d) && d) {
++		if (strchr(d->d_name, '.') || strlen(d->d_name) >= sizeof(session))
++			continue;
++		ta_sprintf(path, "/run/systemd/sessions/%s", d->d_name);
++		n = read_file(path, s, sizeof(s) - 1);
++		s[n > 0 ? n : 0] = 0;
++		if (strstr(s, "\nTYPE=wayland\n") && strstr(s, "\nCLASS=user\n")) {
++			ta_sprintf(session, "%s", d->d_name);
++			found = 1;
++		}
++	}
++	if (dir)
++		closedir(dir);
++	return found;
++}
++
++/* 1 locked, 0 open, -1 there is no desktop */
++static int locked(void)
++{
++	static char old[32];
++	char s[16];
++
++	if (!session[0] || loginctl("show-session", s, sizeof(s)) < 0) {
++		session[0] = 0;
++		if (!find_session() || loginctl("show-session", s, sizeof(s)) < 0)
++			return -1;
++		/* another desktop has not seen a PIN */
++		if (strcmp(old, session)) {
++			ta_strncpy(old, session, sizeof(old));
++			return -1;
++		}
++	}
++	return !memcmp(s, "yes", 3);
++}
++
++static int listening(void)
++{
++	static unsigned int screen, lock;
++	static int on = 1, shut = 1;
++	unsigned int t = now_ms();
++
++	if (t - screen >= 100) {
++		screen = t;
++		on = screen_on();
++	}
++	if (t - lock >= 1000) {
++		lock = t;
++		shut = locked() == 1;
++	}
++	if (on && shut)
++		return 1;
++	/* look again next time */
++	screen = lock = t - 1000;
++	on = shut = 1;
++	return 0;
++}
++
++static void watch(void)
++{
++	unsigned int ids[16], pin = 0, id;
++	int may = 0, wrong = 0, ours = 0, state, ret;
++
++	if (!finger_ids(ids, 16))
++		die("no finger is stored: agate-fp enroll NAME");
++	sense(S_SLEEP);
++	printf("ready; the PIN first\n");
++	for (;;) {
++		if (!screen_on()) {
++			usleep(200000);
++			continue;
++		}
++		state = locked();
++		if (state < 0) {
++			may = 0;
++			sleep(2);
++			continue;
++		}
++		if (!state) {
++			if (!ours) {
++				pin = boot_seconds();
++				if (!may || wrong >= WRONG_MAX)
++					printf("the PIN was given, fingers may unlock now\n");
++				may = 1;
++			}
++			wrong = 0;
++			for (ret = 0; ret < 10 && screen_on(); ret++)
++				usleep(200000);
++			continue;
++		}
++		ours = 0;
++		if (!may || wrong >= WRONG_MAX || boot_seconds() - pin > PIN_DAYS * 86400) {
++			sleep(1);
++			continue;
++		}
++
++		still_wanted = listening;
++		if (!capture(60000)) {
++			ret = simple(BIO, B_IDENTIFY, 0);
++			id = msg[2];
++			if (ret >= 0 && id) {
++				ret = simple(BIO, B_UPDATE, 0);
++				if (locked() == 1 && loginctl("unlock-session", NULL, 0) >= 0) {
++					ours = 1;
++					wrong = 0;
++					printf("unlocked\n");
++				}
++				/* it has learned from this picture */
++				if (!ret && msg[2])
++					store();
++				still_wanted = NULL;
++				sense(S_SLEEP);
++				/* until the desktop has done it */
++				usleep(500000);
++				continue;
++			}
++			simple(BIO, B_UPDATE, 0);
++			if (!ret && ++wrong == WRONG_MAX)
++				printf("%d wrong fingers, now only the PIN\n", wrong);
++			wait_lifted();
++			if (wrong >= WRONG_MAX)
++				sense(S_SLEEP);
++		}
++		still_wanted = NULL;
++	}
++}
++
++int main(int argc, char **argv)
++{
++	unsigned int ids[16];
++	int n, i;
++
++	while (argc > 1 && !strcmp(argv[1], "-v")) {
++		chatty++;
++		argc--;
++		argv++;
++	}
++	if (argc == 2 && !strcmp(argv[1], "test")) {
++		begin();
++		sense(S_SLEEP);
++		printf("the sensor and the recognition work\n");
++		return 0;
++	}
++	if (argc == 2 && !strcmp(argv[1], "watch")) {
++		begin();
++		watch();
++	}
++	if (argc == 3 && !strcmp(argv[1], "enroll")) {
++		begin();
++		return enroll(argv[2]);
++	}
++	if (argc == 2 && !strcmp(argv[1], "verify")) {
++		begin();
++		return verify(30000);
++	}
++	if (argc == 3 && !strcmp(argv[1], "delete")) {
++		begin();
++		return forget(argv[2]);
++	}
++	if (argc == 2 && !strcmp(argv[1], "list")) {
++		begin();
++		n = finger_ids(ids, 16);
++		for (i = 0; i < n; i++)
++			printf("%s\n", name_of(ids[i]));
++		if (!n)
++			printf("no fingers\n");
++		sense(S_SLEEP);
++		return 0;
++	}
++	printf("agate-fp [-v] COMMAND\n"
++	       "  test          start the sensor and the recognition\n"
++	       "  enroll NAME   learn a finger\n"
++	       "  verify        is it one of them?\n"
++	       "  list          the names\n"
++	       "  delete NAME   forget one\n"
++	       "-v: say what the program of the sensor does, to stderr\n");
++	return 2;
++}
+diff --git a/tools/agate/arch/root/etc/systemd/system/agate-fingerprint.service b/tools/agate/arch/root/etc/systemd/system/agate-fingerprint.service
+new file mode 100644
+index 000000000..54d48080b
+--- /dev/null
++++ b/tools/agate/arch/root/etc/systemd/system/agate-fingerprint.service
+@@ -0,0 +1,18 @@
++[Unit]
++Description=Unlock the screen with a finger
++# "agate-fp enroll" makes it and starts this service
++ConditionPathExists=/var/lib/agate/fingerprint/fingers
++After=systemd-logind.service
++
++[Service]
++ExecStart=/usr/local/bin/agate-fpd watch
++Restart=on-failure
++RestartSec=5
++UMask=0077
++# the program of the sensor wants to be at the address 0x8000, which is below the limit for others
++CapabilityBoundingSet=CAP_SYS_RAWIO
++NoNewPrivileges=yes
++PrivateNetwork=yes
++ProtectHome=yes
++ProtectSystem=strict
++ReadWritePaths=/var/lib/agate/fingerprint
+-- 
+2.43.0
+

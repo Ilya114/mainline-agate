@@ -13,9 +13,9 @@ whose load addresses and command line LK wants to see.
  tools/agate/agate.arch    |  50 +++++
  tools/agate/charge.c      | 399 ++++++++++++++++++++++++++++++++++++++
  tools/agate/expdb.py      |  36 ++++
- tools/agate/init.c        | 280 ++++++++++++++++++++++++++
- tools/agate/mkboot.py     | 191 ++++++++++++++++++
- 6 files changed, 1052 insertions(+)
+ tools/agate/init.c        | 140 +++++++++++++
+ tools/agate/mkboot.py     | 195 +++++++++++++++++++
+ 6 files changed, 916 insertions(+)
  create mode 100644 tools/agate/agate-battery
  create mode 100644 tools/agate/agate.arch
  create mode 100644 tools/agate/charge.c
@@ -630,10 +630,10 @@ index 000000000..d7de49788
 +    sys.exit(main())
 diff --git a/tools/agate/init.c b/tools/agate/init.c
 new file mode 100644
-index 000000000..4a740801b
+index 000000000..e7da66072
 --- /dev/null
 +++ b/tools/agate/init.c
-@@ -0,0 +1,280 @@
+@@ -0,0 +1,140 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * First userspace of the agate boot image.
@@ -654,8 +654,6 @@ index 000000000..4a740801b
 +#include <linux/i2c.h>
 +#include <linux/i2c-dev.h>
 +#include <linux/reboot.h>
-+#include <asm/termbits.h>
-+#include <asm/ioctls.h>
 +
 +static void put(const char *path, const char *s)
 +{
@@ -731,143 +729,6 @@ index 000000000..4a740801b
 +		execve(go[0], go, env);
 +}
 +
-+/* All of it, also when nobody listens at the other end for a while */
-+static void say_all(int fd, const char *s, int n)
-+{
-+	while (n > 0) {
-+		int k = write(fd, s, n);
-+
-+		if (k > 0) {
-+			s += k;
-+			n -= k;
-+		} else {
-+			usleep(100000);
-+		}
-+	}
-+}
-+
-+static int read_all(int fd, char *buf, int size)
-+{
-+	int k, n = 0;
-+
-+	lseek(fd, 0, SEEK_SET);
-+	while (n < size - 1 && (k = read(fd, buf + n, size - 1 - n)) > 0)
-+		n += k;
-+	buf[n] = 0;
-+	return n;
-+}
-+
-+/* The interrupts that came more than a thousand times in the last second */
-+static void say_storm(int out, int fd, const char *what)
-+{
-+	static char buf[131072];
-+	static unsigned long before[1024];
-+	int pass, line;
-+
-+	for (pass = 0; pass < 2; pass++) {
-+		char *s = buf;
-+
-+		if (pass)
-+			sleep(1);
-+		read_all(fd, buf, sizeof(buf));
-+		for (line = 0; *s && line < 1024; line++) {
-+			char *end = strchr(s, '\n'), *p = strchr(s, ':');
-+			unsigned long sum = 0;
-+			int cpu;
-+
-+			if (end)
-+				*end = 0;
-+			if (p) {
-+				p++;
-+				for (cpu = 0; cpu < 8; cpu++) {
-+					char *q;
-+					unsigned long v;
-+
-+					while (*p == ' ')
-+						p++;
-+					if (*p < '0' || *p > '9')
-+						break;
-+					v = strtoul(p, &q, 10);
-+					sum += v;
-+					p = q;
-+				}
-+				if (pass && sum - before[line] > 1000)
-+					dprintf(out, "<2>AGATE-INIT: %s %.10s %ld in a second: %.90s\n", what,
-+						s, (long)(sum - before[line]), p);
-+				before[line] = sum;
-+			}
-+			if (!end)
-+				break;
-+			s = end + 1;
-+		}
-+	}
-+}
-+
-+/*
-+ * When systemd says nothing for 6 s, show which interrupts do not stop and what everybody waits
-+ * for, and send the messages of the kernel to the USB cable, /dev/ttyACM0 on the computer.
-+ * Everything is opened before: when the storage is what hangs, nothing can be loaded any more.
-+ */
-+static void watch_start(void)
-+{
-+	static char buf[65536];
-+	int log, out, irq, soft, key, i, n, usb;
-+
-+	if (fork())
-+		return;
-+	log = open("/dev/kmsg", O_RDONLY | O_NONBLOCK);
-+	out = open("/dev/kmsg", O_WRONLY);
-+	irq = open("/proc/interrupts", O_RDONLY);
-+	soft = open("/proc/softirqs", O_RDONLY);
-+	key = open("/proc/sysrq-trigger", O_WRONLY);
-+	usb = open("/dev/ttyGS0", O_RDWR | O_NONBLOCK | O_NOCTTY);
-+	sleep(6);
-+	for (i = 0; i < 20000; i++) {
-+		n = read(log, buf, sizeof(buf) - 1);
-+		if (n < 0 && errno == EPIPE)
-+			continue;
-+		if (n <= 0)
-+			break;
-+		buf[n] = 0;
-+		if (strstr(buf, ";systemd[1]: "))
-+			exit(0);
-+	}
-+	dprintf(out, "<2>AGATE-INIT: systemd does not start, this is what waits:\n");
-+	write(key, "w", 1);
-+	for (i = 0; i < 3; i++) {
-+		say_storm(out, irq, "interrupt");
-+		say_storm(out, soft, "softirq");
-+		dprintf(out, "<2>AGATE-INIT: -- %d\n", i);
-+	}
-+	if (usb >= 0) {
-+		struct termios t;
-+
-+		/* no echo, no changed line ends */
-+		if (!ioctl(usb, TCGETS, &t)) {
-+			t.c_iflag = t.c_oflag = t.c_lflag = 0;
-+			ioctl(usb, TCSETS, &t);
-+		}
-+		for (i = 0; ; i++) {
-+			/* twice: what still counts is alive */
-+			if (i % 60 < 2) {
-+				lseek(irq, 0, SEEK_SET);
-+				say_all(usb, "\n== interrupts\n", 15);
-+				while ((n = read(irq, buf, sizeof(buf))) > 0)
-+					say_all(usb, buf, n);
-+			}
-+			if (i % 60 == 2) {
-+				say_all(usb, "\n== messages\n", 13);
-+				lseek(log, 0, SEEK_SET);
-+			}
-+			while ((n = read(log, buf, sizeof(buf))) > 0 || (n < 0 && errno == EPIPE))
-+				if (n > 0)
-+					say_all(usb, buf, n);
-+			sleep(1);
-+		}
-+	}
-+	exit(0);
-+}
-+
 +int main(int argc, char **argv)
 +{
 +	size_t len = argc ? strlen(argv[0]) : 0;
@@ -904,7 +765,6 @@ index 000000000..4a740801b
 +		put("/dev/tty1", "\033[?25h");
 +		put("/dev/kmsg", "<3>AGATE-INIT: no charging screen, starting Arch\n");
 +	}
-+	watch_start();
 +	start_arch();
 +
 +	put("/dev/kmsg", "<2>AGATE-INIT: Arch did not start, fastboot in 20 s\n");
@@ -916,10 +776,10 @@ index 000000000..4a740801b
 +}
 diff --git a/tools/agate/mkboot.py b/tools/agate/mkboot.py
 new file mode 100644
-index 000000000..fc0ca8411
+index 000000000..11e6dd985
 --- /dev/null
 +++ b/tools/agate/mkboot.py
-@@ -0,0 +1,191 @@
+@@ -0,0 +1,195 @@
 +#!/usr/bin/env python3
 +# SPDX-License-Identifier: GPL-2.0-only
 +"""Write an agate boot image: our kernel and ramdisk in the stock container.
@@ -1050,7 +910,7 @@ index 000000000..fc0ca8411
 +              ('sbin/agate-i2cget', 0o120777, b'/init', (0, 0)),
 +              ('sbin/bootloader', 0o120777, b'/init', (0, 0))]
 +    files += [tool('sbin/' + n, 'arch/' + n) for n in (
-+        'agate-wifi-files', 'agate-wireless', 'agate-modem', 'agate-call', 'agate-sleep')]
++        'agate-wifi-files', 'agate-wireless', 'agate-modem', 'agate-call', 'agate-sleep', 'agate-fp')]
 +    # only for a new installation, see mkarch.py
 +    files += [tool('usr/share/agate/install/' + n, 'arch/' + n) for n in (
 +        'agate-firstboot', 'agate-setup', 'agate-phone-setup')]
@@ -1083,6 +943,10 @@ index 000000000..fc0ca8411
 +    if '--keyboard' in argv:
 +        i = argv.index('--keyboard')
 +        base.append(('sbin/fbkeyboard', 0o100755, open(argv[i + 1], 'rb').read(), (0, 0)))
++        del argv[i:i + 2]
++    if '--fingerprint' in argv:
++        i = argv.index('--fingerprint')
++        base.append(('sbin/agate-fpd', 0o100755, open(argv[i + 1], 'rb').read(), (0, 0)))
 +        del argv[i:i + 2]
 +    if '--phosh-touch' in argv:
 +        i = argv.index('--phosh-touch')

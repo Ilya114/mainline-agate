@@ -142,13 +142,21 @@ M=(make "O=$OUT" ARCH=arm64 LLVM=1 "-j${JOBS:-$(nproc)}")
 			-nostdinc -isystem "$(clang -print-resource-dir)/include" \
 			-Itools/include/nolibc -I"$OUT/usr/include" -o "$BUILD/$prog" "tools/agate/$prog.c"
 	done
+	# the program of FPC for the fingerprints has 32 bits, and so has the one that runs it
+	make "O=$BUILD/arm" ARCH=arm LLVM=1 headers
+	clang --target=arm-linux-gnueabi -march=armv8-a -marm -mfpu=neon -mfloat-abi=softfp -fuse-ld=lld \
+		-nostdlib -static -O2 -Wall -ffreestanding -fno-builtin -fno-stack-protector -fno-unwind-tables \
+		-fno-asynchronous-unwind-tables -nostdinc -isystem "$(clang -print-resource-dir)/include" \
+		-Itools/include/nolibc -I"$BUILD/arm/usr/include" -Wl,--image-base=0x10000000 \
+		-o "$BUILD/agate-fpd" tools/agate/arch/agate-fpd.c
 	# loaded into Phosh, see the comment in the file
 	clang --target=aarch64-linux-gnu -fuse-ld=lld -nostdlib -shared -fPIC -Os -Wall -ffreestanding \
 		-fno-stack-protector -Wl,-soname,agate-phosh-touch.so -Wl,-z,lazy -Wl,-z,max-page-size=65536 \
 		-o "$BUILD/agate-phosh-touch.so" tools/agate/arch/phosh-touch.c
 	python3 tools/agate/mkboot.py --selftest "$STOCK"
 	python3 tools/agate/mkboot.py "$STOCK" "$OUT/arch/arm64/boot/Image" "$BUILD/init" "$BOOT.part" \
-		--rootfs "$ROOTFS" --keyboard "$BUILD/fbkeyboard" --phosh-touch "$BUILD/agate-phosh-touch.so"
+		--rootfs "$ROOTFS" --keyboard "$BUILD/fbkeyboard" --phosh-touch "$BUILD/agate-phosh-touch.so" \
+		--fingerprint "$BUILD/agate-fpd"
 	mv "$BOOT.part" "$BOOT"
 } </dev/null 2>&1 | tee "$LOG"
 

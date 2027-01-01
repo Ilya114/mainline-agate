@@ -1,22 +1,22 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
-Date: Thu, 31 Dec 2026 18:45:29 +0200
+Date: Thu, 31 Dec 2026 18:55:43 +0200
 Subject: [PATCH] tools: agate: Wi-Fi, Bluetooth, speaker protection and GPS
 
 The firmware and the calibration are copied from the phone's own partitions, which are only read.
 ---
- tools/agate/arch/agate-wifi-files | 285 ++++++++++++++++++++++++++++++
- tools/agate/arch/agate-wireless   | 164 +++++++++++++++++
- 2 files changed, 449 insertions(+)
+ tools/agate/arch/agate-wifi-files | 309 ++++++++++++++++++++++++++++++
+ tools/agate/arch/agate-wireless   | 164 ++++++++++++++++
+ 2 files changed, 473 insertions(+)
  create mode 100644 tools/agate/arch/agate-wifi-files
  create mode 100755 tools/agate/arch/agate-wireless
 
 diff --git a/tools/agate/arch/agate-wifi-files b/tools/agate/arch/agate-wifi-files
 new file mode 100644
-index 000000000..2b22c555a
+index 000000000..1134a836a
 --- /dev/null
 +++ b/tools/agate/arch/agate-wifi-files
-@@ -0,0 +1,285 @@
+@@ -0,0 +1,309 @@
 +#!/usr/bin/env python3
 +# SPDX-License-Identifier: GPL-2.0-only
 +"""Copy what the Wi-Fi chip and the amplifiers need from the phone's own Android partitions.
@@ -29,6 +29,7 @@ index 000000000..2b22c555a
 +                                      address instead, from nvdata.  Private.
 +  agate-wifi-files --sound            the speaker protection for the amplifiers, from vendor
 +  agate-wifi-files --gps              the program for the GPS processor, from vendor
++  agate-wifi-files --fingerprint      the program that recognises fingers, from vendor
 +"""
 +import glob
 +import hashlib
@@ -259,11 +260,32 @@ index 000000000..2b22c555a
 +    return False
 +
 +
++FINGERPRINT = '/var/lib/agate/fingerprint/fpc.ta'
++
++
++def fingerprint_from_vendor(top):
++    """The FPC one of the two programs for the secure world, see agate-fpd.c"""
++    for path in sorted(glob.glob(top + '/thh/ta/7778c03fc30c4dd0a319ea29643d4d4b.ta')):
++        b = open(path, 'rb').read()
++        print(f'  {len(b):8} {os.path.relpath(path, top)}')
++        if b[:5] != b'\x7fELF\x01' or b'ut_pf_fp_invoke_command' not in b:
++            continue
++        os.makedirs(os.path.dirname(FINGERPRINT), mode=0o700, exist_ok=True)
++        with open(os.open(FINGERPRINT + '.new', os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'wb') as f:
++            f.write(b)
++            os.fsync(f.fileno())
++        os.replace(FINGERPRINT + '.new', FINGERPRINT)
++        print(f'-> {FINGERPRINT}')
++        return True
++    return False
++
++
 +def main():
-+    if sys.argv[1:] not in ([], ['--own-calibration'], ['--sound'], ['--gps']):
++    if sys.argv[1:] not in ([], ['--own-calibration'], ['--sound'], ['--gps'], ['--fingerprint']):
 +        sys.exit(__doc__)
 +    sound = '--sound' in sys.argv
 +    gps = '--gps' in sys.argv
++    fingerprint = '--fingerprint' in sys.argv
 +    dev = partition('super')
 +    done = False
 +    names = ('vendor', 'vendor_a', 'vendor_b') + (('odm', 'odm_a', 'odm_b') if sound else ())
@@ -282,7 +304,8 @@ index 000000000..2b22c555a
 +            try:
 +                with Mounted('/dev/mapper/agate-vendor') as top:
 +                    print(f'{name}, {at >> 11} MiB:')
-+                    done = (gps_from_vendor if gps else sound_from_vendor if sound else from_vendor)(top)
++                    done = (gps_from_vendor if gps else sound_from_vendor if sound else
++                            fingerprint_from_vendor if fingerprint else from_vendor)(top)
 +            except OSError as e:
 +                print(f'{name}: {e}')
 +            finally:
@@ -291,7 +314,8 @@ index 000000000..2b22c555a
 +            if done:
 +                break
 +    if not done:
-+        sys.exit('no ' + ('GPS image' if gps else 'speaker protection' if sound else 'Wi-Fi firmware') +
++        sys.exit('no ' + ('GPS image' if gps else 'speaker protection' if sound else
++                         'program for the fingerprints' if fingerprint else 'Wi-Fi firmware') +
 +                 ' found in vendor')
 +
 +    if '--own-calibration' in sys.argv:

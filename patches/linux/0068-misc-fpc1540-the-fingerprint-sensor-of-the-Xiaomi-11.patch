@@ -6,12 +6,15 @@ Subject: [PATCH] misc: fpc1540: the fingerprint sensor of the Xiaomi 11T
 The driver of the MT6895 port for the Redmi Note 11T Pro, github.com/MT6895-Mainline/linux, branch
 7.2-mt6895-xiaomi-xaga.  Added: the Goodix sensor that some phones have instead is recognised, and the
 sensor is off while nobody has the device open.
+
+The program of FPC that recognises the fingers has 32 bits on this phone, so the ioctls are there for those, too;
+FPC1540_IOC_DUPLEX moves a whole frame as that program describes it.
 ---
  drivers/misc/Kconfig         |    7 +
  drivers/misc/Makefile        |    1 +
- drivers/misc/fpc1540.c       | 1192 ++++++++++++++++++++++++++++++++++
- include/uapi/linux/fpc1540.h |  107 +++
- 4 files changed, 1307 insertions(+)
+ drivers/misc/fpc1540.c       | 1226 ++++++++++++++++++++++++++++++++++
+ include/uapi/linux/fpc1540.h |  121 ++++
+ 4 files changed, 1355 insertions(+)
  create mode 100644 drivers/misc/fpc1540.c
  create mode 100644 include/uapi/linux/fpc1540.h
 
@@ -44,10 +47,10 @@ index 6c980db49..8e4c06cb9 100644
 +obj-$(CONFIG_FPC1540) += fpc1540.o
 diff --git a/drivers/misc/fpc1540.c b/drivers/misc/fpc1540.c
 new file mode 100644
-index 000000000..7d0f4a51d
+index 000000000..dddb5811c
 --- /dev/null
 +++ b/drivers/misc/fpc1540.c
-@@ -0,0 +1,1192 @@
+@@ -0,0 +1,1226 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * FPC1540/FPC15xx fingerprint sensor SPI driver (xaga, MT6895).
@@ -945,12 +948,44 @@ index 000000000..7d0f4a51d
 +	}
 +
 +	case FPC1540_IOC_FINGER_STATE:
-+		return put_user((__u32)f->finger, (__u32 __user *)uarg);
++		/* the line itself: an edge may have come while nobody looked */
++		return put_user((__u32)(f->irq ? gpiod_get_value_cansleep(f->irq) > 0 : f->finger),
++				(__u32 __user *)uarg);
 +
 +	case FPC1540_IOC_GET_RAW:
 +		if (copy_to_user(uarg, f->raw, f->raw_len))
 +			return -EFAULT;
 +		return 0;
++
++	case FPC1540_IOC_DUPLEX: {
++		struct fpc1540_duplex x;
++		struct spi_transfer t = {};
++		u8 *buf, *rx;
++
++		if (copy_from_user(&x, uarg, sizeof(x)))
++			return -EFAULT;
++		if (!x.len || x.len > FPC1540_RAW_MAX || x.pad)
++			return -EINVAL;
++		buf = memdup_user(u64_to_user_ptr(x.buf), x.len);
++		if (IS_ERR(buf))
++			return PTR_ERR(buf);
++		rx = kzalloc(x.len, GFP_KERNEL);
++		if (!rx) {
++			kfree(buf);
++			return -ENOMEM;
++		}
++		t.tx_buf = buf;
++		t.rx_buf = rx;
++		t.len = x.len;
++		mutex_lock(&f->lock);
++		ret = f->powered ? fpc1540_xfer(f, &t, 1) : -ENODEV;
++		mutex_unlock(&f->lock);
++		if (!ret && copy_to_user(u64_to_user_ptr(x.buf), rx, x.len))
++			ret = -EFAULT;
++		kfree_sensitive(rx);
++		kfree(buf);
++		return ret;
++	}
 +
 +	case FPC1540_IOC_RAW_XFER: {
 +		struct fpc1540_raw_xfer x;
@@ -993,6 +1028,8 @@ index 000000000..7d0f4a51d
 +	.read		= fpc1540_read,
 +	.poll		= fpc1540_poll,
 +	.unlocked_ioctl	= fpc1540_ioctl,
++	/* the program of FPC for this phone has 32 bits; the structures are the same */
++	.compat_ioctl	= compat_ptr_ioctl,
 +	.llseek		= noop_llseek,
 +};
 +
@@ -1242,10 +1279,10 @@ index 000000000..7d0f4a51d
 +MODULE_LICENSE("GPL");
 diff --git a/include/uapi/linux/fpc1540.h b/include/uapi/linux/fpc1540.h
 new file mode 100644
-index 000000000..e67820a50
+index 000000000..a1c19cac9
 --- /dev/null
 +++ b/include/uapi/linux/fpc1540.h
-@@ -0,0 +1,107 @@
+@@ -0,0 +1,121 @@
 +/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
 +/*
 + * Userspace API for the FPC1540/FPC15xx fingerprint sensor SPI driver.
@@ -1350,7 +1387,21 @@ index 000000000..e67820a50
 +
 +#define FPC1540_IOC_RAW_XFER		_IOWR(FPC1540_IOC_MAGIC, 0x0a, struct fpc1540_raw_xfer)
 +
-+#define FPC1540_IOC_MAXNR		0x0a
++
++/**
++ * struct fpc1540_duplex - one frame, sending and receiving at the same time
++ * @buf: user pointer: what is sent, and then what was received meanwhile
++ * @len: bytes, at most FPC1540_RAW_MAX
++ * @pad: zero
++ */
++struct fpc1540_duplex {
++	__u64 buf;
++	__u32 len;
++	__u32 pad;
++};
++#define FPC1540_IOC_DUPLEX		_IOWR(FPC1540_IOC_MAGIC, 0x0b, struct fpc1540_duplex)
++
++#define FPC1540_IOC_MAXNR		0x0b
 +
 +#endif /* _UAPI_LINUX_FPC1540_H */
 -- 

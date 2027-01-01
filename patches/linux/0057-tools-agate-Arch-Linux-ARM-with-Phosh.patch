@@ -11,7 +11,7 @@ image says so.  agate-update brings our files into an installed system.
  tools/agate/arch/agate-firstboot              | 134 ++++
  tools/agate/arch/agate-phone-setup            |  28 +
  tools/agate/arch/agate-setup                  |   8 +
- tools/agate/arch/agate-update                 | 139 ++++
+ tools/agate/arch/agate-update                 | 140 ++++
  tools/agate/arch/phosh-touch.c                |  72 ++
  tools/agate/arch/root/etc/dconf/profile/user  |   2 +
  tools/agate/arch/root/etc/greetd/config.toml  |  14 +
@@ -49,7 +49,7 @@ image says so.  agate-update brings our files into an installed system.
  .../alsa/ucm2/conf.d/mt6893_mt6359/HiFi.conf  | 109 +++
  .../conf.d/mt6893_mt6359/mt6893_mt6359.conf   |   8 +
  tools/agate/mkarch.py                         | 712 ++++++++++++++++++
- 41 files changed, 1436 insertions(+)
+ 41 files changed, 1437 insertions(+)
  create mode 100644 tools/agate/arch/agate-firstboot
  create mode 100755 tools/agate/arch/agate-phone-setup
  create mode 100644 tools/agate/arch/agate-setup
@@ -282,10 +282,10 @@ index 000000000..460e1d92b
 +echo "pacman is ready"
 diff --git a/tools/agate/arch/agate-update b/tools/agate/arch/agate-update
 new file mode 100644
-index 000000000..4c65b65c4
+index 000000000..7a09277cc
 --- /dev/null
 +++ b/tools/agate/arch/agate-update
-@@ -0,0 +1,139 @@
+@@ -0,0 +1,140 @@
 +#!/bin/sh
 +# agate-update ROOT VERSION: a new boot image brings its own versions of our tools and
 +# services into Arch.  Runs before Arch starts, once for each image.  Only the files
@@ -336,6 +336,7 @@ index 000000000..4c65b65c4
 +	[ -L "$root/$2/${1##*/}" ] || ln -s "/$1" "$root/$2/" || bad=1
 +}
 +enable etc/systemd/system/agate-sound-files.service etc/systemd/system/multi-user.target.wants
++enable etc/systemd/system/agate-fingerprint.service etc/systemd/system/multi-user.target.wants
 +enable etc/systemd/user/agate-call.service etc/systemd/user/default.target.wants
 +# what older images brought and the kernel or the desktop does by itself now
 +for f in etc/systemd/system/agate-gpu.service etc/systemd/system/multi-user.target.wants/agate-gpu.service \
@@ -575,7 +576,7 @@ index 000000000..74ca06405
 +xwayland=true
 diff --git a/tools/agate/arch/root/etc/profile.d/agate.sh b/tools/agate/arch/root/etc/profile.d/agate.sh
 new file mode 100644
-index 000000000..16b345ae9
+index 000000000..ca96719de
 --- /dev/null
 +++ b/tools/agate/arch/root/etc/profile.d/agate.sh
 @@ -0,0 +1,13 @@
@@ -584,7 +585,7 @@ index 000000000..16b345ae9
 +  Arch Linux ARM on Xiaomi 11T (agate), mainline Linux.
 +
 +  agate-modem   status, phosh     agate-battery   charge, charger, limit
-+  bootloader    into fastboot
++  bootloader    into fastboot     agate-fp        fingerprints
 +
 +  Wi-Fi, BT:    journalctl -u agate-wireless
 +  Modem:        journalctl -u agate-modem -u ModemManager
@@ -1058,7 +1059,7 @@ index 000000000..ac7dc8263
 +}
 diff --git a/tools/agate/mkarch.py b/tools/agate/mkarch.py
 new file mode 100644
-index 000000000..7a8a713c6
+index 000000000..b330e2890
 --- /dev/null
 +++ b/tools/agate/mkarch.py
 @@ -0,0 +1,712 @@
@@ -1128,7 +1129,7 @@ index 000000000..7a8a713c6
 +ENABLE += [(f'multi-user.target.wants/{u}.service', UNITS + u + '.service')
 +           for u in ('sshd', 'NetworkManager')]
 +ENABLE += [(f'multi-user.target.wants/{u}.service', f'/etc/systemd/system/{u}.service')
-+           for u in ('agate-sound-files', 'agate-firstboot', 'agate-wireless', 'agate-setup',
++           for u in ('agate-sound-files', 'agate-fingerprint', 'agate-firstboot', 'agate-wireless', 'agate-setup',
 +                     'agate-phone-setup')]
 +# asks questions; would change the console font; would empty the crash log; wait for a network
 +ENABLE += [(u, '/dev/null') for u in (
