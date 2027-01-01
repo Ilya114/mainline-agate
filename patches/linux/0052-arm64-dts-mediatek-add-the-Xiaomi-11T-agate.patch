@@ -10,6 +10,8 @@ knows is deleted in -unused.dtsi, the camera is in -camera.dtsi.
 - Modem: registers, interrupts, clocks and SIM pins are those of the Reno5 Pro, checked against the
   stock tree.  It does not start by itself.
 - i2c0 runs at 100 kHz: at 400 kHz the charger detector does not answer.
+- Heat: cores and GPU stay at 85 C, the target of the vendor; 105 C switches the phone off.  The
+  "quiet" thermistor stands for the case and slows both down from 45 C on, an estimate.
 - Camera flash: the torch current of the stock tree.  The strobe stays at 50 mA.
 - GPS: gpsdl0 is L1, gpsdl1 is L5, with an amplifier for each band.
 - rotation counts anticlockwise: 270 for the main camera.
@@ -17,8 +19,8 @@ knows is deleted in -unused.dtsi, the camera is in -camera.dtsi.
  arch/arm64/boot/dts/mediatek/Makefile         |    2 +
  .../mediatek/mt6893-xiaomi-agate-camera.dtsi  |  437 +++++
  .../mediatek/mt6893-xiaomi-agate-unused.dtsi  |  212 +++
- .../boot/dts/mediatek/mt6893-xiaomi-agate.dts | 1557 +++++++++++++++++
- 4 files changed, 2208 insertions(+)
+ .../boot/dts/mediatek/mt6893-xiaomi-agate.dts | 1648 +++++++++++++++++
+ 4 files changed, 2299 insertions(+)
  create mode 100644 arch/arm64/boot/dts/mediatek/mt6893-xiaomi-agate-camera.dtsi
  create mode 100644 arch/arm64/boot/dts/mediatek/mt6893-xiaomi-agate-unused.dtsi
  create mode 100644 arch/arm64/boot/dts/mediatek/mt6893-xiaomi-agate.dts
@@ -706,10 +708,10 @@ index 000000000..6ab6cbd23
 +};
 diff --git a/arch/arm64/boot/dts/mediatek/mt6893-xiaomi-agate.dts b/arch/arm64/boot/dts/mediatek/mt6893-xiaomi-agate.dts
 new file mode 100644
-index 000000000..937524791
+index 000000000..4f8a812e2
 --- /dev/null
 +++ b/arch/arm64/boot/dts/mediatek/mt6893-xiaomi-agate.dts
-@@ -0,0 +1,1557 @@
+@@ -0,0 +1,1648 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Xiaomi 11T (agate), MT6893.
@@ -1357,6 +1359,74 @@ index 000000000..937524791
 +
 +};
 +
++/* The slow cores take little, 0.7 W at most, but may stand next to what is hot. */
++&thermal_zones {
++	cpu-little0-thermal {
++		sustainable-power = <300>;
++
++		trips {
++			trip-switch-on { temperature = <72000>; hysteresis = <2000>; type = "passive"; };
++			agate_little0_target: trip-target { temperature = <85000>; hysteresis = <3000>; type = "passive"; phandle = <0x1034>; };
++		};
++
++		cooling-maps {
++			map-cpu {
++				trip = <&agate_little0_target>;
++				cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
++			};
++		};
++	};
++	cpu-little1-thermal {
++		sustainable-power = <300>;
++
++		trips {
++			trip-switch-on { temperature = <72000>; hysteresis = <2000>; type = "passive"; };
++			agate_little1_target: trip-target { temperature = <85000>; hysteresis = <3000>; type = "passive"; phandle = <0x1035>; };
++		};
++
++		cooling-maps {
++			map-cpu {
++				trip = <&agate_little1_target>;
++				cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
++			};
++		};
++	};
++	cpu-little2-thermal {
++		sustainable-power = <300>;
++
++		trips {
++			trip-switch-on { temperature = <72000>; hysteresis = <2000>; type = "passive"; };
++			agate_little2_target: trip-target { temperature = <85000>; hysteresis = <3000>; type = "passive"; phandle = <0x1036>; };
++		};
++
++		cooling-maps {
++			map-cpu {
++				trip = <&agate_little2_target>;
++				cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
++			};
++		};
++	};
++	cpu-little3-thermal {
++		sustainable-power = <300>;
++
++		trips {
++			trip-switch-on { temperature = <72000>; hysteresis = <2000>; type = "passive"; };
++			agate_little3_target: trip-target { temperature = <85000>; hysteresis = <3000>; type = "passive"; phandle = <0x1037>; };
++		};
++
++		cooling-maps {
++			map-cpu {
++				trip = <&agate_little3_target>;
++				cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
++			};
++		};
++	};
++};
++
++/* 117 C: the chip resets itself, as with the vendor kernel, even when nothing runs any more. */
++&lvts_ap { mediatek,toprgu = <&toprgu>; };
++&lvts_mcu { mediatek,toprgu = <&toprgu>; };
++
 +/* Shut down before the chip gets damaged. */
 +&thermal_zones {
 +	cpu-big0-thermal { polling-delay = <100>; polling-delay-passive = <50>; trips { trip-crit { temperature = <105000>; hysteresis = <5000>; type = "critical"; }; }; };
@@ -1885,8 +1955,10 @@ index 000000000..937524791
 +
 +/*
 + * Thermistors on the board: 100 kOhm at 25 C against 100 kOhm to 1.8 V, in millivolts.
-+ * The last value is a shorted one, more than any limit takes for real.  Where they are
-+ * is not known yet, so they limit nothing.
++ * The last value is a shorted one, more than any limit takes for real.  In the vendor
++ * kernel 0 is next to the processor, 1 and 2 at the amplifiers of the modem, 5 at the
++ * screen; they limit nothing.  4 is its "quiet" one, away from what gets hot: the nearest
++ * there is to the heat of the case.
 + */
 +#define AGATE_NTC_TABLE \
 +	(-40000) 1760 (-35000) 1744 (-30000) 1722 (-25000) 1693 (-20000) 1656 \
@@ -1975,10 +2047,31 @@ index 000000000..937524791
 +		polling-delay-passive = <0>;
 +		thermal-sensors = <&agate_ntc3>;
 +	};
-+	board4-thermal {
-+		polling-delay = <0>;
-+		polling-delay-passive = <0>;
++	/*
++	 * The case.  It warms up over minutes, so a look now and then is enough.  Android
++	 * keeps its limits in files of its own; these temperatures are estimates.  The last
++	 * numbers of the cooling devices are the slowest speeds this may ask for, 1162 MHz,
++	 * 1258 MHz and 512 MHz: a hot day must not make the phone useless.
++	 */
++	quiet-thermal {
++		polling-delay = <5000>;
++		polling-delay-passive = <2000>;
 +		thermal-sensors = <&agate_ntc4>;
++		sustainable-power = <2500>;
++
++		trips {
++			trip-switch-on { temperature = <45000>; hysteresis = <1000>; type = "passive"; };
++			agate_quiet_target: trip-target { temperature = <49000>; hysteresis = <1000>; type = "passive"; phandle = <0x1066>; };
++		};
++
++		cooling-maps {
++			map0 {
++				trip = <&agate_quiet_target>;
++				cooling-device = <&cpu4 THERMAL_NO_LIMIT 11>,
++						 <&cpu7 THERMAL_NO_LIMIT 12>,
++						 <&mali THERMAL_NO_LIMIT 6>;
++			};
++		};
 +	};
 +	board5-thermal {
 +		polling-delay = <0>;

@@ -9,13 +9,13 @@ stays on the screen and the phone goes into fastboot.  When the phone was off an
 it shows the battery instead.  mkboot.py puts kernel and ramdisk into the container of the stock image,
 whose load addresses and command line LK wants to see.
 ---
- tools/agate/agate-battery |  51 +++++
- tools/agate/agate.arch    |  37 ++++
+ tools/agate/agate-battery |  55 ++++++
+ tools/agate/agate.arch    |  50 +++++
  tools/agate/charge.c      | 399 ++++++++++++++++++++++++++++++++++++++
  tools/agate/expdb.py      |  36 ++++
  tools/agate/init.c        | 140 +++++++++++++
  tools/agate/mkboot.py     | 191 ++++++++++++++++++
- 6 files changed, 854 insertions(+)
+ 6 files changed, 871 insertions(+)
  create mode 100644 tools/agate/agate-battery
  create mode 100644 tools/agate/agate.arch
  create mode 100644 tools/agate/charge.c
@@ -25,10 +25,10 @@ whose load addresses and command line LK wants to see.
 
 diff --git a/tools/agate/agate-battery b/tools/agate/agate-battery
 new file mode 100644
-index 000000000..ba1194b73
+index 000000000..ad3c5d6a8
 --- /dev/null
 +++ b/tools/agate/agate-battery
-@@ -0,0 +1,51 @@
+@@ -0,0 +1,55 @@
 +#!/bin/sh
 +# Shows the battery and the charger.  Reads only, changes nothing.
 +B=$(ls -d /sys/class/power_supply/bq27z561* 2>/dev/null | head -1)
@@ -41,6 +41,9 @@ index 000000000..ba1194b73
 +	echo "Voltage      $(dec "$(get voltage_now)" 1000000) V"
 +	echo "Current      $(dec "$(get current_now)" 1000000) A"
 +	echo "Temperature  $(dec "$(get temp)" 10) C"
++	for z in /sys/class/thermal/thermal_zone*; do
++		[ "$(cat "$z/type" 2>/dev/null)" != quiet-thermal ] || echo "Case         $(dec "$(cat "$z/temp")" 1000) C"
++	done
 +	mah() { v=$(get "$1"); [ -n "$v" ] && echo $((v / 1000)) || echo "?"; }
 +	echo "Charge       $(mah charge_now) of $(mah charge_full) mAh"
 +	echo "Wear         a full charge was $(mah charge_full_design) mAh when new, now $(mah charge_full)"
@@ -77,18 +80,19 @@ index 000000000..ba1194b73
 +v=$(adc vbusdiv5) i=$(adc ibus)
 +[ -z "$v" ] || [ -z "$i" ] ||
 +	echo "Input        $(dec "$v" 1000000) V, $(dec "$i" 1000000) A, $(awk -v v="$v" -v i="$i" 'BEGIN { printf "%.1f", v * i / 1e12 }') W"
++dmesg 2>/dev/null | grep 'mt6360-chg.*the case' | tail -1 | sed 's/^\[ *[0-9.]*\] */Hot case     /'
 +dmesg 2>/dev/null | grep 'mt6360-chg.*mA' | tail -1 | sed 's/^\[ *[0-9.]*\] */Source       /'
 +echo "Limits       input $((100 + (c3 >> 2) * 50)) mA, battery $((100 + (c7 >> 2) * 100)) mA, $((3900 + (c4 >> 1) * 10)) mV"
 +echo "Raw          4a=$stat 11=$c1 12=$c2 13=$c3 14=$c4 16=$c6 17=$c7 1d=$c13"
 diff --git a/tools/agate/agate.arch b/tools/agate/agate.arch
 new file mode 100644
-index 000000000..1d787eb70
+index 000000000..8bd9e2cd1
 --- /dev/null
 +++ b/tools/agate/agate.arch
-@@ -0,0 +1,37 @@
+@@ -0,0 +1,50 @@
 +#!/bin/sh
-+# Mounts Arch Linux from the userdata partition at /arch.  Runs from init before
-+# anything else.  Exit status 0: init starts it.  Anything else: init goes into
++# Finds Arch Linux by the name of its file system and mounts it at /arch.  Runs from init
++# before anything else.  Exit status 0: init starts it.  Anything else: init goes into
 +# fastboot.  It never formats or repairs anything.
 +say() { echo "$*" > /dev/tty1; echo "<5>AGATE: $*" > /dev/kmsg; }
 +fail() {
@@ -99,24 +103,37 @@ index 000000000..1d787eb70
 +
 +[ "$(date +%Y)" -gt 2050 ] && date -s @BUILD_TIME >/dev/null
 +
-+n=0 dev=
-+while [ -z "$dev" ] && [ $n -lt 50 ]; do
++# The system is where its file system is called agate-root, whatever the partition.  Only large
++# partitions are looked at, 1 GiB or more: the small ones are the phone's own.  Should there
++# be two, a partition called "arch" comes first and userdata, which Android wants, last.
++candidates() {
 +	for p in /sys/class/block/sd*; do
-+		[ "$(sed -n 's/^PARTNAME=//p' "$p/uevent" 2>/dev/null)" = userdata ] && dev=/dev/${p##*/}
-+	done
-+	[ -n "$dev" ] || sleep 0.2
++		name=$(sed -n 's/^PARTNAME=//p' "$p/uevent" 2>/dev/null)
++		[ -n "$name" ] && [ "$(cat "$p/size")" -ge 2097152 ] || continue
++		label=$(dd if="/dev/${p##*/}" bs=1 skip=1144 count=16 2>/dev/null | tr -d '\0')
++		[ "$label" = agate-root ] || continue
++		case $name in arch) n=1 ;; userdata) n=3 ;; *) n=2 ;; esac
++		echo "$n /dev/${p##*/}"
++	done | sort | cut -d' ' -f2
++}
++n=0 all=
++while [ -z "$all" ] && [ $n -lt 50 ]; do
++	[ $n = 0 ] || sleep 0.2
++	all=$(candidates)
 +	n=$((n + 1))
 +done
-+[ -n "$dev" ] || fail "no userdata partition"
-+
-+# the name of the file system, from its superblock
-+label=$(dd if=$dev bs=1 skip=1144 count=10 2>/dev/null | tr -d '\0')
-+[ "$label" = agate-root ] || fail "$dev has no Arch, flash userdata-agate.img"
++[ -n "$all" ] || fail "no file system agate-root, flash userdata-agate.img"
 +
 +mkdir -p /arch
-+# read-only: systemd checks it and then makes it writable
-+mount -t ext4 -o ro $dev /arch || fail "$dev does not mount"
-+[ -x /arch/usr/lib/systemd/systemd ] || fail "no systemd on $dev"
++dev=
++for d in $all; do
++	# read-only: systemd checks it and then makes it writable
++	mount -t ext4 -o ro "$d" /arch || { say "$d does not mount"; continue; }
++	[ -x /arch/usr/lib/systemd/systemd ] && dev=$d && break
++	say "no systemd on $d"
++	umount /arch
++done
++[ -n "$dev" ] || fail "nothing to start on" $all
 +agate-update /arch BUILD_TIME || say "The update of our files failed, starting anyway"
 +say "Starting Arch from $dev, $(cut -d' ' -f1 /proc/uptime) s since power on"
 +for d in dev proc sys; do
@@ -572,7 +589,7 @@ index 000000000..d7de49788
 +    sys.exit(main())
 diff --git a/tools/agate/init.c b/tools/agate/init.c
 new file mode 100644
-index 000000000..84bf5d82f
+index 000000000..e7da66072
 --- /dev/null
 +++ b/tools/agate/init.c
 @@ -0,0 +1,140 @@
@@ -580,8 +597,8 @@ index 000000000..84bf5d82f
 +/*
 + * First userspace of the agate boot image.
 + *
-+ * Mounts the usual filesystems, lets /etc/agate.arch mount Arch Linux from the
-+ * userdata partition and starts it.  If that fails, the reason stays on the screen
++ * Mounts the usual filesystems, lets /etc/agate.arch find and mount Arch Linux
++ * and starts it.  If that fails, the reason stays on the screen
 + * for a while and the phone goes into fastboot, where another image can be flashed.
 + *
 + * When the phone was off and only got a charger, it shows the battery instead, charge.c.

@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
-Date: Thu, 31 Dec 2026 18:45:19 +0200
+Date: Thu, 31 Dec 2026 18:55:35 +0200
 Subject: [PATCH] power: supply: charging of the Xiaomi 11T, up to 18 W
 
 Three parts, with the numbers of the vendor tree for this phone and 18 W as the limit of the whole.
@@ -9,7 +9,8 @@ mt6360_charger: the limits come from the PD contract, the Rp of the cable or the
 and from the temperature of the battery: zones from -10 to 60 C with their currents and voltages,
 floors of the input voltage and the 12 h timer as in the vendor tree.  1 A in sleep, where nobody
 reads the temperature.  The watchdog of the chip brings back the 500 mA default when the kernel
-hangs.  At 68 C of the battery the phone switches off, like Android.  The driver also gives the 5 V
+hangs.  At 68 C of the battery the phone switches off, like Android.  A hot case leaves
+less for charging: 12, 8 and 5 W from 43, 45 and 47 C on, estimates; the pump follows in small steps.  The driver also gives the 5 V
 for USB devices, at most 1.1 A.
 
 xmusb350: the charger detector on D+ and D-, which the T-PHY hands over for the time of the
@@ -24,12 +25,12 @@ after a fault stays off until the cable has been out.  All protections of the ch
  drivers/phy/mediatek/phy-mtk-tphy.c   |  10 +-
  drivers/power/supply/Kconfig          |  14 +
  drivers/power/supply/Makefile         |   2 +
- drivers/power/supply/agate_pump.c     | 931 ++++++++++++++++++++++++++
- drivers/power/supply/mt6360_charger.c | 554 ++++++++++++++-
+ drivers/power/supply/agate_pump.c     | 935 ++++++++++++++++++++++++++
+ drivers/power/supply/mt6360_charger.c | 607 ++++++++++++++++-
  drivers/power/supply/xmusb350.c       | 582 ++++++++++++++++
  include/linux/phy/phy-mtk-bc11.h      |  12 +
- include/linux/power/agate_charge.h    |  23 +
- 8 files changed, 2120 insertions(+), 8 deletions(-)
+ include/linux/power/agate_charge.h    |  26 +
+ 8 files changed, 2180 insertions(+), 8 deletions(-)
  create mode 100644 drivers/power/supply/agate_pump.c
  create mode 100644 drivers/power/supply/xmusb350.c
  create mode 100644 include/linux/phy/phy-mtk-bc11.h
@@ -103,10 +104,10 @@ index c9f393437..1b47319f0 100644
  obj-$(CONFIG_BATTERY_PM8916_BMS_VM)	+= pm8916_bms_vm.o
 diff --git a/drivers/power/supply/agate_pump.c b/drivers/power/supply/agate_pump.c
 new file mode 100644
-index 000000000..c5e1255c9
+index 000000000..0a424bd7d
 --- /dev/null
 +++ b/drivers/power/supply/agate_pump.c
-@@ -0,0 +1,931 @@
+@@ -0,0 +1,935 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * The charge pump of the Xiaomi 11T: LN8000 of Lion Semiconductor.
@@ -216,6 +217,7 @@ index 000000000..c5e1255c9
 +#define IBAT_STOP		4200
 +#define OVER_LIMIT		700	/* over the limit of the current: at once off */
 +#define POWER_MAX_MW		17500	/* the current may be 3 % above what is set: 18 W */
++#define CASE_STEP		50	/* less for a hot case, each time; at once looks like a fault */
 +#define TBAT_MIN		50
 +#define TBAT_MAX		480
 +#define TBAT_HYST		20
@@ -647,7 +649,7 @@ index 000000000..c5e1255c9
 +
 +static void pump_run(struct pump *p)
 +{
-+	int above = p->vin - 2 * p->vbat, limit, ret = 0;
++	int above = p->vin - 2 * p->vbat, limit, hot, ret = 0;
 +	int ibat_max = xmusb350_qc3_watts() >= 27 && p->tbat >= TBAT_COOL ? IBAT_CLASS_B :
 +									    IBAT_CLASS_A;
 +	const char *no = pump_unfit(p);
@@ -701,6 +703,9 @@ index 000000000..c5e1255c9
 +	}
 +
 +	limit = min(p->limit, POWER_MAX_MW * 1000 / max(p->vin, 5000));
++	hot = mt6360_agate_case_mw() * 1000 / max(p->vin, 5000);
++	if (hot < limit)
++		limit = clamp(p->iin_set - CASE_STEP, hot, limit);
 +	ret = ret ?: ln_set_iin(p, limit);
 +	if (!ret && time_after(jiffies, p->stepped + HZ)) {
 +		if (p->iin > limit + 200 || p->ibat > ibat_max || p->vbat > VBAT_FULL ||
@@ -1039,7 +1044,7 @@ index 000000000..c5e1255c9
 +MODULE_DESCRIPTION("Charge pump of the Xiaomi 11T");
 +MODULE_LICENSE("GPL");
 diff --git a/drivers/power/supply/mt6360_charger.c b/drivers/power/supply/mt6360_charger.c
-index b4d462343..6bdb74f16 100644
+index b4d462343..5dc903d11 100644
 --- a/drivers/power/supply/mt6360_charger.c
 +++ b/drivers/power/supply/mt6360_charger.c
 @@ -3,6 +3,7 @@
@@ -1050,7 +1055,7 @@ index b4d462343..6bdb74f16 100644
  #include <linux/devm-helpers.h>
  #include <linux/init.h>
  #include <linux/interrupt.h>
-@@ -11,10 +12,14 @@
+@@ -11,10 +12,15 @@
  #include <linux/module.h>
  #include <linux/of.h>
  #include <linux/platform_device.h>
@@ -1061,11 +1066,12 @@ index b4d462343..6bdb74f16 100644
 +#include <linux/reboot.h>
  #include <linux/regmap.h>
  #include <linux/regulator/driver.h>
++#include <linux/thermal.h>
 +#include <linux/workqueue.h>
  
  #define MT6360_PMU_CHG_CTRL1	0x311
  #define MT6360_PMU_CHG_CTRL2	0x312
-@@ -26,6 +31,8 @@
+@@ -26,6 +32,8 @@
  #define MT6360_PMU_CHG_CTRL8	0x318
  #define MT6360_PMU_CHG_CTRL9	0x319
  #define MT6360_PMU_CHG_CTRL10	0x31A
@@ -1074,7 +1080,7 @@ index b4d462343..6bdb74f16 100644
  #define MT6360_PMU_DEVICE_TYPE	0x322
  #define MT6360_PMU_USB_STATUS1	0x327
  #define MT6360_PMU_CHG_STAT	0x34A
-@@ -40,6 +47,8 @@
+@@ -40,6 +48,8 @@
  /* MT6360_PMU_CHG_CTRL2 */
  #define MT6360_IINLMTSEL_SHFT	(2)
  #define MT6360_IINLMTSEL_MASK	GENMASK(3, 2)
@@ -1083,7 +1089,7 @@ index b4d462343..6bdb74f16 100644
  /* MT6360_PMU_CHG_CTRL3 */
  #define MT6360_IAICR_SHFT	(2)
  #define MT6360_IAICR_MASK	GENMASK(7, 2)
-@@ -63,6 +72,13 @@
+@@ -63,6 +73,13 @@
  #define MT6360_IEOC_MASK	GENMASK(7, 4)
  /* MT6360_PMU_CHG_CTRL10 */
  #define MT6360_OTG_OC_MASK	GENMASK(3, 0)
@@ -1097,7 +1103,7 @@ index b4d462343..6bdb74f16 100644
  /* MT6360_PMU_DEVICE_TYPE */
  #define MT6360_USBCHGEN_MASK	BIT(7)
  /* MT6360_PMU_USB_STATUS1 */
-@@ -122,6 +138,79 @@ static const struct linear_range mt6360_chg_range[MT6360_RANGE_MAX] = {
+@@ -122,6 +139,97 @@ static const struct linear_range mt6360_chg_range[MT6360_RANGE_MAX] = {
  	LINEAR_RANGE_IDX(MT6360_RANGE_IEOC, 100000, 0, 0x0F, 50000),
  };
  
@@ -1174,16 +1180,35 @@ index b4d462343..6bdb74f16 100644
 +	{ 60,	60,	INT_MAX, 0,		AGATE_CV_HOT_UV },
 +};
 +
++/*
++ * The heat of the case, C: from "rise" on, the supply gives no more than "uW", until it is
++ * below "fall".  Android does the same with limits of its own; these are estimates.  Five
++ * watts are left for the phone itself.
++ */
++struct agate_case {
++	int rise;
++	int fall;
++	u32 uW;
++};
++
++static const struct agate_case agate_cases[] = {
++	{ INT_MIN, INT_MIN, AGATE_INPUT_MAX_UW },
++	{ 43,	41,	12000000 },
++	{ 45,	43,	8000000 },
++	{ 47,	45,	5000000 },
++};
++
  struct mt6360_chg_info {
  	struct device *dev;
  	struct regmap *regmap;
-@@ -132,6 +221,18 @@ struct mt6360_chg_info {
+@@ -132,6 +240,19 @@ struct mt6360_chg_info {
  	u32 vinovp;
  	bool pwr_rdy;
  	bool bc12_en;
 +	bool watch_only;
 +	bool policy;
 +	int zone;
++	int hot_case;
 +	int last_stat;
 +	struct agate_source last;
 +	int last_ichg;
@@ -1196,7 +1221,7 @@ index b4d462343..6bdb74f16 100644
  	int psy_usb_type;
  	struct work_struct chrdet_work;
  };
-@@ -154,7 +255,7 @@ enum mt6360_pmu_chg_type {
+@@ -154,7 +275,7 @@ enum mt6360_pmu_chg_type {
  	MT6360_CHG_TYPE_MAX,
  };
  
@@ -1205,7 +1230,7 @@ index b4d462343..6bdb74f16 100644
  					     bool *pwr_rdy)
  {
  	int ret;
-@@ -167,6 +268,24 @@ static int mt6360_get_chrdet_ext_stat(struct mt6360_chg_info *mci,
+@@ -167,6 +288,24 @@ static int mt6360_get_chrdet_ext_stat(struct mt6360_chg_info *mci,
  	return 0;
  }
  
@@ -1230,7 +1255,7 @@ index b4d462343..6bdb74f16 100644
  static int mt6360_charger_get_online(struct mt6360_chg_info *mci,
  				     union power_supply_propval *val)
  {
-@@ -414,7 +533,7 @@ static int mt6360_charger_set_mivr(struct mt6360_chg_info *mci,
+@@ -414,7 +553,7 @@ static int mt6360_charger_set_mivr(struct mt6360_chg_info *mci,
  
  	linear_range_get_selector_within(&mt6360_chg_range[MT6360_RANGE_VMIVR], val->intval, &sel);
  	return regmap_update_bits(mci->regmap,
@@ -1239,7 +1264,7 @@ index b4d462343..6bdb74f16 100644
  				  MT6360_VMIVR_MASK,
  				  sel << MT6360_VMIVR_SHFT);
  }
-@@ -500,6 +619,9 @@ static int mt6360_charger_set_property(struct power_supply *psy,
+@@ -500,6 +639,9 @@ static int mt6360_charger_set_property(struct power_supply *psy,
  	struct mt6360_chg_info *mci = power_supply_get_drvdata(psy);
  	int ret;
  
@@ -1249,7 +1274,7 @@ index b4d462343..6bdb74f16 100644
  	switch (psp) {
  	case POWER_SUPPLY_PROP_ONLINE:
  		ret = mt6360_charger_set_online(mci, val);
-@@ -539,7 +661,7 @@ static int mt6360_charger_property_is_writeable(struct power_supply *psy,
+@@ -539,7 +681,7 @@ static int mt6360_charger_property_is_writeable(struct power_supply *psy,
  	case POWER_SUPPLY_PROP_INPUT_VOLTAGE_LIMIT:
  	case POWER_SUPPLY_PROP_PRECHARGE_CURRENT:
  	case POWER_SUPPLY_PROP_CHARGE_TERM_CURRENT:
@@ -1258,7 +1283,7 @@ index b4d462343..6bdb74f16 100644
  	default:
  		return 0;
  	}
-@@ -570,12 +692,32 @@ static const struct power_supply_desc mt6360_charger_desc = {
+@@ -570,12 +712,32 @@ static const struct power_supply_desc mt6360_charger_desc = {
  	.usb_types		= BIT(POWER_SUPPLY_USB_TYPE_SDP) |
  				  BIT(POWER_SUPPLY_USB_TYPE_CDP) |
  				  BIT(POWER_SUPPLY_USB_TYPE_DCP) |
@@ -1292,7 +1317,7 @@ index b4d462343..6bdb74f16 100644
  	.disable = regulator_disable_regmap,
  	.is_enabled = regulator_is_enabled_regmap,
  	.set_voltage_sel = regulator_set_voltage_sel_regmap,
-@@ -667,6 +809,14 @@ static void mt6360_handle_chrdet_ext_evt(struct mt6360_chg_info *mci)
+@@ -667,6 +829,14 @@ static void mt6360_handle_chrdet_ext_evt(struct mt6360_chg_info *mci)
  	}
  	mci->pwr_rdy = pwr_rdy;
  	dev_dbg(mci->dev, "Received vbus interrupt, pwr_rdy = %d\n", pwr_rdy);
@@ -1307,7 +1332,7 @@ index b4d462343..6bdb74f16 100644
  	if (!pwr_rdy) {
  		mci->psy_usb_type = POWER_SUPPLY_USB_TYPE_UNKNOWN;
  		power_supply_changed(mci->psy);
-@@ -775,6 +925,369 @@ static int mt6360_chg_init_setting(struct mt6360_chg_info *mci)
+@@ -775,6 +945,402 @@ static int mt6360_chg_init_setting(struct mt6360_chg_info *mci)
  	return 0;
  }
  
@@ -1388,6 +1413,28 @@ index b4d462343..6bdb74f16 100644
 +limit:
 +	src->uA = min3((u64)src->uA, (u64)AGATE_INPUT_MAX_UA,
 +		       div_u64(AGATE_INPUT_MAX_UW * 1000000, src->uV));
++}
++
++/* Only ever less: without an answer of the sensor the other limits are all there is. */
++static void agate_case_limit(struct mt6360_chg_info *mci, struct agate_source *src)
++{
++	struct thermal_zone_device *tz = thermal_zone_get_zone_by_name("quiet-thermal");
++	int i = mci->hot_case, temp;
++
++	if (!IS_ERR(tz) && !thermal_zone_get_temp(tz, &temp)) {
++		while (i + 1 < ARRAY_SIZE(agate_cases) && temp >= agate_cases[i + 1].rise * 1000)
++			i++;
++		while (i && temp < agate_cases[i].fall * 1000)
++			i--;
++	} else {
++		temp = 0;
++		i = 0;
++	}
++	if (i != mci->hot_case)
++		dev_info(mci->dev, "the case has %d C: at most %u W\n", temp / 1000,
++			 agate_cases[i].uW / 1000000);
++	WRITE_ONCE(mci->hot_case, i);
++	src->uA = min_t(u64, src->uA, div_u64((u64)agate_cases[i].uW * 1000000, src->uV));
 +}
 +
 +/* The current and the voltage the battery may have at its temperature */
@@ -1492,6 +1539,15 @@ index b4d462343..6bdb74f16 100644
 +}
 +EXPORT_SYMBOL_GPL(mt6360_agate_mode);
 +
++/* What the heat of the case leaves, mW.  Looked up every ten seconds with a supply. */
++int mt6360_agate_case_mw(void)
++{
++	struct mt6360_chg_info *mci = READ_ONCE(agate_mci);
++
++	return agate_cases[mci ? READ_ONCE(mci->hot_case) : 0].uW / 1000;
++}
++EXPORT_SYMBOL_GPL(mt6360_agate_case_mw);
++
 +static void agate_policy_work(struct work_struct *work)
 +{
 +	struct mt6360_chg_info *mci = container_of(work, struct mt6360_chg_info,
@@ -1517,10 +1573,12 @@ index b4d462343..6bdb74f16 100644
 +			dev_info(mci->dev, "no supply\n");
 +		memset(&mci->last, 0, sizeof(mci->last));
 +		mci->psy_usb_type = POWER_SUPPLY_USB_TYPE_UNKNOWN;
++		WRITE_ONCE(mci->hot_case, 0);
 +		return;
 +	}
 +
 +	agate_get_source(mci, &src);
++	agate_case_limit(mci, &src);
 +	ichg = min(src.ichg, agate_battery_limit(mci, &temp, &cv));
 +	/* a weak supply is loaded until it falls to this voltage and no further */
 +	switch (READ_ONCE(mci->mode)) {
@@ -1677,7 +1735,7 @@ index b4d462343..6bdb74f16 100644
  static int mt6360_charger_probe(struct platform_device *pdev)
  {
  	struct mt6360_chg_info *mci;
-@@ -802,9 +1315,18 @@ static int mt6360_charger_probe(struct platform_device *pdev)
+@@ -802,9 +1368,18 @@ static int mt6360_charger_probe(struct platform_device *pdev)
  	if (!mci->regmap)
  		return dev_err_probe(&pdev->dev, -ENODEV, "Failed to get parent regmap\n");
  
@@ -1699,7 +1757,7 @@ index b4d462343..6bdb74f16 100644
  
  	memcpy(&mci->psy_desc, &mt6360_charger_desc, sizeof(mci->psy_desc));
  	mci->psy_desc.name = dev_name(&pdev->dev);
-@@ -821,13 +1343,29 @@ static int mt6360_charger_probe(struct platform_device *pdev)
+@@ -821,13 +1396,29 @@ static int mt6360_charger_probe(struct platform_device *pdev)
  	if (ret)
  		return dev_err_probe(&pdev->dev, ret, "Failed to register irqs\n");
  
@@ -1729,7 +1787,7 @@ index b4d462343..6bdb74f16 100644
  	schedule_work(&mci->chrdet_work);
  
  	return 0;
-@@ -849,8 +1387,10 @@ static struct platform_driver mt6360_charger_driver = {
+@@ -849,8 +1440,10 @@ static struct platform_driver mt6360_charger_driver = {
  	.driver = {
  		.name = "mt6360-chg",
  		.of_match_table = mt6360_charger_of_id,
@@ -2348,10 +2406,10 @@ index 000000000..bf26ab169
 +#endif
 diff --git a/include/linux/power/agate_charge.h b/include/linux/power/agate_charge.h
 new file mode 100644
-index 000000000..cacdcd83b
+index 000000000..eed8606e8
 --- /dev/null
 +++ b/include/linux/power/agate_charge.h
-@@ -0,0 +1,23 @@
+@@ -0,0 +1,26 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/* What the parts of the charging circuit of the Xiaomi 11T ask of each other. */
 +#ifndef _LINUX_POWER_AGATE_CHARGE_H
@@ -2367,6 +2425,9 @@ index 000000000..cacdcd83b
 +int mt6360_agate_mode(enum agate_charger_mode mode);
 +/* the same for when there is no time, for example on the way to a shutdown */
 +void mt6360_agate_mode_later(enum agate_charger_mode mode);
++
++/* mt6360_charger: what the supply may give while the case is hot, in milliwatts */
++int mt6360_agate_case_mw(void);
 +
 +/* xmusb350: the power class of a Quick Charge 3 supply in watts, 0 without one */
 +int xmusb350_qc3_watts(void);
