@@ -43,15 +43,13 @@
 
 ## Installation
 
->
-> [!WARNING]  
-> All your data will be erased! Back up now if needed.
->
-> Do not run the same command twice.
+> [!WARNING]
+> All your data, including Android's, will be erased! Back up now, and keep copies of `boot_a`, `nvdata`, `nvcfg`, `protect1` and `protect2`: they hold your IMEI and calibration.
 
+The bootloader must be unlocked, and slot A must be active (`fastboot getvar current-slot`).
 ### Clone this repo:
 
-`git clone github.com/Ilya114/mainline-agate -b 7.3.4-mt6893-xiaomi-agate --depth=1`
+`git clone https://github.com/Ilya114/mainline-agate -b 7.3.4-mt6893-xiaomi-agate --depth=1`
 
 ### Enter the cloned repo and build kernel
 
@@ -65,7 +63,7 @@ By default, without `--with-panvk`, the rootfs builts without PanVK, only with P
 
 ### Flash the rootfs and the kernel
 
-`fastboot flash userdata build/userdata-agate.img && fastboot flash build/boot-agate.img`
+`fastboot flash userdata build/userdata-agate.img && fastboot flash boot_a build/boot-agate.img`
 
 ### Reboot to the system (first boot will take a while because scripts will copy firmware files to bring up the modem, WiFi/BT etc.
 
