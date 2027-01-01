@@ -5,16 +5,16 @@ Subject: [PATCH] misc: fpc1540: the fingerprint sensor of the Xiaomi 11T
 
 The driver of the MT6895 port for the Redmi Note 11T Pro, github.com/MT6895-Mainline/linux, branch
 7.2-mt6895-xiaomi-xaga.  Added: the Goodix sensor that some phones have instead is recognised, and the
-sensor is off while nobody has the device open.
+sensor is off while nobody has the device open.  A finger may end the sleep (power/wakeup).
 
 The program of FPC that recognises the fingers has 32 bits on this phone, so the ioctls are there for those, too;
 FPC1540_IOC_DUPLEX moves a whole frame as that program describes it.
 ---
  drivers/misc/Kconfig         |    7 +
  drivers/misc/Makefile        |    1 +
- drivers/misc/fpc1540.c       | 1226 ++++++++++++++++++++++++++++++++++
+ drivers/misc/fpc1540.c       | 1259 ++++++++++++++++++++++++++++++++++
  include/uapi/linux/fpc1540.h |  121 ++++
- 4 files changed, 1355 insertions(+)
+ 4 files changed, 1388 insertions(+)
  create mode 100644 drivers/misc/fpc1540.c
  create mode 100644 include/uapi/linux/fpc1540.h
 
@@ -47,10 +47,10 @@ index 6c980db49..8e4c06cb9 100644
 +obj-$(CONFIG_FPC1540) += fpc1540.o
 diff --git a/drivers/misc/fpc1540.c b/drivers/misc/fpc1540.c
 new file mode 100644
-index 000000000..dddb5811c
+index 000000000..5e96b0a0c
 --- /dev/null
 +++ b/drivers/misc/fpc1540.c
-@@ -0,0 +1,1226 @@
+@@ -0,0 +1,1259 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * FPC1540/FPC15xx fingerprint sensor SPI driver (xaga, MT6895).
@@ -93,6 +93,8 @@ index 000000000..dddb5811c
 +#include <linux/module.h>
 +#include <linux/mutex.h>
 +#include <linux/of.h>
++#include <linux/pm.h>
++#include <linux/pm_wakeup.h>
 +#include <linux/poll.h>
 +#include <linux/regulator/consumer.h>
 +#include <linux/slab.h>
@@ -153,6 +155,7 @@ index 000000000..dddb5811c
 +	struct mutex		lock;		/* serializes SPI and ioctls */
 +	wait_queue_head_t	finger_wq;
 +	int			irq_num;
++	bool			wake_armed;
 +	volatile int		finger;
 +
 +	u16			hwid;
@@ -298,6 +301,9 @@ index 000000000..dddb5811c
 +	f->finger = state;
 +	sysfs_notify(&f->dev->kobj, NULL, "finger");
 +	wake_up_interruptible_all(&f->finger_wq);
++	/* ends a sleep that has just begun, and is counted in power/wakeup_active_count */
++	if (state)
++		pm_wakeup_dev_event(f->dev, 0, true);
 +}
 +
 +static int fpc1540_poll_irq(struct fpc1540 *f, u8 mask, unsigned int timeout_ms)
@@ -949,8 +955,9 @@ index 000000000..dddb5811c
 +
 +	case FPC1540_IOC_FINGER_STATE:
 +		/* the line itself: an edge may have come while nobody looked */
-+		return put_user((__u32)(f->irq ? gpiod_get_value_cansleep(f->irq) > 0 : f->finger),
-+				(__u32 __user *)uarg);
++		if (f->irq)
++			fpc1540_note_finger(f, gpiod_get_value_cansleep(f->irq) > 0);
++		return put_user((__u32)f->finger, (__u32 __user *)uarg);
 +
 +	case FPC1540_IOC_GET_RAW:
 +		if (copy_to_user(uarg, f->raw, f->raw_len))
@@ -1234,6 +1241,9 @@ index 000000000..dddb5811c
 +		dev_warn(f->dev, "no finger-detect IRQ: %d\n", ret);
 +		f->irq_num = 0;
 +	}
++	/* may a finger end the sleep?  Off until somebody writes to power/wakeup */
++	if (f->irq_num)
++		device_set_wakeup_capable(f->dev, true);
 +
 +	dev_info(f->dev, "%s hwid=0x%04x, /dev/%s ready\n",
 +		 f->goodix ? "Goodix" : "FPC", f->hwid, FPC1540_DRV_NAME);
@@ -1263,8 +1273,31 @@ index 000000000..dddb5811c
 +};
 +MODULE_DEVICE_TABLE(spi, fpc1540_id);
 +
++/* The sensor keeps its power while the device is open, and calls if it was told to wait for a finger */
++static int fpc1540_suspend(struct device *dev)
++{
++	struct fpc1540 *f = dev_get_drvdata(dev);
++
++	f->wake_armed = f->powered && f->irq_num && device_may_wakeup(dev) &&
++			!enable_irq_wake(f->irq_num);
++	return 0;
++}
++
++static int fpc1540_resume(struct device *dev)
++{
++	struct fpc1540 *f = dev_get_drvdata(dev);
++
++	if (f->wake_armed)
++		disable_irq_wake(f->irq_num);
++	f->wake_armed = false;
++	return 0;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(fpc1540_pm, fpc1540_suspend, fpc1540_resume);
++
 +static struct spi_driver fpc1540_driver = {
 +	.driver = {
++		.pm = pm_sleep_ptr(&fpc1540_pm),
 +		.name = FPC1540_DRV_NAME,
 +		.of_match_table = fpc1540_of_match,
 +	},

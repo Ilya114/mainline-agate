@@ -5,25 +5,29 @@ Subject: [PATCH] tools: agate: unlock the screen with a finger
 
 agate-fpd runs the program of FPC from the vendor partition as a part of itself, without the secure world;
 agate-fp enrolls and deletes fingers.  The PIN is needed first after each start, after five wrong fingers
-and after three days.
+and after three days.  It works with the screen off and in sleep, too; agate-sleep goes on sleeping
+after a strange finger.
 ---
- tools/agate/arch/agate-fp                     |   14 +
- tools/agate/arch/agate-fpd.c                  | 1300 +++++++++++++++++
- .../systemd/system/agate-fingerprint.service  |   18 +
- 3 files changed, 1332 insertions(+)
+ tools/agate/arch/agate-fp                     |   27 +
+ tools/agate/arch/agate-fpd.c                  | 1524 +++++++++++++++++
+ .../systemd/system/agate-fingerprint.service  |   20 +
+ .../udev/rules.d/74-agate-fingerprint.rules   |    2 +
+ 4 files changed, 1573 insertions(+)
  create mode 100644 tools/agate/arch/agate-fp
  create mode 100644 tools/agate/arch/agate-fpd.c
  create mode 100644 tools/agate/arch/root/etc/systemd/system/agate-fingerprint.service
+ create mode 100644 tools/agate/arch/root/etc/udev/rules.d/74-agate-fingerprint.rules
 
 diff --git a/tools/agate/arch/agate-fp b/tools/agate/arch/agate-fp
 new file mode 100644
-index 000000000..da24333dd
+index 000000000..d5186f553
 --- /dev/null
 +++ b/tools/agate/arch/agate-fp
-@@ -0,0 +1,14 @@
+@@ -0,0 +1,27 @@
 +#!/bin/sh
 +# SPDX-License-Identifier: GPL-2.0-only
 +# agate-fp: fingerprints to unlock the screen.  agate-fp enroll NAME | verify | list | delete NAME | test
++# asleep on | off: may a finger wake the phone up from sleep?
 +# The work is done by agate-fpd; this stops the service for that time, as the sensor is there only once.
 +[ "$(id -u)" = 0 ] || exec sudo "$0" "$@"
 +D=/var/lib/agate/fingerprint
@@ -31,16 +35,28 @@ index 000000000..da24333dd
 +umask 077
 +mkdir -p "$D" && chmod 700 "$D"
 +[ -s "$D/fpc.ta" ] || agate-wifi-files --fingerprint || exit 1
++if [ "$1" = asleep ]; then
++	case "$2" in
++	on) rm -f "$D/no-sleep" ;;
++	off) : > "$D/no-sleep" ;;
++	"") ;;
++	*) echo "agate-fp asleep [on | off]" >&2; exit 2 ;;
++	esac
++	[ -z "$2" ] || systemctl try-restart $S
++	[ -e "$D/no-sleep" ] && echo "a finger does not wake the phone up" || echo "a finger wakes the phone up"
++	[ -z "$2" ] || echo "now unlock once with the PIN"
++	exit
++fi
 +trap : INT
 +trap '[ ! -s "$D/fingers" ] || systemctl --no-block start $S' EXIT
 +systemctl stop $S 2>/dev/null
 +agate-fpd "$@"
 diff --git a/tools/agate/arch/agate-fpd.c b/tools/agate/arch/agate-fpd.c
 new file mode 100644
-index 000000000..89286b128
+index 000000000..cb373c10b
 --- /dev/null
 +++ b/tools/agate/arch/agate-fpd.c
-@@ -0,0 +1,1300 @@
+@@ -0,0 +1,1524 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * agate-fpd: the fingerprint sensor of the Xiaomi 11T, FPC1542SA.  Called by agate-fp and, to unlock
@@ -64,6 +80,12 @@ index 000000000..89286b128
 +#include "nolibc.h"
 +#include <linux/elf.h>
 +#include <linux/ioctl.h>
++/* the time in struct input_event has 32 bits for the kernel, but not in nolibc */
++#define __USE_TIME_BITS64
++#include <linux/uinput.h>
++#include <poll.h>
++
++_Static_assert(sizeof(struct input_event) == 16, "the kernel reads and writes 16 bytes");
 +#include <sys/wait.h>
 +
 +#define PLACE		"/var/lib/agate/fingerprint"
@@ -767,16 +789,45 @@ index 000000000..89286b128
 +
 +/* While the screen is locked, somebody else may end the waiting, see watch() */
 +static int (*still_wanted)(void);
++static int dark;		/* the screen is off */
++
++/*
++ * For agate-sleep: "SETTLED TIMES UNLOCKED".  Settled: the sensor waits for a finger, or is off, so the
++ * phone may sleep; how many times it has come to that; how many fingers have unlocked the screen.
++ */
++#define STATE	"/run/agate-fingerprint/state"
++static int watching, unlocked;
++static void write_file(const char *path, const char *buf, int len);
++
++static void settle(int now)
++{
++	static int was = -1, times;
++	char s[40];
++
++	/* each new waiting counts, but being off only once */
++	if (!watching || (was == now && now == 2))
++		return;
++	was = now;
++	times += !!now;
++	write_file(STATE, s, ta_sprintf(s, "%d %d %d\n", !!now, times, unlocked));
++}
 +
 +/* Until the sensor calls; 0 when it does not */
 +static int wait_call(unsigned int ms)
 +{
 +	unsigned int end = now_ms() + ms;
 +
++	struct pollfd p = { .fd = sensor, .events = POLLIN };
++	int left;
++
 +	while (!finger_level()) {
-+		if ((int)(now_ms() - end) >= 0 || (still_wanted && !still_wanted()))
++		left = end - now_ms();
++		if (left <= 0 || (still_wanted && !still_wanted()))
 +			return 0;
-+		usleep(4000);
++		/* the interrupt ends it */
++		if (left > (dark ? 1000 : 50))
++			left = dark ? 1000 : 50;
++		poll(&p, 1, left);
 +	}
 +	return 1;
 +}
@@ -801,8 +852,10 @@ index 000000000..89286b128
 +
 +	while ((left = end - now_ms()) > 0 && !(still_wanted && !still_wanted())) {
 +		need(sense(S_WAIT_DOWN), "waiting for a finger");
++		settle(1);
 +		if (!wait_call(left))
 +			break;
++		settle(0);
 +		ta_memset(msg, 0, 0x70);
 +		msg[2] = 1;		/* make sure that the finger lies still */
 +		ret = command(SENSOR, S_CAPTURE);
@@ -813,21 +866,24 @@ index 000000000..89286b128
 +			usleep(20000);
 +		}
 +	}
++	settle(0);
 +	sense(S_SLEEP);
 +	return 1;
 +}
 +
-+static void wait_lifted(void)
++/* 1 when there is no finger any more */
++static int wait_lifted(void)
 +{
 +	unsigned int end = now_ms() + 15000;
 +
 +	while ((int)(end - now_ms()) > 0 && !(still_wanted && !still_wanted())) {
 +		if (sense(S_WAIT_UP) < 0)
-+			return;
++			return 0;
 +		wait_call(1000);
 +		if (sense(S_LOST))
-+			return;
++			return 1;
 +	}
++	return 0;
 +}
 +
 +/* ---- the fingers ---- */
@@ -1091,12 +1147,17 @@ index 000000000..89286b128
 +/* ---- the locked screen ---- */
 +
 +/*
-+ * With the screen on and locked, a finger on the sensor unlocks it, as if the PIN had been given.  As in
-+ * Android the PIN is needed the first time after the start, after five wrong fingers, and after three days.
-+ * With the screen off the sensor sleeps: nothing happens in a pocket.
++ * With the screen locked, a finger on the sensor unlocks it, as if the PIN had been given, and switches it
++ * on.  As in Android the PIN is needed the first time after the start, after five wrong fingers, and after
++ * three days; until then the sensor sleeps.
++ *
++ * It works in the sleep of the phone, too: the sensor waits by itself and its interrupt ends the sleep.
++ * agate-sleep goes on sleeping if it was nobody we know.  "agate-fp asleep off" makes the file NO_SLEEP,
++ * then a finger does not wake the phone up.
 + */
 +#define WRONG_MAX	5
 +#define PIN_DAYS	3
++#define NO_SLEEP	PLACE "/no-sleep"
 +
 +static char session[32];
 +
@@ -1205,6 +1266,9 @@ index 000000000..89286b128
 +	static int on = 1, shut = 1;
 +	unsigned int t = now_ms();
 +
++	/* in the dark only the screen can change something; the lock is looked at again afterwards */
++	if (dark)
++		return !screen_on();
 +	if (t - screen >= 100) {
 +		screen = t;
 +		on = screen_on();
@@ -1221,23 +1285,174 @@ index 000000000..89286b128
 +	return 0;
 +}
 +
++/*
++ * The screen is switched on by the desktop, which wants to see a key.  This one is not on any keyboard.
++ */
++static int keyboard = -1, power_key = -1;
++
++static void make_keyboard(void)
++{
++	struct uinput_setup u = { .id.bustype = BUS_VIRTUAL };
++
++	keyboard = open("/dev/uinput", O_WRONLY);
++	ta_strncpy(u.name, "agate-fingerprint", sizeof(u.name));
++	if (keyboard < 0 || ioctl(keyboard, UI_SET_EVBIT, EV_KEY) || ioctl(keyboard, UI_SET_KEYBIT, KEY_WAKEUP) ||
++	    ioctl(keyboard, UI_SET_KEYBIT, KEY_POWER) || ioctl(keyboard, UI_DEV_SETUP, &u) ||
++	    ioctl(keyboard, UI_DEV_CREATE, 0))
++		die("/dev/uinput: error %d", errno);
++}
++
++static void press(int key)
++{
++	struct input_event e[2];
++	int down;
++
++	for (down = 1; down >= 0; down--) {
++		ta_memset(e, 0, sizeof(e));
++		e[0].type = EV_KEY;
++		e[0].code = key;
++		e[0].value = down;
++		e[1].type = EV_SYN;
++		if (write(keyboard, e, sizeof(e)) != sizeof(e))
++			printf("no key: error %d\n", errno);
++		usleep(30000);
++	}
++}
++
++/* The real one.  Called before make_keyboard(), so ours is not found */
++static void find_power_key(void)
++{
++	unsigned char bits[KEY_MAX / 8 + 1];
++	char path[32];
++	int i, fd;
++
++	for (i = 0; i < 32 && power_key < 0; i++) {
++		ta_sprintf(path, "/dev/input/event%d", i);
++		fd = open(path, O_RDONLY | O_NONBLOCK);
++		if (fd < 0)
++			continue;
++		ta_memset(bits, 0, sizeof(bits));
++		if (ioctl(fd, EVIOCGBIT(EV_KEY, sizeof(bits)), bits) > 0 && bits[KEY_POWER / 8] >> KEY_POWER % 8 & 1)
++			power_key = fd;
++		else
++			close(fd);
++	}
++}
++
++/* Pressed since the last time? */
++static int power_pressed(void)
++{
++	struct input_event e;
++	int yes = 0;
++
++	while (power_key >= 0 && read(power_key, &e, sizeof(e)) == sizeof(e))
++		yes |= e.type == EV_KEY && e.code == KEY_POWER && e.value == 1;
++	return yes;
++}
++
++/* Until the screen is on */
++static int lit(unsigned int ms)
++{
++	unsigned int end = now_ms() + ms;
++
++	while (!screen_on()) {
++		if ((int)(now_ms() - end) >= 0)
++			return 0;
++		usleep(30000);
++	}
++	return 1;
++}
++
++/*
++ * The sensor is in the power key.  Who presses it, as always, touches it first: then the desktop switches
++ * the screen on by itself, and a second switching would be one too many.
++ */
++static void light(unsigned int touched)
++{
++	int pressed = 0;
++
++	while (!(pressed = power_pressed()) && !screen_on() && now_ms() - touched < 350)
++		usleep(20000);
++	if (pressed && lit(1500))
++		return;
++	if (!screen_on()) {
++		press(KEY_WAKEUP);
++		if (!lit(2500)) {
++			printf("the desktop does not know the wake-up key, now the power key\n");
++			press(KEY_POWER);
++			if (!lit(1500)) {
++				printf("the screen stays off\n");
++				return;
++			}
++		}
++	}
++	/* pressed late, and so off again? */
++	for (touched = now_ms(); now_ms() - touched < 700; usleep(50000))
++		if (power_pressed() && !pressed++) {
++			usleep(400000);
++			if (!screen_on()) {
++				press(KEY_WAKEUP);
++				lit(1200);
++			}
++		}
++}
++
++static int unlock(void)
++{
++	return locked() == 1 && loginctl("unlock-session", NULL, 0) >= 0;
++}
++
++/* May a finger end the sleep of the phone? */
++static void wake_from_sleep(void)
++{
++	static const char path[] = "/sys/bus/spi/drivers/fpc1540";
++	const char *what = access(NO_SLEEP, F_OK) ? "enabled" : "disabled";
++	struct dirent de, *d;
++	DIR *dir = opendir(path);
++	char file[128];
++	int fd, done = 0;
++
++	while (dir && !readdir_r(dir, &de, &d) && d) {
++		if (memcmp(d->d_name, "spi", 3))
++			continue;
++		ta_sprintf(file, "%s/%.40s/power/wakeup", path, d->d_name);
++		fd = open(file, O_WRONLY);
++		if (fd < 0)
++			continue;
++		done = write(fd, what, ta_strlen(what)) > 0;
++		close(fd);
++	}
++	if (dir)
++		closedir(dir);
++	printf("waking up from sleep: %s\n", done ? what : "not possible");
++}
++
 +static void watch(void)
 +{
-+	unsigned int ids[16], pin = 0, id;
-+	int may = 0, wrong = 0, ours = 0, state, ret;
++	unsigned int ids[16], pin = 0, id, touched;
++	int may = 0, wrong = 0, ours = 0, lifted = 0, state, ret;
 +
 +	if (!finger_ids(ids, 16))
 +		die("no finger is stored: agate-fp enroll NAME");
 +	sense(S_SLEEP);
++	wake_from_sleep();
++	find_power_key();
++	make_keyboard();
++	watching = 1;
 +	printf("ready; the PIN first\n");
 +	for (;;) {
-+		if (!screen_on()) {
++		dark = !screen_on();
++		if (!dark)
++			lifted = 0;
++		if (dark && (!may || wrong >= WRONG_MAX || boot_seconds() - pin > PIN_DAYS * 86400)) {
++			settle(2);
 +			usleep(200000);
 +			continue;
 +		}
 +		state = locked();
 +		if (state < 0) {
 +			may = 0;
++			settle(2);
 +			sleep(2);
 +			continue;
 +		}
@@ -1249,40 +1464,64 @@ index 000000000..89286b128
 +				may = 1;
 +			}
 +			wrong = 0;
-+			for (ret = 0; ret < 10 && screen_on(); ret++)
++			/* before a sleep the desktop locks: agate-sleep waits a moment for that */
++			settle(0);
++			usleep(dark ? 800000 : 200000);
++			for (ret = 0; ret < 9 && screen_on(); ret++)
 +				usleep(200000);
 +			continue;
 +		}
 +		ours = 0;
 +		if (!may || wrong >= WRONG_MAX || boot_seconds() - pin > PIN_DAYS * 86400) {
++			settle(2);
 +			sleep(1);
 +			continue;
 +		}
 +
 +		still_wanted = listening;
-+		if (!capture(60000)) {
++		/* the finger that has just switched the screen off is no wish to switch it on */
++		if (dark && !lifted) {
++			settle(0);
++			lifted = wait_lifted();
++			still_wanted = NULL;
++			if (!lifted)
++				usleep(200000);
++			continue;
++		}
++		power_pressed();
++		if (!capture(dark ? 3600000 : 60000)) {
++			touched = now_ms();
++			dark = !screen_on();
 +			ret = simple(BIO, B_IDENTIFY, 0);
 +			id = msg[2];
 +			if (ret >= 0 && id) {
 +				ret = simple(BIO, B_UPDATE, 0);
-+				if (locked() == 1 && loginctl("unlock-session", NULL, 0) >= 0) {
++				still_wanted = NULL;
++				if (unlock()) {
 +					ours = 1;
 +					wrong = 0;
-+					printf("unlocked\n");
++					printf("unlocked%s\n", dark ? " in the dark" : "");
++					/* agate-sleep ends the sleep when it sees this */
++					unlocked++;
++					settle(0);
++					if (dark)
++						light(touched);
 +				}
 +				/* it has learned from this picture */
 +				if (!ret && msg[2])
 +					store();
-+				still_wanted = NULL;
 +				sense(S_SLEEP);
 +				/* until the desktop has done it */
 +				usleep(500000);
++				/* switching the screen on may have locked it again */
++				if (dark && ours && screen_on() && unlock())
++					printf("unlocked once more\n");
 +				continue;
 +			}
 +			simple(BIO, B_UPDATE, 0);
 +			if (!ret && ++wrong == WRONG_MAX)
 +				printf("%d wrong fingers, now only the PIN\n", wrong);
-+			wait_lifted();
++			lifted = wait_lifted();
 +			if (wrong >= WRONG_MAX)
 +				sense(S_SLEEP);
 +		}
@@ -1338,15 +1577,16 @@ index 000000000..89286b128
 +	       "  verify        is it one of them?\n"
 +	       "  list          the names\n"
 +	       "  delete NAME   forget one\n"
++	       "  asleep on|off a finger may wake the phone up from sleep\n"
 +	       "-v: say what the program of the sensor does, to stderr\n");
 +	return 2;
 +}
 diff --git a/tools/agate/arch/root/etc/systemd/system/agate-fingerprint.service b/tools/agate/arch/root/etc/systemd/system/agate-fingerprint.service
 new file mode 100644
-index 000000000..54d48080b
+index 000000000..45a704c6e
 --- /dev/null
 +++ b/tools/agate/arch/root/etc/systemd/system/agate-fingerprint.service
-@@ -0,0 +1,18 @@
+@@ -0,0 +1,20 @@
 +[Unit]
 +Description=Unlock the screen with a finger
 +# "agate-fp enroll" makes it and starts this service
@@ -1358,6 +1598,8 @@ index 000000000..54d48080b
 +Restart=on-failure
 +RestartSec=5
 +UMask=0077
++# what agate-sleep wants to know
++RuntimeDirectory=agate-fingerprint
 +# the program of the sensor wants to be at the address 0x8000, which is below the limit for others
 +CapabilityBoundingSet=CAP_SYS_RAWIO
 +NoNewPrivileges=yes
@@ -1365,6 +1607,14 @@ index 000000000..54d48080b
 +ProtectHome=yes
 +ProtectSystem=strict
 +ReadWritePaths=/var/lib/agate/fingerprint
+diff --git a/tools/agate/arch/root/etc/udev/rules.d/74-agate-fingerprint.rules b/tools/agate/arch/root/etc/udev/rules.d/74-agate-fingerprint.rules
+new file mode 100644
+index 000000000..b0e6e2321
+--- /dev/null
++++ b/tools/agate/arch/root/etc/udev/rules.d/74-agate-fingerprint.rules
+@@ -0,0 +1,2 @@
++# the key with which agate-fpd switches the screen on: one that may do so
++SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="agate-fingerprint", ENV{GM_WAKEUP_KEY_DEFAULT}="1"
 -- 
 2.43.0
 

@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
-Date: Thu, 31 Dec 2026 18:45:30 +0200
+Date: Thu, 31 Dec 2026 18:55:44 +0200
 Subject: [PATCH] tools: agate: calls and sleep
 
 agate-call takes the place of callaudiod: it connects the direct line of the modem to microphone and
@@ -8,8 +8,8 @@ speakers.  The messages follow t2-speechd of Serlk (github.com/Serlk/titan2-tool
 agate-sleep lets the phone sleep on after the modem has had its answer.
 ---
  tools/agate/arch/agate-call  | 646 +++++++++++++++++++++++++++++++++++
- tools/agate/arch/agate-sleep |  81 +++++
- 2 files changed, 727 insertions(+)
+ tools/agate/arch/agate-sleep | 138 ++++++++
+ 2 files changed, 784 insertions(+)
  create mode 100755 tools/agate/arch/agate-call
  create mode 100755 tools/agate/arch/agate-sleep
 
@@ -667,18 +667,21 @@ index 000000000..83d0156f5
 +    main()
 diff --git a/tools/agate/arch/agate-sleep b/tools/agate/arch/agate-sleep
 new file mode 100755
-index 000000000..f6ef0f14d
+index 000000000..27914d724
 --- /dev/null
 +++ b/tools/agate/arch/agate-sleep
-@@ -0,0 +1,81 @@
+@@ -0,0 +1,138 @@
 +#!/usr/bin/env python3
 +# SPDX-License-Identifier: GPL-2.0-or-later
-+"""Sleep, and go on sleeping after the modem has had its files.
++"""Sleep, and go on sleeping after the modem has had its files, or after a strange finger.
 +
 +Run by systemd in place of "systemd-sleep suspend".  The modem has no storage of its own:
 +now and then it asks agate-modem to read or write a file, and waits for the answer.  In
 +sleep nobody gives it, so the kernel wakes up.  That is over in a moment, but the phone
 +would stay awake for the rest of the night.  For the desktop all of this is one sleep.
++
++In the same way a finger on the sensor wakes the phone up, and agate-fpd looks whose it is.
++Unless it unlocks the screen, the sleep goes on.
 +
 +Anything else ends it: the power button, a call, a message, an alarm, the cable.
 +"""
@@ -692,6 +695,8 @@ index 000000000..f6ef0f14d
 +
 +SLEEP = ['/usr/lib/systemd/systemd-sleep', 'suspend']
 +WAKEUPS = '/sys/devices/platform/*modem*/wakeups', '/sys/devices/platform/*/*modem*/wakeups'
++TOUCHES = '/sys/bus/spi/drivers/fpc1540/spi*/power/wakeup_active_count'
++FINGERS = '/run/agate-fingerprint/state'	# see settle() in agate-fpd.c
 +KEY_POWER = 116
 +
 +
@@ -701,6 +706,45 @@ index 000000000..f6ef0f14d
 +        for f in glob.glob(path):
 +            return [int(x) for x in open(f).read().split()]
 +    return None
++
++
++def touches():
++    """How often the sensor has called, or None if it does not wake the phone up"""
++    try:
++        return int(open(glob.glob(TOUCHES)[0]).read())
++    except (OSError, ValueError, IndexError):
++        return None
++
++
++def fingers():
++    """(1 if the sensor is ready for the sleep, how often it was, how many fingers were right)"""
++    try:
++        return tuple(int(x) for x in open(FINGERS).read().split())
++    except (OSError, ValueError):
++        return None
++
++
++def ready(seconds=3):
++    """Wait until agate-fpd has told the sensor to wait for a finger"""
++    end = time.monotonic() + seconds
++    while (f := fingers()) and not f[0] and time.monotonic() < end:
++        time.sleep(0.05)
++    return f
++
++
++def stranger(old, keys):
++    """After a touch: True if it was nobody we know, and no button was pressed"""
++    end = time.monotonic() + 17	# a finger that stays there is given up after 15 s
++    while time.monotonic() < end:
++        new = fingers()
++        if not new or new[2] != old[2]:
++            return False
++        if new[0] and new[1] != old[1]:
++            break
++        if select.select(keys, [], [], 0.05)[0]:
++            return False
++    # the button may follow the touch
++    return not select.select(keys, [], [], 0.5)[0]
 +
 +
 +def buttons():
@@ -725,14 +769,25 @@ index 000000000..f6ef0f14d
 +
 +def main():
 +    keys = buttons()
-+    before, quick, times = modem(), 0, 0
++    before, quick, times, strange = modem(), 0, 0, 0
 +    while True:
++        finger, touched = ready(), touches()
 +        forget(keys)
 +        start = time.clock_gettime(time.CLOCK_BOOTTIME)
 +        ret = subprocess.run(SLEEP).returncode
 +        slept = time.clock_gettime(time.CLOCK_BOOTTIME) - start
 +        now = modem()
 +        print(f'slept {slept:.0f} s', flush=True)	# the clock of dmesg stands still in sleep
++        calls = before and now and now[0] != before[0]
++        if finger and touched is not None and touches() not in (touched, None) and not calls:
++            if not stranger(finger, keys):
++                break
++            strange += 1
++            again = modem()
++            if before and again and again[0] != before[0]:
++                break
++            before = again
++            continue
 +        if not before or not now or now[1] == before[1] or now[0] != before[0]:
 +            break
 +        times += 1
@@ -747,6 +802,8 @@ index 000000000..f6ef0f14d
 +        before = again
 +    if times:
 +        print(f'{times} times awake for the modem in between', flush=True)
++    if strange:
++        print(f'{strange} times awake for a touch in between', flush=True)
 +    sys.exit(ret)
 +
 +
