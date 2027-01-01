@@ -37,7 +37,7 @@
 | 🛰️ GPS                 | L5 not yet finished, so weak signal             | ✅            |
 | 🎙️ Microphones         | All three mic works                             | ✅            |
 | 📸 Camera Flash        |                                                 | ✅            |
-| 📸 Camera              | Main and front camera work (12 MP), no ISP and hardware decoding | ⚠️            |
+| 📸 Camera              | All cameras work, no ISP and hardware decoding  | ✅            |
 | 🏷️ NFC                 |                                                 | ❌            |
 | 🧬 Fingerprint scanner |                                                 | ❌            |
 
