@@ -31,7 +31,7 @@ image says so.  agate-update brings our files into an installed system.
  .../systemd/system/agate-phone-setup.service  |  11 +
  .../etc/systemd/system/agate-setup.service    |  10 +
  .../systemd/system/agate-sound-files.service  |  10 +
- .../etc/systemd/system/agate-wireless.service |  10 +
+ .../etc/systemd/system/agate-wireless.service |  12 +
  .../system/greetd.service.d/50-agate.conf     |  12 +
  .../systemd-suspend.service.d/50-agate.conf   |   4 +
  .../root/etc/systemd/user/agate-call.service  |  13 +
@@ -48,7 +48,7 @@ image says so.  agate-update brings our files into an installed system.
  .../alsa/ucm2/conf.d/mt6893_mt6359/HiFi.conf  | 109 +++
  .../conf.d/mt6893_mt6359/mt6893_mt6359.conf   |   8 +
  tools/agate/mkarch.py                         | 712 ++++++++++++++++++
- 40 files changed, 1429 insertions(+)
+ 40 files changed, 1431 insertions(+)
  create mode 100644 tools/agate/arch/agate-firstboot
  create mode 100755 tools/agate/arch/agate-phone-setup
  create mode 100644 tools/agate/arch/agate-setup
@@ -730,10 +730,10 @@ index 000000000..79414bdd6
 +ExecStart=/usr/local/bin/agate-wifi-files --sound
 diff --git a/tools/agate/arch/root/etc/systemd/system/agate-wireless.service b/tools/agate/arch/root/etc/systemd/system/agate-wireless.service
 new file mode 100644
-index 000000000..fa8c664d1
+index 000000000..bb18cccbe
 --- /dev/null
 +++ b/tools/agate/arch/root/etc/systemd/system/agate-wireless.service
-@@ -0,0 +1,10 @@
+@@ -0,0 +1,12 @@
 +[Unit]
 +Description=Start the Wi-Fi and Bluetooth chip
 +After=agate-firstboot.service NetworkManager.service bluetooth.service
@@ -744,6 +744,8 @@ index 000000000..fa8c664d1
 +TimeoutStartSec=6min
 +Environment=HOME=/root LANG=C.UTF-8 AGATE_QUIET=1
 +ExecStart=/usr/local/bin/agate-wireless
++# The mark stays only if the phone goes down by itself, not if somebody restarts it meanwhile
++ExecStopPost=/bin/rm -f /var/lib/agate/wireless-starting
 diff --git a/tools/agate/arch/root/etc/systemd/system/greetd.service.d/50-agate.conf b/tools/agate/arch/root/etc/systemd/system/greetd.service.d/50-agate.conf
 new file mode 100644
 index 000000000..c87ca3399

@@ -7,16 +7,16 @@ The file server and the start of the modem, the choice of the SIM card, the PIN 
 the way to ModemManager.  The protocol follows ccci-fsd and ccci-rpcd of Serlk
 (github.com/Serlk/titan2-tools, GPL-2.0-or-later).
 ---
- tools/agate/arch/agate-modem | 1278 ++++++++++++++++++++++++++++++++++
- 1 file changed, 1278 insertions(+)
+ tools/agate/arch/agate-modem | 1288 ++++++++++++++++++++++++++++++++++
+ 1 file changed, 1288 insertions(+)
  create mode 100755 tools/agate/arch/agate-modem
 
 diff --git a/tools/agate/arch/agate-modem b/tools/agate/arch/agate-modem
 new file mode 100755
-index 000000000..de59c2097
+index 000000000..40eaab3b4
 --- /dev/null
 +++ b/tools/agate/arch/agate-modem
-@@ -0,0 +1,1278 @@
+@@ -0,0 +1,1288 @@
 +#!/usr/bin/env python3
 +# SPDX-License-Identifier: GPL-2.0-or-later
 +"""The modem of the phone: its files and its start.  The rest is up to ModemManager.
@@ -934,6 +934,11 @@ index 000000000..de59c2097
 +    print('state:', state())
 +
 +
++# Set when the modem has looked for the settings of the operator, <country>_<network>.conf on S:.
++# An APN set before that is lost, and it then needs 40 s to find the network.
++OPERATOR = threading.Event()
++
++
 +def settle():
 +    try:
 +        if online():
@@ -982,6 +987,8 @@ index 000000000..de59c2097
 +            return files.failed(op, e.code)
 +        out = files.serve(op, args)
 +        line = describe(op, args, out)
++        if re.match(r'Open S:\\+\d+_\d+\.conf', line):
++            OPERATOR.set()
 +        print(f'{time.monotonic():.3f} {line}', file=logfile, flush=True)
 +        count[0] += 1
 +        bad = isinstance(out[0], int) and out[0] < 0 and op != 0x1002
@@ -1167,6 +1174,9 @@ index 000000000..de59c2097
 +            run('AT+EFUN=2')
 +            card = wait()
 +            run('AT+CFUN=4')
++        if card == 'READY':
++            log('settings of the operator:', 'read' if OPERATOR.wait(5) else 'not asked for')
++            time.sleep(0.8)		# it has no sign for being done with them
 +        # The modem opens the APN later only if it joined the network with it, and takes it
 +        # only while the radio is off.  After the SIM card, which brings its own settings.
 +        if os.path.exists(apn_file()) and radio() != '1':

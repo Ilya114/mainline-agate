@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
-Date: Thu, 31 Dec 2026 18:45:26 +0200
+Date: Thu, 31 Dec 2026 18:55:41 +0200
 Subject: [PATCH] arm64: embed the tree of the Xiaomi 11T, take the memory map
  from the bootloader
 
@@ -17,8 +17,8 @@ the modem is enabled only if all of it is there.
  arch/arm64/kernel/Makefile        |   5 +-
  arch/arm64/kernel/agate-board.dts |   3 +
  arch/arm64/kernel/chopin-dtb.S    |   4 +
- arch/arm64/kernel/setup.c         | 210 ++++++++++++++++++++++++++++++
- 5 files changed, 232 insertions(+), 2 deletions(-)
+ arch/arm64/kernel/setup.c         | 232 ++++++++++++++++++++++++++++++
+ 5 files changed, 254 insertions(+), 2 deletions(-)
  create mode 100644 arch/arm64/kernel/agate-board.dts
 
 diff --git a/arch/arm64/Kconfig.platforms b/arch/arm64/Kconfig.platforms
@@ -81,18 +81,20 @@ index 6b7399091..6f3c491c3 100644
 +#endif
  _binary_chopin_board_dtb_end:
 diff --git a/arch/arm64/kernel/setup.c b/arch/arm64/kernel/setup.c
-index af76be265..1ca649099 100644
+index af76be265..949b11983 100644
 --- a/arch/arm64/kernel/setup.c
 +++ b/arch/arm64/kernel/setup.c
-@@ -17,6 +17,7 @@
+@@ -16,7 +16,9 @@
+ #include <linux/console.h>
  #include <linux/cache.h>
  #include <linux/screen_info.h>
++#include <linux/vt_kern.h>
  #include <linux/init.h>
 +#include <linux/moduleparam.h>
  #include <linux/mtk-logstore.h>
  #include <linux/kexec.h>
  #include <linux/root_dev.h>
-@@ -29,6 +30,7 @@
+@@ -29,6 +31,7 @@
  #include <linux/memblock.h>
  #include <linux/of.h>
  #include <linux/of_fdt.h>
@@ -100,7 +102,7 @@ index af76be265..1ca649099 100644
  #include <linux/slab.h>
  #include <linux/efi.h>
  #include <linux/psci.h>
-@@ -335,6 +337,198 @@ static void __init chopin_dump_lk_dt(void)
+@@ -335,6 +338,198 @@ static void __init chopin_dump_lk_dt(void)
  	of_scan_flat_dt(chopin_lk_dt_node, NULL);
  }
  
@@ -299,7 +301,7 @@ index af76be265..1ca649099 100644
  #define CHOPIN_LK_DEVINFO_MAX	2048
  
  static u8 chopin_lk_devinfo[CHOPIN_LK_DEVINFO_MAX];
-@@ -349,6 +543,12 @@ static struct property chopin_devinfo_static_prop = {
+@@ -349,6 +544,28 @@ static struct property chopin_devinfo_static_prop = {
  	.name = "chopin,devinfo-static",
  };
  
@@ -307,12 +309,28 @@ index af76be265..1ca649099 100644
 +/* 0 normal, 2 recovery, 8 and 9 charging while off */
 +static unsigned int agate_lk_boot_mode;
 +core_param(lk_boot_mode, agate_lk_boot_mode, uint, 0444);
++
++static bool __init agate_only_charging(void)
++{
++	return agate_lk_boot_mode == 8 || agate_lk_boot_mode == 9;
++}
++
++/*
++ * The screen belongs to the battery then: no penguins and no messages before it.  They are all in
++ * dmesg, and a panic still shows, as it raises the level itself.  Called after "loglevel=" is read
++ * and before the console starts, which shows all earlier messages.
++ */
++static void __init agate_quiet_charging(void)
++{
++	if (agate_only_charging())
++		console_loglevel = 2;
++}
 +#endif
 +
  static int __init chopin_lk_devinfo_node(unsigned long node, const char *uname,
  					 int depth, void *data)
  {
-@@ -358,6 +558,15 @@ static int __init chopin_lk_devinfo_node(unsigned long node, const char *uname,
+@@ -358,6 +575,17 @@ static int __init chopin_lk_devinfo_node(unsigned long node, const char *uname,
  	if (depth != 1 || (strcmp(uname, "chosen") && strcmp(uname, "chosen@0")))
  		return 0;
  
@@ -322,13 +340,15 @@ index af76be265..1ca649099 100644
 +	if (prop && len >= 3 * (int)sizeof(u32)) {
 +		agate_lk_boot_mode = ((const u32 *)prop)[2];
 +		pr_info("AGATE: LK boot mode %u\n", agate_lk_boot_mode);
++		if (agate_only_charging())
++			global_cursor_default = 0;
 +	}
 +#endif
 +
  	prop = of_get_flat_dt_prop(node, "atag,devinfo", &len);
  	if (!prop)
  		return 0;
-@@ -504,6 +713,7 @@ void __init __no_sanitize_address setup_arch(char **cmdline_p)
+@@ -504,6 +732,7 @@ void __init __no_sanitize_address setup_arch(char **cmdline_p)
  			      _binary_chopin_board_dtb_start));
  		chopin_dump_lk_dt();
  		chopin_save_lk_devinfo();
@@ -336,6 +356,16 @@ index af76be265..1ca649099 100644
  		/*
  		 * Verify rather than assign initial_boot_params directly: this
  		 * re-checks the header and, crucially, recomputes of_fdt_crc32.
+@@ -524,6 +753,9 @@ void __init __no_sanitize_address setup_arch(char **cmdline_p)
+ 	 */
+ 	jump_label_init();
+ 	parse_early_param();
++#ifdef CONFIG_MACH_XIAOMI_AGATE
++	agate_quiet_charging();
++#endif
+ 	mtk_logstore_breadcrumb_early("parse_early_param done");
+ 
+ 	dynamic_scs_init();
 -- 
 2.43.0
 
