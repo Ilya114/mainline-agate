@@ -37,7 +37,7 @@
 | 🛰️ GPS                 | L5 not yet finished, so weak signal             | ✅            |
 | 🎙️ Microphones         | All three mic works                             | ✅            |
 | 📸 Camera Flash        |                                                 | ✅            |
-| 📸 Camera              | All cameras work (except macro), no ISP and hardware decoding  | ✅            |
+| 📸 Camera              | All cameras work (except macro), no ISP, hardware decoding, 60 fps video record and EIS  | ✅            |
 | 🏷️ NFC                 | No Google Pay, surely                           | ✅            |
 | 🧬 Fingerprint scanner | No TEE                                          | ✅            |
 
@@ -73,14 +73,18 @@ By default, without `--with-panvk`, the rootfs builts without PanVK, only with P
 
 ## Notes
 
+### Additional scripts
+
 There are some scripts and daemons which are needed for the drivers and the system to work correctly (they are put into `/usr/local/bin`):
 
 - `agate-call`: for sound in calls (microphone, earpiece and speakers)
-- `agate-battery` and `agate-i2cget`: to check the current battery and charger status
+- `agate-battery` and `agate-i2cget`: to check the current battery and charger status, and to limit charging (`sudo agate-battery limit 80`, `sudo agate-battery limit off`)
 - `agate-modem`: to start the modem, give it its files and set up the APN and the SIM card
 - `agate-wireless`: to start Wi-Fi and Bluetooth
-- `agate-wifi-files`: to copy the Wi-Fi firmware, the speaker protection and the GPS program from the Android partitions of the phone (read-only)
-- `agate-sleep`: to put the phone to sleep, and back to sleep after a short wake-up by the modem
+- `agate-wifi-files`: to copy the Wi-Fi firmware, the speaker protection, the GPS program and the fingerprint program from the Android partitions of the phone (read-only)
+- `agate-sleep`: to put the phone to sleep, and back to sleep after a short wake-up by the modem or by an unknown finger
+- `agate-fp`: to register and manage fingerprints
+- `agate-fpd`: the program behind `agate-fp`, which also unlocks the screen
 - `fbkeyboard`: an on-screen keyboard for the text console, when the desktop is not running
 - `bootloader`: to reboot into fastboot (immediately, without asking)
 - `agate-tool`: the program behind `bootloader` and `agate-i2cget`, which are links to it
@@ -93,7 +97,53 @@ Three more scripts are there only for the installation and are removed at the ne
 
 `agate-update` is inside the boot image. At every start it brings the files of this project on the phone up to date, so flashing `boot_a` is enough for an update.
 
-Most of them are started automatically. Only `agate-battery`, `bootloader` and the `status` commands (`agate-modem status`, `agate-call status`) are meant to be run by hand.
+Most of them are started automatically. Only `agate-battery`, `agate-fp`, `bootloader` and the `status` commands (`agate-modem status`, `agate-call status`) are meant to be run by hand.
+
+### Compass
+
+The sensor firmware calibrates the compass by itself, it only needs some movement:
+
+1. Move away from magnets, metal and magnetic cases.
+2. Start `sudo monitor-sensor --compass` and leave it running: the compass is on only while something reads it.
+3. Turn the phone slowly around all three axes (or draw a figure of eight) until the heading is stable. This usually takes a few seconds.
+4. Stop it with `Ctrl+C`.
+
+The calibration is saved when the phone is shut down or rebooted normally, and loaded at the next start. Repeat these steps if the heading is wrong, for example after the phone has been near a magnet.
+
+### Fingerprint usage
+
+The sensor is in the power button. Only phones with the FPC sensor are supported; the Goodix one is detected, but fingerprints do not work with it.
+
+Register a finger (the name can be anything):
+
+```
+agate-fp enroll right-thumb
+```
+
+Touch the button **without pressing it**, lift the finger and repeat, each time a little differently, until it says `stored` (about 25 touches). Up to five fingers can be registered.
+
+Then unlock the phone once with the PIN. After that, a touch unlocks the screen, also when it is off or the phone is asleep.
+
+| Command | What it does |
+|---|---|
+| `agate-fp enroll NAME` | register a finger |
+| `agate-fp verify` | check whether a finger is recognised |
+| `agate-fp list` | show the registered fingers |
+| `agate-fp delete NAME` | delete a finger |
+| `agate-fp test` | check the sensor |
+| `agate-fp asleep on\|off` | whether a finger may wake the phone up from sleep (on by default) |
+
+The PIN is still needed:
+
+- after every start of the phone, and after using `agate-fp` (except `agate-fp asleep` without `on` or `off`)
+- after five wrong fingers in a row
+- three days after the last time it was entered
+
+A finger only unlocks the screen. `sudo` still asks for the password.
+
+**Security:** the fingerprints are stored on the phone in `/var/lib/agate/fingerprint`. Only root can read them, but they are **not encrypted**, and the secure environment (TEE) that Android uses is not involved. This is less secure than in Android.
+
+The recognition is done by the original FPC program from the phone's own `vendor` partition. It is proprietary and is not part of this repository.
 
 ## Forked/added apps and packages
 
