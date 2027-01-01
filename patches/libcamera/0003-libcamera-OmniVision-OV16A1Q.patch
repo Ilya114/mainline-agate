@@ -1,0 +1,101 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 1 Jan 2027 01:18:34 +0200
+Subject: [PATCH] libcamera: OmniVision OV16A1Q
+
+The front camera of the Xiaomi 11T: gain, delays, black level and tuning.
+---
+ src/ipa/libipa/camera_sensor_helper.cpp        | 12 ++++++++++++
+ src/ipa/simple/data/meson.build                |  1 +
+ src/ipa/simple/data/ov16a1q.yaml               | 18 ++++++++++++++++++
+ .../sensor/camera_sensor_properties.cpp        | 14 ++++++++++++++
+ 4 files changed, 45 insertions(+)
+ create mode 100644 src/ipa/simple/data/ov16a1q.yaml
+
+diff --git a/src/ipa/libipa/camera_sensor_helper.cpp b/src/ipa/libipa/camera_sensor_helper.cpp
+index dad76ae..5959a38 100644
+--- a/src/ipa/libipa/camera_sensor_helper.cpp
++++ b/src/ipa/libipa/camera_sensor_helper.cpp
+@@ -851,6 +851,18 @@ public:
+ };
+ REGISTER_CAMERA_SENSOR_HELPER("vd56g3", CameraSensorHelperVd56g3)
+ 
++class CameraSensorHelperOv16a1q : public CameraSensorHelper
++{
++public:
++	CameraSensorHelperOv16a1q()
++	{
++		/* 64 at 10 bits */
++		blackLevel_ = 4096;
++		gain_ = AnalogueGainLinear{ 1, 0, 0, 256 };
++	}
++};
++REGISTER_CAMERA_SENSOR_HELPER("ov16a1q", CameraSensorHelperOv16a1q)
++
+ class CameraSensorHelperS5khm2 : public CameraSensorHelper
+ {
+ public:
+diff --git a/src/ipa/simple/data/meson.build b/src/ipa/simple/data/meson.build
+index 1a1b2a2..133ae00 100644
+--- a/src/ipa/simple/data/meson.build
++++ b/src/ipa/simple/data/meson.build
+@@ -1,6 +1,7 @@
+ # SPDX-License-Identifier: CC0-1.0
+ 
+ conf_files = files([
++    'ov16a1q.yaml',
+     's5khm2.yaml',
+     'uncalibrated.yaml',
+ ])
+diff --git a/src/ipa/simple/data/ov16a1q.yaml b/src/ipa/simple/data/ov16a1q.yaml
+new file mode 100644
+index 0000000..effb4a9
+--- /dev/null
++++ b/src/ipa/simple/data/ov16a1q.yaml
+@@ -0,0 +1,18 @@
++# SPDX-License-Identifier: CC0-1.0
++# OmniVision OV16A1Q, the front camera of the Xiaomi 11T. The colours are not measured.
++%YAML 1.1
++---
++version: 1
++algorithms:
++  - BlackLevel:
++      blackLevel: 4096
++  - Awb:
++  - Ccm:
++      ccms:
++        - ct: 5000
++          ccm: [ 1.55, -0.40, -0.15,
++                -0.25,  1.45, -0.20,
++                 0.00, -0.45,  1.45 ]
++  - Adjust:
++  - Agc:
++...
+diff --git a/src/libcamera/sensor/camera_sensor_properties.cpp b/src/libcamera/sensor/camera_sensor_properties.cpp
+index df3752e..d08c154 100644
+--- a/src/libcamera/sensor/camera_sensor_properties.cpp
++++ b/src/libcamera/sensor/camera_sensor_properties.cpp
+@@ -503,6 +503,20 @@ const CameraSensorProperties *CameraSensorProperties::get(const std::string &sen
+ 			},
+ 			.sensorDelays = { },
+ 		} },
++		{ "ov16a1q", {
++			/* Four pixels of 1.0 um each are read as one. */
++			.unitCellSize = { 2000, 2000 },
++			.testPatternModes = {
++				{ controls::draft::TestPatternModeOff, 0 },
++				{ controls::draft::TestPatternModeColorBars, 1 },
++			},
++			.sensorDelays = {
++				.exposureDelay = 2,
++				.gainDelay = 2,
++				.vblankDelay = 2,
++				.hblankDelay = 2
++			},
++		} },
+ 		{ "s5khm2", {
+ 			/* Nine pixels of 0.7 um each are read as one. */
+ 			.unitCellSize = { 2100, 2100 },
+-- 
+2.43.0
+

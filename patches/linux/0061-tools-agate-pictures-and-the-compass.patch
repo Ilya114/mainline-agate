@@ -1,15 +1,18 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
-Date: Thu, 31 Dec 2026 18:45:30 +0200
+Date: Thu, 31 Dec 2026 18:55:45 +0200
 Subject: [PATCH] tools: agate: pictures and the compass
 
-Both without any application: a picture with autofocus, and the calibration of the compass.
+A picture with autofocus without any application.  The calibration of the compass, which the sensor
+firmware finds out by itself, is kept from one start to the next.
 ---
- tools/agate/arch/agate-camera  | 359 +++++++++++++++++++++++++++++++++
- tools/agate/arch/agate-compass | 193 ++++++++++++++++++
- 2 files changed, 552 insertions(+)
+ tools/agate/arch/agate-camera                 | 359 ++++++++++++++++++
+ .../etc/systemd/system/agate-compass.service  |  10 +
+ .../etc/udev/rules.d/71-agate-compass.rules   |   1 +
+ 3 files changed, 370 insertions(+)
  create mode 100755 tools/agate/arch/agate-camera
- create mode 100755 tools/agate/arch/agate-compass
+ create mode 100644 tools/agate/arch/root/etc/systemd/system/agate-compass.service
+ create mode 100644 tools/agate/arch/root/etc/udev/rules.d/71-agate-compass.rules
 
 diff --git a/tools/agate/arch/agate-camera b/tools/agate/arch/agate-camera
 new file mode 100755
@@ -376,205 +379,29 @@ index 000000000..5ddee81a5
 +
 +
 +main()
-diff --git a/tools/agate/arch/agate-compass b/tools/agate/arch/agate-compass
-new file mode 100755
-index 000000000..bdde58247
+diff --git a/tools/agate/arch/root/etc/systemd/system/agate-compass.service b/tools/agate/arch/root/etc/systemd/system/agate-compass.service
+new file mode 100644
+index 000000000..4849281b7
 --- /dev/null
-+++ b/tools/agate/arch/agate-compass
-@@ -0,0 +1,193 @@
-+#!/usr/bin/env python3
-+# SPDX-License-Identifier: GPL-2.0-only
-+"""Compass: measures once what the magnets of the phone itself add to the field.
++++ b/tools/agate/arch/root/etc/systemd/system/agate-compass.service
+@@ -0,0 +1,10 @@
++[Unit]
++Description=What the sensor firmware has learned about the compass, from one start to the next
 +
-+  sudo agate-compass              calibrate: turn the phone around all its axes
-+  sudo agate-compass show         the heading, until Ctrl-C
-+  sudo agate-compass forget       back to no compass
-+
-+The result goes to /etc/udev/rules.d/71-agate-compass.rules, from where udev gives it to
-+the driver at every start.  Do it again after a change of the case or of a magnet in it.
-+"""
-+import glob
-+import itertools
-+import math
-+import os
-+import sys
-+import time
-+
-+RULE = '/etc/udev/rules.d/71-agate-compass.rules'
-+
-+
-+def find(name):
-+    for f in glob.glob('/sys/bus/iio/devices/iio:device*/name'):
-+        if open(f).read().strip() == name:
-+            return os.path.realpath(os.path.dirname(f))
-+    sys.exit(f'No {name}: this needs the kernel of v45 or later')
-+
-+
-+def solve(a, b):
-+    """a x = b"""
-+    n = len(b)
-+    m = [list(row) + [y] for row, y in zip(a, b)]
-+    for i in range(n):
-+        p = max(range(i, n), key=lambda r: abs(m[r][i]))
-+        if abs(m[p][i]) < 1e-12:
-+            return None
-+        m[i], m[p] = m[p], m[i]
-+        for r in range(n):
-+            if r != i:
-+                f = m[r][i] / m[i][i]
-+                m[r] = [x - f * y for x, y in zip(m[r], m[i])]
-+    return [m[i][n] / m[i][i] for i in range(n)]
-+
-+
-+def sphere(points):
-+    """centre and radius: x^2 + y^2 + z^2 = 2 c.p + k"""
-+    mid = [sum(p[i] for p in points) / len(points) for i in range(3)]
-+    a, b = [[0.0] * 4 for _ in range(4)], [0.0] * 4
-+    for p in points:
-+        q = [p[i] - mid[i] for i in range(3)] + [1.0]
-+        s = q[0] ** 2 + q[1] ** 2 + q[2] ** 2
-+        for i in range(4):
-+            b[i] += q[i] * s
-+            for j in range(4):
-+                a[i][j] += q[i] * q[j]
-+    x = solve(a, b)
-+    if not x:
-+        return None
-+    c = [v / 2 for v in x[:3]]
-+    r2 = x[3] + sum(v * v for v in c)
-+    return ([c[i] + mid[i] for i in range(3)], math.sqrt(r2)) if r2 > 0 else None
-+
-+
-+def away(p, c, r):
-+    return math.dist(p, c) - r
-+
-+
-+def axes(samples, c):
-+    """The angle between the field and the gravity is the same whatever the position, but
-+    only if both sensors mean the same axes.  Returns the best way to turn the field."""
-+    found = []
-+    for order in itertools.permutations(range(3)):
-+        for sign in itertools.product((1, -1), repeat=3):
-+            dots = []
-+            for a, m in samples:
-+                g, f = math.hypot(*a), math.dist(m, c)
-+                if not 8800 < g < 10800 or not f:
-+                    continue
-+                dots.append(sum(a[i] * sign[i] * (m[order[i]] - c[order[i]]) for i in range(3)) / g / f)
-+            if len(dots) < 50:
-+                return None
-+            mean = sum(dots) / len(dots)
-+            if mean < 0:		# the field points down here
-+                spread = math.sqrt(sum((d - mean) ** 2 for d in dots) / len(dots))
-+                found.append((spread, order, sign, mean))
-+    return sorted(found)
-+
-+
-+def name(order, sign):
-+    return ' '.join(('-' if s < 0 else '+') + 'xyz'[o] for o, s in zip(order, sign))
-+
-+
-+def calibrate():
-+    dev = find('mt6885-nanohub')
-+    motion = os.path.dirname(dev) + '/motion'
-+    print('Away from magnets, laptops and steel.  Turn the phone slowly around all its axes:\n'
-+          'screen up, down, each edge down, and figures of eight.  Up to two minutes.')
-+    samples, seen, start = [], {}, time.time()
-+    try:
-+        while time.time() - start < 120:
-+            v = [int(x) for x in open(motion).read().split()]
-+            a, m = v[:3], v[3:]
-+            samples.append((a, m))
-+            g = math.hypot(*a) or 1
-+            # which way is down, out of 26 directions
-+            way = tuple(round(x / g * 1.2) for x in a)
-+            seen[way] = seen.get(way, 0) + 1
-+            done = sum(n >= 5 for n in seen.values())
-+            print(f'\r  {done} of 18 positions, {time.time() - start:3.0f} s ', end='', flush=True)
-+            if done >= 18:
-+                break
-+            time.sleep(0.07)
-+    except KeyboardInterrupt:
-+        print('\nstopped, nothing is changed')
-+        return 1
-+    print()
-+    points = [m for _, m in samples]
-+    fit = sphere(points)
-+    for _ in range(3):		# without what a shake or a passing magnet spoiled
-+        if not fit:
-+            break
-+        near = [p for p in points if abs(away(p, *fit)) < 0.2 * fit[1]]
-+        if len(near) < 0.7 * len(points):
-+            break
-+        fit = sphere(near)
-+    if not fit:
-+        sys.exit('The numbers fit no sphere: the compass does not answer or did not turn.')
-+    c, r = fit
-+    error = math.sqrt(sum(away(p, c, r) ** 2 for p in points) / len(points)) / r
-+    print(f'magnets of the phone: {" ".join(f"{x / 100:.1f}" for x in c)} uT, field {r / 100:.1f} uT '
-+          f'(20 to 70 is right), error {error * 100:.0f} %')
-+    ways = axes(samples, c)
-+    if ways:
-+        spread, order, sign, mean = ways[0]
-+        same = next((w for w in ways if w[1] == (0, 1, 2) and w[2] == (1, 1, 1)), None)
-+        print(f'axes: best {name(order, sign)} (spread {spread:.3f}, dip {-math.degrees(math.asin(mean)):.0f} degrees), '
-+              f'as they are {f"{same[0]:.3f}" if same else "impossible"}')
-+        if not same or same[0] > 1.5 * spread + 0.03:
-+            print('The compass sits turned: the heading will be wrong until the driver knows. Send these lines.')
-+    if not 2000 < r < 7000 or error > 0.15 or sum(n >= 5 for n in seen.values()) < 10:
-+        sys.exit('Not good enough, nothing is changed.  Again, slower, in all positions and away from metal.')
-+    values = [round(x) for x in c]
-+    rule = 'ACTION!="remove", SUBSYSTEM=="iio", ATTR{name}=="mt6885-nanohub", ' + ', '.join(
-+        f'ATTR{{in_magn_{n}_calibbias}}="{v}"' for n, v in zip('xyz', values)) + '\n'
-+    for n, v in zip('xyz', values):
-+        with open(f'{dev}/in_magn_{n}_calibbias', 'w') as f:
-+            f.write(str(v))
-+    with open(RULE + '.new', 'w') as f:
-+        f.write('# by agate-compass\n' + rule)
-+        f.flush()
-+        os.fsync(f.fileno())
-+    os.replace(RULE + '.new', RULE)
-+    print('Saved.  Look: sudo agate-compass show')
-+    return 0
-+
-+
-+def show():
-+    f = find('magn_3d') + '/in_rot_from_north_magnetic_tilt_comp_raw'
-+    try:
-+        while True:
-+            try:
-+                h = int(open(f).read()) / 10
-+                print(f'\r  the upper edge points to {h:5.1f} degrees, '
-+                      f'{("N", "NE", "E", "SE", "S", "SW", "W", "NW")[round(h / 45) % 8]:2} ', end='', flush=True)
-+            except OSError as e:
-+                if not os.path.exists(RULE):
-+                    sys.exit('Not calibrated: sudo agate-compass')
-+                print(f'\r  {e.strerror:60}', end='', flush=True)
-+            time.sleep(0.3)
-+    except KeyboardInterrupt:
-+        print()
-+    return 0
-+
-+
-+def main():
-+    if os.geteuid():
-+        sys.exit('Needs root: sudo agate-compass')
-+    if sys.argv[1:] == []:
-+        return calibrate()
-+    if sys.argv[1:] == ['show']:
-+        return show()
-+    if sys.argv[1:] == ['forget']:
-+        for n in 'xyz':
-+            with open(f'{find("mt6885-nanohub")}/in_magn_{n}_calibbias', 'w') as f:
-+                f.write('0')
-+        if os.path.exists(RULE):
-+            os.remove(RULE)
-+        return 0
-+    sys.exit(__doc__)
-+
-+
-+if __name__ == '__main__':
-+    sys.exit(main())
++[Service]
++Type=oneshot
++RemainAfterExit=yes
++Environment=NOW=/sys/bus/platform/devices/10500000.sensor-hub/magn_calibration SAVED=/var/lib/agate/compass
++ExecStart=/bin/sh -c '[ ! -s "$SAVED" ] || cat "$SAVED" >"$NOW"'
++# all zero: the compass was not used
++ExecStop=/bin/sh -c 'if grep -q "[1-9]" "$NOW"; then cat "$NOW" >"$SAVED.new" && mv "$SAVED.new" "$SAVED"; fi'
+diff --git a/tools/agate/arch/root/etc/udev/rules.d/71-agate-compass.rules b/tools/agate/arch/root/etc/udev/rules.d/71-agate-compass.rules
+new file mode 100644
+index 000000000..e3180c1a4
+--- /dev/null
++++ b/tools/agate/arch/root/etc/udev/rules.d/71-agate-compass.rules
+@@ -0,0 +1 @@
++SUBSYSTEM=="iio", ATTR{name}=="magn_3d", TAG+="systemd", ENV{SYSTEMD_WANTS}+="agate-compass.service"
 -- 
 2.43.0
 

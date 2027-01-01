@@ -40,6 +40,7 @@ image says so.  agate-update brings our files into an installed system.
  .../root/etc/udev/rules.d/70-agate-call.rules |   2 +
  .../etc/udev/rules.d/70-agate-haptics.rules   |   2 +
  .../etc/udev/rules.d/72-agate-camera.rules    |   3 +
+ .../wireplumber.conf.d/51-agate-cameras.conf  |  12 +
  .../lib/NetworkManager/conf.d/50-agate.conf   |  15 +
  .../root/usr/lib/environment.d/50-agate.conf  |   2 +
  .../org.mobian_project.CallAudio.service      |   5 +
@@ -47,7 +48,7 @@ image says so.  agate-update brings our files into an installed system.
  .../alsa/ucm2/conf.d/mt6893_mt6359/HiFi.conf  | 109 +++
  .../conf.d/mt6893_mt6359/mt6893_mt6359.conf   |   8 +
  tools/agate/mkarch.py                         | 712 ++++++++++++++++++
- 39 files changed, 1414 insertions(+)
+ 40 files changed, 1426 insertions(+)
  create mode 100644 tools/agate/arch/agate-firstboot
  create mode 100755 tools/agate/arch/agate-phone-setup
  create mode 100644 tools/agate/arch/agate-setup
@@ -80,6 +81,7 @@ image says so.  agate-update brings our files into an installed system.
  create mode 100644 tools/agate/arch/root/etc/udev/rules.d/70-agate-call.rules
  create mode 100644 tools/agate/arch/root/etc/udev/rules.d/70-agate-haptics.rules
  create mode 100644 tools/agate/arch/root/etc/udev/rules.d/72-agate-camera.rules
+ create mode 100644 tools/agate/arch/root/etc/wireplumber/wireplumber.conf.d/51-agate-cameras.conf
  create mode 100644 tools/agate/arch/root/usr/lib/NetworkManager/conf.d/50-agate.conf
  create mode 100644 tools/agate/arch/root/usr/lib/environment.d/50-agate.conf
  create mode 100644 tools/agate/arch/root/usr/local/share/dbus-1/services/org.mobian_project.CallAudio.service
@@ -278,7 +280,7 @@ index 000000000..460e1d92b
 +echo "pacman is ready"
 diff --git a/tools/agate/arch/agate-update b/tools/agate/arch/agate-update
 new file mode 100644
-index 000000000..9d8192bbd
+index 000000000..c76b9c076
 --- /dev/null
 +++ b/tools/agate/arch/agate-update
 @@ -0,0 +1,136 @@
@@ -341,7 +343,7 @@ index 000000000..9d8192bbd
 +	usr/local/bin/agate-scale usr/local/bin/agate-hz usr/local/bin/agate-sleeptest \
 +	usr/local/bin/agate-gpu usr/local/bin/agate-gpu-test usr/local/bin/agate-gputest usr/local/bin/agate-cpu \
 +	usr/local/bin/agate-fps usr/local/bin/agate-dispdump usr/local/bin/agate-check usr/local/bin/agate-temp \
-+	usr/local/bin/agate-paint usr/local/bin/agate-held usr/local/bin/agate-guard \
++	usr/local/bin/agate-paint usr/local/bin/agate-compass usr/local/bin/agate-held usr/local/bin/agate-guard \
 +	etc/tmpfiles.d/agate-camera.conf usr/local/bin/agate-pump usr/local/bin/agate-wifi usr/local/bin/agate-bt \
 +	etc/systemd/system/agate-guard.service etc/systemd/system/multi-user.target.wants/agate-guard.service; do
 +	[ -e "$root/$f" ] || [ -L "$root/$f" ] || continue
@@ -831,6 +833,24 @@ index 000000000..3f97387a0
 +# libcamera takes its buffers from here; the camera itself is in 70-uaccess.rules already
 +SUBSYSTEM=="dma_heap", GROUP="video", MODE="0660", TAG+="uaccess"
 +KERNEL=="udmabuf", GROUP="video", MODE="0660", TAG+="uaccess"
+diff --git a/tools/agate/arch/root/etc/wireplumber/wireplumber.conf.d/51-agate-cameras.conf b/tools/agate/arch/root/etc/wireplumber/wireplumber.conf.d/51-agate-cameras.conf
+new file mode 100644
+index 000000000..9a69abf3b
+--- /dev/null
++++ b/tools/agate/arch/root/etc/wireplumber/wireplumber.conf.d/51-agate-cameras.conf
+@@ -0,0 +1,12 @@
++# Two cameras are on the back, and both would be called "Built-in Back Camera".
++monitor.libcamera.rules = [
++  {
++    matches = [ { node.name = "~libcamera_input.*i2c8.*" } ]
++    actions = {
++      update-props = {
++        node.description = "Wide Camera"
++        node.nick = "Wide Camera"
++      }
++    }
++  }
++]
 diff --git a/tools/agate/arch/root/usr/lib/NetworkManager/conf.d/50-agate.conf b/tools/agate/arch/root/usr/lib/NetworkManager/conf.d/50-agate.conf
 new file mode 100644
 index 000000000..78491bca6
@@ -1020,7 +1040,7 @@ index 000000000..ac7dc8263
 +}
 diff --git a/tools/agate/mkarch.py b/tools/agate/mkarch.py
 new file mode 100644
-index 000000000..ac2cc9166
+index 000000000..7a8a713c6
 --- /dev/null
 +++ b/tools/agate/mkarch.py
 @@ -0,0 +1,712 @@
@@ -1074,7 +1094,7 @@ index 000000000..ac2cc9166
 +xdg-user-dirs xdg-desktop-portal-gtk adwaita-fonts ttf-dejavu'''.split()
 +# no harm if the repository lacks one
 +NICE = '''nano vi vim htop fastfetch man-db bash-completion usbutils kmscube mesa-utils
-+phosh-mobile-settings feedbackd xorg-xwayland noto-fonts-emoji firefox gnome-text-editor
++phosh-mobile-settings gnome-backgrounds feedbackd xorg-xwayland noto-fonts-emoji firefox gnome-text-editor
 +gnome-calculator gnome-clocks loupe decibels showtime gst-plugins-good gst-libav'''.split()
 +
 +MIRRORS = ['http://' + h + 'mirror.archlinuxarm.org/aarch64'

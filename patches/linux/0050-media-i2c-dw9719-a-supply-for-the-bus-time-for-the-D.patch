@@ -1,17 +1,30 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
-Date: Thu, 31 Dec 2026 18:45:24 +0200
+Date: Thu, 31 Dec 2026 18:55:39 +0200
 Subject: [PATCH] media: i2c: dw9719: a supply for the bus, time for the DW9800
 
+dongwoon,rest-position is for a lens that springs hold in the middle, as the vendor driver does it: it
+starts and ends there and goes the way in steps, without a knock at the ends.
 ---
- drivers/media/i2c/dw9719.c | 25 +++++++++++++++++++++++--
- 1 file changed, 23 insertions(+), 2 deletions(-)
+ drivers/media/i2c/dw9719.c | 88 ++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 84 insertions(+), 4 deletions(-)
 
 diff --git a/drivers/media/i2c/dw9719.c b/drivers/media/i2c/dw9719.c
-index 3b7ba88fd..3ca6bdac4 100644
+index 3b7ba88fd..433b3907e 100644
 --- a/drivers/media/i2c/dw9719.c
 +++ b/drivers/media/i2c/dw9719.c
-@@ -86,6 +86,7 @@ struct dw9719_device {
+@@ -23,6 +23,10 @@
+ #define DW9719_CTRL_STEPS	16
+ #define DW9719_CTRL_DELAY_US	1000
+ 
++/* Lenses that rest in the middle of their way, see dongwoon,rest-position */
++#define DW9719_REST_STEPS	16
++#define DW9719_REST_DELAY_US	1000
++
+ #define DW9718S_PD			CCI_REG8(0)
+ 
+ #define DW9718S_CONTROL			CCI_REG8(1)
+@@ -86,10 +90,13 @@ struct dw9719_device {
  	struct device *dev;
  	struct regmap *regmap;
  	struct regulator *regulator;
@@ -19,7 +32,13 @@ index 3b7ba88fd..3ca6bdac4 100644
  	enum dw9719_model model;
  	u32 mode_low_bits;
  	u32 sac_mode;
-@@ -107,7 +108,8 @@ static int dw9719_power_down(struct dw9719_device *dw9719)
+ 	u32 vcm_freq;
++	u32 rest;	/* where the lens is without current, 0: at the end */
++	s32 position;
+ 
+ 	struct dw9719_v4l2_ctrls {
+ 		struct v4l2_ctrl_handler handler;
+@@ -107,7 +114,8 @@ static int dw9719_power_down(struct dw9719_device *dw9719)
  	 */
  	if (cci_write(dw9719->regmap, reg_pwr, DW9719_SHUTDOWN, NULL))
  		dev_err(dw9719->dev, "Error writing to power register\n");
@@ -29,7 +48,7 @@ index 3b7ba88fd..3ca6bdac4 100644
  }
  
  static int dw9719_power_up(struct dw9719_device *dw9719, bool detect)
-@@ -117,9 +119,19 @@ static int dw9719_power_up(struct dw9719_device *dw9719, bool detect)
+@@ -117,9 +125,19 @@ static int dw9719_power_up(struct dw9719_device *dw9719, bool detect)
  	int ret;
  	int err;
  
@@ -50,7 +69,101 @@ index 3b7ba88fd..3ca6bdac4 100644
  
  	/*
  	 * Need 100us to transition from SHUTDOWN to STANDBY.
-@@ -372,6 +384,15 @@ static int dw9719_probe(struct i2c_client *client)
+@@ -189,6 +207,10 @@ static int dw9719_power_up(struct dw9719_device *dw9719, bool detect)
+ 
+ 	switch (dw9719->model) {
+ 	case DW9800K:
++		if (dw9719->rest) {
++			cci_write(dw9719->regmap, DW9719_VCM_CURRENT, dw9719->rest, &ret);
++			dw9719->position = dw9719->rest;
++		}
+ 		cci_write(dw9719->regmap, DW9719_CONTROL, DW9719_ENABLE_RINGING, &ret);
+ 		cci_write(dw9719->regmap, DW9719_MODE,
+ 			  dw9719->sac_mode << DW9800K_MODE_SAC_SHIFT, &ret);
+@@ -231,6 +253,32 @@ static int dw9719_t_focus_abs(struct dw9719_device *dw9719, s32 value)
+ 	return cci_write(dw9719->regmap, reg, value, NULL);
+ }
+ 
++/*
++ * A lens that is held in the middle by springs knocks at the ends when it is
++ * sent there at once.  Take it there in steps.
++ */
++static int dw9719_move(struct dw9719_device *dw9719, s32 value)
++{
++	int ret;
++
++	while (dw9719->rest && abs(value - dw9719->position) > DW9719_REST_STEPS) {
++		s32 next = dw9719->position + (value > dw9719->position ?
++					       DW9719_REST_STEPS : -DW9719_REST_STEPS);
++
++		ret = dw9719_t_focus_abs(dw9719, next);
++		if (ret)
++			return ret;
++		dw9719->position = next;
++		fsleep(DW9719_REST_DELAY_US);
++	}
++
++	ret = dw9719_t_focus_abs(dw9719, value);
++	if (!ret)
++		dw9719->position = value;
++
++	return ret;
++}
++
+ static int dw9719_set_ctrl(struct v4l2_ctrl *ctrl)
+ {
+ 	struct dw9719_device *dw9719 = container_of(ctrl->handler,
+@@ -244,7 +292,7 @@ static int dw9719_set_ctrl(struct v4l2_ctrl *ctrl)
+ 
+ 	switch (ctrl->id) {
+ 	case V4L2_CID_FOCUS_ABSOLUTE:
+-		ret = dw9719_t_focus_abs(dw9719, ctrl->val);
++		ret = dw9719_move(dw9719, ctrl->val);
+ 		break;
+ 	default:
+ 		ret = -EINVAL;
+@@ -266,6 +314,15 @@ static int dw9719_suspend(struct device *dev)
+ 	int ret;
+ 	int val;
+ 
++	if (dw9719->rest) {
++		ret = dw9719_move(dw9719, dw9719->rest);
++		if (ret)
++			return ret;
++		fsleep(DW9719_REST_DELAY_US);
++
++		return dw9719_power_down(dw9719);
++	}
++
+ 	for (val = dw9719->ctrls.focus->val; val >= 0;
+ 	     val -= DW9719_CTRL_STEPS) {
+ 		ret = dw9719_t_focus_abs(dw9719, val);
+@@ -290,6 +347,14 @@ static int dw9719_resume(struct device *dev)
+ 	if (ret)
+ 		return ret;
+ 
++	if (dw9719->rest) {
++		ret = dw9719_move(dw9719, current_focus);
++		if (ret)
++			goto err_power_down;
++
++		return 0;
++	}
++
+ 	for (val = current_focus % DW9719_CTRL_STEPS; val < current_focus;
+ 	     val += DW9719_CTRL_STEPS) {
+ 		ret = dw9719_t_focus_abs(dw9719, val);
+@@ -332,7 +397,8 @@ static int dw9719_init_controls(struct dw9719_device *dw9719)
+ 
+ 	dw9719->ctrls.focus = v4l2_ctrl_new_std(&dw9719->ctrls.handler, ops,
+ 						V4L2_CID_FOCUS_ABSOLUTE, 0,
+-						DW9719_MAX_FOCUS_POS, 1, 0);
++						DW9719_MAX_FOCUS_POS, 1,
++						dw9719->rest);
+ 
+ 	if (dw9719->ctrls.handler.error) {
+ 		dev_err(dw9719->dev, "Error initialising v4l2 ctrls\n");
+@@ -372,10 +438,24 @@ static int dw9719_probe(struct i2c_client *client)
  		return dev_err_probe(&client->dev, PTR_ERR(dw9719->regulator),
  				     "getting regulator\n");
  
@@ -66,6 +179,15 @@ index 3b7ba88fd..3ca6bdac4 100644
  	v4l2_i2c_subdev_init(&dw9719->sd, client, &dw9719_ops);
  	dw9719->sd.flags |= V4L2_SUBDEV_FL_HAS_DEVNODE;
  	dw9719->sd.internal_ops = &dw9719_internal_ops;
+ 
++	if (dw9719->model == DW9800K)
++		device_property_read_u32(dw9719->dev, "dongwoon,rest-position",
++					 &dw9719->rest);
++	dw9719->rest = min(dw9719->rest, DW9719_MAX_FOCUS_POS);
++
+ 	ret = dw9719_init_controls(dw9719);
+ 	if (ret)
+ 		return ret;
 -- 
 2.43.0
 

@@ -1,0 +1,259 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 1 Jan 2027 02:26:57 +0200
+Subject: [PATCH] ipa: simple: af: Look twice as often while the lens moves
+
+Statistics came with every fourth frame, which the exposure needs; most of the
+time to focus went by waiting for them.
+---
+ .../internal/software_isp/debayer_params.h    |  2 ++
+ .../internal/software_isp/swisp_stats.h       | 13 ++++++++++++
+ .../internal/software_isp/swstats_cpu.h       | 14 +++++--------
+ src/ipa/simple/algorithms/af.cpp              | 21 ++++++++++++++-----
+ src/ipa/simple/algorithms/af.h                |  4 ++++
+ src/ipa/simple/algorithms/agc.cpp             |  5 +++--
+ src/libcamera/software_isp/debayer_egl.cpp    |  4 +++-
+ src/libcamera/software_isp/swstats_cpu.cpp    | 15 ++++++++-----
+ 8 files changed, 56 insertions(+), 22 deletions(-)
+
+diff --git a/include/libcamera/internal/software_isp/debayer_params.h b/include/libcamera/internal/software_isp/debayer_params.h
+index 6772b43..6a0c608 100644
+--- a/include/libcamera/internal/software_isp/debayer_params.h
++++ b/include/libcamera/internal/software_isp/debayer_params.h
+@@ -25,6 +25,8 @@ struct DebayerParams {
+ 	float gamma = 1.0;
+ 	float contrastExp = 1.0;
+ 	RGB<float> gains = RGB<float>({ 1.0, 1.0, 1.0 });
++	/* Frames between two statistics, 0: the usual number */
++	uint32_t statsInterval = 0;
+ };
+ 
+ } /* namespace libcamera */
+diff --git a/include/libcamera/internal/software_isp/swisp_stats.h b/include/libcamera/internal/software_isp/swisp_stats.h
+index dd15428..99757a0 100644
+--- a/include/libcamera/internal/software_isp/swisp_stats.h
++++ b/include/libcamera/internal/software_isp/swisp_stats.h
+@@ -22,6 +22,19 @@ namespace libcamera {
+  * wrap around.
+  */
+ struct SwIspStats {
++	/**
++	 * \brief Frames between two statistics that an exposure is set from
++	 *
++	 * The combination of pipeline + sensor delays means that
++	 * exposure changes can take up to 3 frames to get applied,
++	 * Run stats once every 4 frames to ensure any previous
++	 * exposure changes have been applied.
++	 */
++	static constexpr uint32_t kFrameInterval = 4;
++	/**
++	 * \brief The same while the focus is being looked for
++	 */
++	static constexpr uint32_t kFrameIntervalFocus = 2;
+ 	/**
+ 	 * \brief True if the statistics buffer contains valid data, false if
+ 	 *        no statistics were generated for this frame
+diff --git a/include/libcamera/internal/software_isp/swstats_cpu.h b/include/libcamera/internal/software_isp/swstats_cpu.h
+index aa3ecd9..2e09b0c 100644
+--- a/include/libcamera/internal/software_isp/swstats_cpu.h
++++ b/include/libcamera/internal/software_isp/swstats_cpu.h
+@@ -38,13 +38,8 @@ public:
+ 	SwStatsCpu(const CameraManager &cm);
+ 	~SwStatsCpu() = default;
+ 
+-	/*
+-	 * The combination of pipeline + sensor delays means that
+-	 * exposure changes can take up to 3 frames to get applied,
+-	 * Run stats once every 4 frames to ensure any previous
+-	 * exposure changes have been applied.
+-	 */
+-	static constexpr uint32_t kStatPerNumFrames = 4;
++	void setFrameInterval(uint32_t interval) { frameInterval_ = interval; }
++	bool isStatsFrame(uint32_t frame) const { return frame % frameInterval_ == 0; }
+ 
+ 	bool isValid() const { return sharedStats_.fd().isValid(); }
+ 
+@@ -60,7 +55,7 @@ public:
+ 
+ 	void processLine0(uint32_t frame, unsigned int y, const uint8_t *src[], unsigned int statsBufferIndex = 0)
+ 	{
+-		if (frame % kStatPerNumFrames)
++		if (!isStatsFrame(frame))
+ 			return;
+ 
+ 		if ((y & ySkipMask_) || y < static_cast<unsigned int>(window_.y) ||
+@@ -73,7 +68,7 @@ public:
+ 
+ 	void processLine2(uint32_t frame, unsigned int y, const uint8_t *src[], unsigned int statsBufferIndex = 0)
+ 	{
+-		if (frame % kStatPerNumFrames)
++		if (!isStatsFrame(frame))
+ 			return;
+ 
+ 		if ((y & ySkipMask_) || y < static_cast<unsigned int>(window_.y) ||
+@@ -129,6 +124,7 @@ private:
+ 	statsProcessFn stats2_;
+ 	focusProcessFn focus0_ = nullptr;
+ 	bool swapLines_;
++	uint32_t frameInterval_ = SwIspStats::kFrameInterval;
+ 
+ 	unsigned int ySkipMask_;
+ 
+diff --git a/src/ipa/simple/algorithms/af.cpp b/src/ipa/simple/algorithms/af.cpp
+index cdca84a..772efaf 100644
+--- a/src/ipa/simple/algorithms/af.cpp
++++ b/src/ipa/simple/algorithms/af.cpp
+@@ -27,7 +27,7 @@ LOG_DEFINE_CATEGORY(IPASoftAf)
+ namespace ipa::soft::algorithms {
+ 
+ /* Statistics to wait at most for the exposure before a scan */
+-static constexpr unsigned int kSettleMax = 6;
++static constexpr unsigned int kSettleMax = 10;
+ /* Below this part of the best sharpness the best place has been passed */
+ static constexpr double kPassed = 0.7;
+ /* When climbing, one place this much worse is enough, else it takes two */
+@@ -106,12 +106,9 @@ void Af::queueRequest([[maybe_unused]] IPAContext &context,
+ 
+ 	const auto &trigger = controls.get(controls::AfTrigger);
+ 	if (trigger && !continuous_) {
+-		bool scanning = state_ != State::Idle && state_ != State::Focused &&
+-				state_ != State::Failed;
+-
+ 		if (*trigger == controls::AfTriggerCancel)
+ 			state_ = State::Idle;
+-		else if (!scanning)
++		else if (!scanning())
+ 			restart();
+ 	}
+ 
+@@ -122,6 +119,20 @@ void Af::queueRequest([[maybe_unused]] IPAContext &context,
+ 	}
+ }
+ 
++void Af::prepare([[maybe_unused]] IPAContext &context,
++		 [[maybe_unused]] const uint32_t frame,
++		 [[maybe_unused]] IPAFrameContext &frameContext,
++		 DebayerParams *params)
++{
++	params->statsInterval = scanning() ? SwIspStats::kFrameIntervalFocus
++					   : SwIspStats::kFrameInterval;
++}
++
++bool Af::scanning() const
++{
++	return state_ != State::Idle && state_ != State::Focused && state_ != State::Failed;
++}
++
+ void Af::restart()
+ {
+ 	state_ = State::Settle;
+diff --git a/src/ipa/simple/algorithms/af.h b/src/ipa/simple/algorithms/af.h
+index 316046e..149b178 100644
+--- a/src/ipa/simple/algorithms/af.h
++++ b/src/ipa/simple/algorithms/af.h
+@@ -24,6 +24,9 @@ public:
+ 	void queueRequest(IPAContext &context, const uint32_t frame,
+ 			  IPAFrameContext &frameContext,
+ 			  const ControlList &controls) override;
++	void prepare(IPAContext &context, const uint32_t frame,
++		     IPAFrameContext &frameContext,
++		     DebayerParams *params) override;
+ 	void process(IPAContext &context, const uint32_t frame,
+ 		     IPAFrameContext &frameContext,
+ 		     const SwIspStats *stats,
+@@ -51,6 +54,7 @@ private:
+ 		unsigned int x0, y0, x1, y1;
+ 	};
+ 
++	bool scanning() const;
+ 	void restart();
+ 	void setCentre();
+ 	void setPoint(int32_t point);
+diff --git a/src/ipa/simple/algorithms/agc.cpp b/src/ipa/simple/algorithms/agc.cpp
+index 1314375..2f2d805 100644
+--- a/src/ipa/simple/algorithms/agc.cpp
++++ b/src/ipa/simple/algorithms/agc.cpp
+@@ -133,7 +133,7 @@ void Agc::updateExposure(IPAContext &context, IPAFrameContext &frameContext, dou
+ }
+ 
+ void Agc::process(IPAContext &context,
+-		  [[maybe_unused]] const uint32_t frame,
++		  const uint32_t frame,
+ 		  IPAFrameContext &frameContext,
+ 		  const SwIspStats *stats,
+ 		  ControlList &metadata)
+@@ -153,7 +153,8 @@ void Agc::process(IPAContext &context,
+ 		context.activeState.agc.valid = true;
+ 	}
+ 
+-	if (!stats->valid) {
++	/* The focus may have asked for more statistics than the exposure can follow. */
++	if (!stats->valid || frame % SwIspStats::kFrameInterval) {
+ 		/*
+ 		 * Use the new exposure and gain values calculated the last time
+ 		 * there were valid stats.
+diff --git a/src/libcamera/software_isp/debayer_egl.cpp b/src/libcamera/software_isp/debayer_egl.cpp
+index e7e28de..768daf0 100644
+--- a/src/libcamera/software_isp/debayer_egl.cpp
++++ b/src/libcamera/software_isp/debayer_egl.cpp
+@@ -655,7 +655,9 @@ void DebayerEGL::process(uint32_t frame, FrameBuffer *input, FrameBuffer *output
+ 	metadata.planes()[0].bytesused = output->planes()[0].length;
+ 
+ 	/* Calculate stats for the whole frame */
+-	if (frame % SwStatsCpu::kStatPerNumFrames) {
++	stats_->setFrameInterval(params.statsInterval ? params.statsInterval
++						      : SwIspStats::kFrameInterval);
++	if (!stats_->isStatsFrame(frame)) {
+ 		stats_->finishFrame(frame, 0);
+ 	} else {
+ 		if (!inMapped) {
+diff --git a/src/libcamera/software_isp/swstats_cpu.cpp b/src/libcamera/software_isp/swstats_cpu.cpp
+index 54a33cb..f792945 100644
+--- a/src/libcamera/software_isp/swstats_cpu.cpp
++++ b/src/libcamera/software_isp/swstats_cpu.cpp
+@@ -124,8 +124,13 @@ namespace libcamera {
+  */
+ 
+ /**
+- * \var SwStatsCpu::kStatPerNumFrames
+- * \brief Run stats once every kStatPerNumFrames frames
++ * \fn void SwStatsCpu::setFrameInterval(uint32_t interval)
++ * \brief Run stats once every \a interval frames, not to be called within one
++ */
++
++/**
++ * \fn bool SwStatsCpu::isStatsFrame(uint32_t frame) const
++ * \brief Are stats made of \a frame?
+  */
+ 
+ /**
+@@ -416,7 +421,7 @@ void SwStatsCpu::focusUnpackedLine0(unsigned int row, const uint8_t *src[], SwIs
+  */
+ void SwStatsCpu::startFrame(uint32_t frame)
+ {
+-	if (frame % kStatPerNumFrames)
++	if (!isStatsFrame(frame))
+ 		return;
+ 
+ 	if (window_.width == 0)
+@@ -440,7 +445,7 @@ void SwStatsCpu::startFrame(uint32_t frame)
+  */
+ void SwStatsCpu::finishFrame(uint32_t frame, uint32_t bufferId)
+ {
+-	bool valid = frame % kStatPerNumFrames == 0;
++	bool valid = isStatsFrame(frame);
+ 
+ 	if (valid) {
+ 		sharedStats_->sum_ = RGB<uint64_t>({ 0, 0, 0 });
+@@ -671,7 +676,7 @@ void SwStatsCpu::processBayerFrame2(MappedFrameBuffer &in)
+  */
+ void SwStatsCpu::processFrame(uint32_t frame, uint32_t bufferId, MappedFrameBuffer &input)
+ {
+-	if (frame % kStatPerNumFrames) {
++	if (!isStatsFrame(frame)) {
+ 		finishFrame(frame, bufferId);
+ 		return;
+ 	}
+-- 
+2.43.0
+

@@ -1,0 +1,24 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 1 Jan 2027 01:38:36 +0200
+Subject: [PATCH] ipa: simple: s5khm2: Keep the lens away from its stop
+
+Things far away are sharp at about 270, the way down to 0 only knocks.
+---
+ src/ipa/simple/data/s5khm2.yaml | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/src/ipa/simple/data/s5khm2.yaml b/src/ipa/simple/data/s5khm2.yaml
+index 3818b84..20c06b5 100644
+--- a/src/ipa/simple/data/s5khm2.yaml
++++ b/src/ipa/simple/data/s5khm2.yaml
+@@ -16,4 +16,6 @@ algorithms:
+   - Adjust:
+   - Agc:
+   - Af:
++      # far away is at about 270; below 120 the lens comes near its stop
++      min: 120
+ ...
+-- 
+2.43.0
+

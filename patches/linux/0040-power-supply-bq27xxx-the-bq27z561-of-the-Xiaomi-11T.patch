@@ -1,16 +1,16 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
-Date: Thu, 31 Dec 2026 18:45:19 +0200
+Date: Thu, 31 Dec 2026 18:55:34 +0200
 Subject: [PATCH] power: supply: bq27xxx: the bq27z561 of the Xiaomi 11T
 
 AverageCurrent() stays 0 while Current() has the current; the vendor driver uses that one, too.
 It is charging as long as the charger says so.
 ---
- drivers/power/supply/bq27xxx_battery.c | 12 +++++++++++-
- 1 file changed, 11 insertions(+), 1 deletion(-)
+ drivers/power/supply/bq27xxx_battery.c | 18 +++++++++++++++++-
+ 1 file changed, 17 insertions(+), 1 deletion(-)
 
 diff --git a/drivers/power/supply/bq27xxx_battery.c b/drivers/power/supply/bq27xxx_battery.c
-index cd30993b8..d9ba36efd 100644
+index cd30993b8..9962f7933 100644
 --- a/drivers/power/supply/bq27xxx_battery.c
 +++ b/drivers/power/supply/bq27xxx_battery.c
 @@ -486,7 +486,7 @@ static u8
@@ -43,6 +43,19 @@ index cd30993b8..d9ba36efd 100644
  		else if (curr < 0)
  			val_status->intval = POWER_SUPPLY_STATUS_DISCHARGING;
  		else
+@@ -2127,6 +2137,12 @@ static int bq27xxx_battery_get_property(struct power_supply *psy,
+ 	struct bq27xxx_device_info *di = power_supply_get_drvdata(psy);
+ 
+ 	mutex_lock(&di->lock);
++	/*
++	 * Others can ask as soon as the supply is registered, before
++	 * bq27xxx_battery_setup() has stored what the registration returned.
++	 */
++	if (!di->bat)
++		di->bat = psy;
+ 	if (time_is_before_jiffies(di->last_update + 5 * HZ))
+ 		bq27xxx_battery_update_unlocked(di);
+ 	mutex_unlock(&di->lock);
 -- 
 2.43.0
 

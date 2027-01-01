@@ -1,0 +1,137 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 1 Jan 2027 02:27:23 +0200
+Subject: [PATCH] regulator: wl2866d: a supply for the bus
+
+On the Xiaomi 11T the chip feeds the wide and the macro camera and hangs on a bus that is pulled up by the
+supply of the cameras.  With a vin-supply the chip is spoken to only while that one is on.
+---
+ drivers/regulator/wl2866d.c | 68 +++++++++++++++++++++++++++++++++++--
+ 1 file changed, 65 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/regulator/wl2866d.c b/drivers/regulator/wl2866d.c
+index 1cd9deb76..1d8696191 100644
+--- a/drivers/regulator/wl2866d.c
++++ b/drivers/regulator/wl2866d.c
+@@ -22,6 +22,7 @@
+  * probe, from the node's init-voltage.
+  */
+ 
++#include <linux/delay.h>
+ #include <linux/i2c.h>
+ #include <linux/mod_devicetable.h>
+ #include <linux/module.h>
+@@ -51,6 +52,8 @@ struct wl2866d_ldo {
+ 	unsigned int index;	/* the chip's index property */
+ 	u16 offset;		/* which LDO: 0..3 */
+ 	char name[32];
++	u32 init_uv;
++	bool on;		/* only with a vin-supply */
+ };
+ 
+ /*
+@@ -165,11 +168,65 @@ static int wl2866d_write_init_voltage(struct wl2866d_ldo *ldo, u32 uv)
+ 	if (ret)
+ 		dev_err(ldo->dev, "%s: cannot set %u uV: %d\n", ldo->name, uv, ret);
+ 	else
+-		dev_info(ldo->dev, "%s: set to %u uV (vset %u)\n",
++		dev_dbg(ldo->dev, "%s: set to %u uV (vset %u)\n",
+ 			 ldo->name, base + vset * step, vset);
+ 	return ret;
+ }
+ 
++/*
++ * With a vin-supply: what pulls up the bus is off while nothing needs it, and
++ * the chip is out of reach then.  The core turns the supply on before enable()
++ * and off after disable(); nothing else here may touch the chip.
++ */
++#define WL2866D_BUS_DELAY_US	1000
++
++static int wl2866d_ldo_enable_vin(struct regulator_dev *rdev)
++{
++	struct wl2866d_ldo *ldo = rdev_get_drvdata(rdev);
++	int ret;
++
++	fsleep(WL2866D_BUS_DELAY_US);
++
++	if (ldo->init_uv) {
++		ret = wl2866d_write_init_voltage(ldo, ldo->init_uv);
++		if (ret)
++			return ret;
++	}
++
++	ret = regmap_update_bits(ldo->regmap, WL2866D_REG_ENABLE,
++				 1u << ldo->offset, 1u << ldo->offset);
++	if (!ret)
++		ldo->on = true;
++
++	return ret;
++}
++
++static int wl2866d_ldo_disable_vin(struct regulator_dev *rdev)
++{
++	struct wl2866d_ldo *ldo = rdev_get_drvdata(rdev);
++	int ret;
++
++	ret = regmap_update_bits(ldo->regmap, WL2866D_REG_ENABLE,
++				 1u << ldo->offset, 0);
++	if (!ret)
++		ldo->on = false;
++
++	return ret;
++}
++
++static int wl2866d_ldo_is_enabled_vin(struct regulator_dev *rdev)
++{
++	struct wl2866d_ldo *ldo = rdev_get_drvdata(rdev);
++
++	return ldo->on;
++}
++
++static const struct regulator_ops wl2866d_ldo_vin_ops = {
++	.enable = wl2866d_ldo_enable_vin,
++	.disable = wl2866d_ldo_disable_vin,
++	.is_enabled = wl2866d_ldo_is_enabled_vin,
++};
++
+ static int wl2866d_register_ldo(struct wl2866d_ldo *ldo,
+ 				struct device_node *node)
+ {
+@@ -177,6 +234,7 @@ static int wl2866d_register_ldo(struct wl2866d_ldo *ldo,
+ 	struct regulator_init_data *init_data;
+ 	struct regulator_desc *desc;
+ 	const char *name;
++	bool vin = of_property_present(node, "vin-supply");
+ 	u32 init_uv = 0;
+ 	int ret;
+ 
+@@ -198,12 +256,14 @@ static int wl2866d_register_ldo(struct wl2866d_ldo *ldo,
+ 		return -EINVAL;
+ 	}
+ 
+-	if (!of_property_read_u32(node, "init-voltage", &init_uv)) {
++	if (!of_property_read_u32(node, "init-voltage", &init_uv) && !vin) {
+ 		ret = wl2866d_write_init_voltage(ldo, init_uv);
+ 		if (ret)
+ 			return ret;
+ 	}
+ 
++	ldo->init_uv = init_uv;
++
+ 	desc = devm_kzalloc(ldo->dev, sizeof(*desc), GFP_KERNEL);
+ 	if (!desc)
+ 		return -ENOMEM;
+@@ -211,7 +271,9 @@ static int wl2866d_register_ldo(struct wl2866d_ldo *ldo,
+ 	desc->name = ldo->name;
+ 	desc->owner = THIS_MODULE;
+ 	desc->type = REGULATOR_VOLTAGE;
+-	desc->ops = &wl2866d_ldo_ops;
++	desc->ops = vin ? &wl2866d_ldo_vin_ops : &wl2866d_ldo_ops;
++	if (vin)
++		desc->supply_name = "vin";
+ 	/*
+ 	 * One voltage, as the vendor has it: the framework enables and disables
+ 	 * these rails and gets their voltage, it does not set it.
+-- 
+2.43.0
+

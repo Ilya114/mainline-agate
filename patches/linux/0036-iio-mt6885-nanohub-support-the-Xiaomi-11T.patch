@@ -1,20 +1,22 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
-Date: Thu, 31 Dec 2026 18:45:17 +0200
+Date: Thu, 31 Dec 2026 18:55:32 +0200
 Subject: [PATCH] iio: mt6885-nanohub: support the Xiaomi 11T
 
 Other sizes in shared memory, another form of the clock vote, light without the RGBW stream, the
-barometer, a mount matrix, and a compass with its hard-iron offsets and the heading.  No proximity:
+barometer, a mount matrix, and a compass with the heading.  The firmware corrects the magnetic field
+by itself and says how sure it is: keep what it has learned for user space, and take it back after a
+start, as the stock driver does.  No proximity:
 the firmware names no such sensor.  Sensors stay on while somebody reads them.
 
 The bootloader describes the region of the SCP image in its own tree, so ours has no node to compare
 with.  The kernel unmaps the region at boot, which is just as good a sign.
 ---
  drivers/iio/common/mt6885-nanohub/Kconfig   |  12 +-
- drivers/iio/common/mt6885-nanohub/nanohub.c | 583 +++++++++++++++++++-
+ drivers/iio/common/mt6885-nanohub/nanohub.c | 626 +++++++++++++++++++-
  drivers/iio/common/mt6885-nanohub/scp.c     |  58 +-
  drivers/iio/common/mt6885-nanohub/scp.h     |  12 +-
- 4 files changed, 631 insertions(+), 34 deletions(-)
+ 4 files changed, 674 insertions(+), 34 deletions(-)
 
 diff --git a/drivers/iio/common/mt6885-nanohub/Kconfig b/drivers/iio/common/mt6885-nanohub/Kconfig
 index 2d842ba98..53011b25e 100644
@@ -41,7 +43,7 @@ index 2d842ba98..53011b25e 100644
 +	  readings. Other MT6885-family
  	  phones may use incompatible mailbox and shared memory layouts.
 diff --git a/drivers/iio/common/mt6885-nanohub/nanohub.c b/drivers/iio/common/mt6885-nanohub/nanohub.c
-index b68e81a90..196b27a0d 100644
+index b68e81a90..466111713 100644
 --- a/drivers/iio/common/mt6885-nanohub/nanohub.c
 +++ b/drivers/iio/common/mt6885-nanohub/nanohub.c
 @@ -4,13 +4,22 @@
@@ -84,7 +86,7 @@ index b68e81a90..196b27a0d 100644
  #define CHRE_CFG_DATA	3
  #define CHRE_CFG_SIZE	48
  #define CALIBRATION_FILE "mediatek/cph2201-nanohub-cal.bin"
-@@ -41,25 +53,46 @@
+@@ -41,25 +53,50 @@
  #define HUB_SET_CUST	5
  #define HUB_SENSOR_INFO	12
  #define HUB_NAME_LEN	16
@@ -97,6 +99,10 @@ index b68e81a90..196b27a0d 100644
  #define HUB_TIMEOUT_MS	500
 +/* A sensor nobody asks about any more goes off after this time. */
 +#define HUB_IDLE_MS	5000
++/* the second byte of an event */
++#define EVENT_DATA	0
++#define EVENT_BIAS	2
++#define EVENT_CALIBRATION 3
  #define FIFO_HEADER	16
  #define FIFO_EVENT_SIZE	44
  #define FIFO_BYTES	rounddown(NANOHUB_FIFO_SIZE - FIFO_HEADER, FIFO_EVENT_SIZE)
@@ -131,7 +137,7 @@ index b68e81a90..196b27a0d 100644
  	struct mutex lock;
  	struct completion initialized;
  	struct completion response;
-@@ -71,8 +104,10 @@ struct mt6885_hub {
+@@ -71,8 +108,16 @@ struct mt6885_hub {
  	wait_queue_head_t events;
  	u32 rp;
  	u32 wp;
@@ -139,12 +145,18 @@ index b68e81a90..196b27a0d 100644
 -	char names[TYPE_LIGHT + 1][HUB_NAME_LEN + 1];
 +	struct mt6885_sample samples[TYPE_MAX + 1];
 +	char names[TYPE_MAX + 1][HUB_NAME_LEN + 1];
-+	/* what the magnets of the phone itself add, 0.01 microtesla */
-+	int magn_bias[3];
++	/*
++	 * The firmware finds out by itself what the magnets of the phone add, and
++	 * its values are without it.  It tells the result, three numbers for the
++	 * offset and six of its own, to get them back after the next start.
++	 */
++	__le32 magn_cal[9];
++	/* 0 to 3, as in Android: nothing known, low, medium, high */
++	u8 magn_accuracy;
  };
  
  static void mt6885_receive(struct mt6885_client *client, u32 id, const u8 *data, u32 len)
-@@ -237,13 +272,23 @@ static int mt6885_config(struct mt6885_hub *hub, u8 type, u8 action, u32 rate, c
+@@ -237,13 +282,23 @@ static int mt6885_config(struct mt6885_hub *hub, u8 type, u8 action, u32 rate, c
  
  static int mt6885_sensor_power(struct mt6885_hub *hub, u8 type, bool enable)
  {
@@ -170,7 +182,30 @@ index b68e81a90..196b27a0d 100644
  }
  
  /*
-@@ -302,6 +347,7 @@ static bool mt6885_decode(struct mt6885_sample *sample, const u8 *event)
+@@ -291,6 +346,22 @@ static void mt6885_apply_calibration(struct mt6885_hub *hub)
+ 	release_firmware(fw);
+ }
+ 
++/* What the firmware has learned about the magnetic field, or the accuracy of a value. */
++static void mt6885_decode_magn(struct mt6885_hub *hub, const u8 *event)
++{
++	switch (event[1]) {
++	case EVENT_DATA:
++		hub->magn_accuracy = min(get_unaligned_le32(event + 40), 3);
++		break;
++	case EVENT_BIAS:
++		memcpy(hub->magn_cal, event + 24, 3 * sizeof(__le32));
++		break;
++	case EVENT_CALIBRATION:
++		memcpy(hub->magn_cal + 3, event + 12, 6 * sizeof(__le32));
++		break;
++	}
++}
++
+ static bool mt6885_decode(struct mt6885_sample *sample, const u8 *event)
+ {
+ 	u64 timestamp = get_unaligned_le64(event + 4);
+@@ -302,6 +373,7 @@ static bool mt6885_decode(struct mt6885_sample *sample, const u8 *event)
  	for (i = 0; i < ARRAY_SIZE(sample->values); i++)
  		sample->values[i] = get_unaligned_le32(event + 12 + i * 4);
  	sample->timestamp = timestamp;
@@ -178,7 +213,7 @@ index b68e81a90..196b27a0d 100644
  	return true;
  }
  
-@@ -310,7 +356,7 @@ static int mt6885_sample_fifo(struct mt6885_hub *hub, u8 type)
+@@ -310,7 +382,7 @@ static int mt6885_sample_fifo(struct mt6885_hub *hub, u8 type)
  	unsigned long timeout = msecs_to_jiffies(HUB_TIMEOUT_MS);
  	void __iomem *fifo = hub->client.fifo;
  	u8 event[FIFO_EVENT_SIZE];
@@ -187,7 +222,7 @@ index b68e81a90..196b27a0d 100644
  	bool found = false;
  	u32 wp;
  
-@@ -377,6 +423,120 @@ static int mt6885_sample_once(struct mt6885_hub *hub, u8 type)
+@@ -377,6 +449,122 @@ static int mt6885_sample_once(struct mt6885_hub *hub, u8 type)
  	return 0;
  }
  
@@ -214,8 +249,11 @@ index b68e81a90..196b27a0d 100644
 +		for (i = 0; i < hub->info->num_sensors; i++) {
 +			u8 type = hub->info->sensors[i];
 +
-+			if (event[0] == type - 1 && hub->samples[type].running)
-+				mt6885_decode(&hub->samples[type], event);
++			if (event[0] != type - 1 || !hub->samples[type].running)
++				continue;
++			if (type == TYPE_MAGN)
++				mt6885_decode_magn(hub, event);
++			mt6885_decode(&hub->samples[type], event);
 +		}
 +	}
 +	writel(wp, fifo);
@@ -300,26 +338,14 @@ index b68e81a90..196b27a0d 100644
 +static int mt6885_value(struct mt6885_hub *hub, const struct iio_chan_spec *chan)
 +{
 +	int axis = chan->modified ? chan->channel2 - IIO_MOD_X : 0;
-+	int value = hub->samples[chan->address].values[axis];
 +
-+	return chan->type == IIO_MAGN ? value - hub->magn_bias[axis] : value;
++	return hub->samples[chan->address].values[axis];
 +}
 +
  static int mt6885_read_raw(struct iio_dev *indio_dev, const struct iio_chan_spec *chan,
  			   int *val, int *val2, long mask)
  {
-@@ -384,6 +544,10 @@ static int mt6885_read_raw(struct iio_dev *indio_dev, const struct iio_chan_spec
- 	struct mt6885_sample *sample = &hub->samples[chan->address];
- 	int ret;
- 
-+	if (mask == IIO_CHAN_INFO_CALIBBIAS) {
-+		*val = hub->magn_bias[chan->channel2 - IIO_MOD_X];
-+		return IIO_VAL_INT;
-+	}
- 	if (mask == IIO_CHAN_INFO_SCALE) {
- 		*val = 0;
- 		switch (chan->type) {
-@@ -393,6 +557,9 @@ static int mt6885_read_raw(struct iio_dev *indio_dev, const struct iio_chan_spec
+@@ -393,6 +581,9 @@ static int mt6885_read_raw(struct iio_dev *indio_dev, const struct iio_chan_spec
  		case IIO_ANGL_VEL:
  			*val2 = 1;	/* microradians/s to radians/s */
  			break;
@@ -329,7 +355,7 @@ index b68e81a90..196b27a0d 100644
  		case IIO_MAGN:
  			*val2 = 100;	/* 0.01 microtesla to gauss */
  			break;
-@@ -401,19 +568,41 @@ static int mt6885_read_raw(struct iio_dev *indio_dev, const struct iio_chan_spec
+@@ -401,16 +592,23 @@ static int mt6885_read_raw(struct iio_dev *indio_dev, const struct iio_chan_spec
  		}
  		return IIO_VAL_INT_PLUS_MICRO;
  	}
@@ -355,25 +381,7 @@ index b68e81a90..196b27a0d 100644
  	return IIO_VAL_INT;
  }
  
-+static int mt6885_write_raw(struct iio_dev *indio_dev, const struct iio_chan_spec *chan,
-+			    int val, int val2, long mask)
-+{
-+	struct mt6885_hub *hub = iio_priv(indio_dev);
-+
-+	if (mask != IIO_CHAN_INFO_CALIBBIAS || chan->type != IIO_MAGN)
-+		return -EINVAL;
-+	/* the sensor itself ends at 4.9 millitesla */
-+	if (val2 || abs(val) > 500000)
-+		return -EINVAL;
-+	guard(mutex)(&hub->lock);
-+	hub->magn_bias[chan->channel2 - IIO_MOD_X] = val;
-+	return 0;
-+}
-+
- #define HUB_AXIS(_type, _mod, _id) { \
- 	.type = _type, .modified = 1, .channel2 = IIO_MOD_##_mod, .address = _id, \
- 	.info_mask_separate = BIT(IIO_CHAN_INFO_RAW), \
-@@ -437,6 +626,53 @@ static const struct iio_chan_spec mt6885_channels[] = {
+@@ -437,6 +635,46 @@ static const struct iio_chan_spec mt6885_channels[] = {
  	},
  };
  
@@ -395,13 +403,6 @@ index b68e81a90..196b27a0d 100644
 +	.ext_info = mt6885_motion_info, \
 +}
 +
-+#define HUB_AXIS_MAGN(_mod) { \
-+	.type = IIO_MAGN, .modified = 1, .channel2 = IIO_MOD_##_mod, .address = TYPE_MAGN, \
-+	.info_mask_separate = BIT(IIO_CHAN_INFO_RAW) | BIT(IIO_CHAN_INFO_CALIBBIAS), \
-+	.info_mask_shared_by_type = BIT(IIO_CHAN_INFO_SCALE), \
-+	.ext_info = mt6885_motion_info, \
-+}
-+
 +static const struct iio_chan_spec agate_channels[] = {
 +	HUB_AXIS_MOUNTED(IIO_ACCEL, X, TYPE_ACCEL),
 +	HUB_AXIS_MOUNTED(IIO_ACCEL, Y, TYPE_ACCEL),
@@ -409,9 +410,9 @@ index b68e81a90..196b27a0d 100644
 +	HUB_AXIS_MOUNTED(IIO_ANGL_VEL, X, TYPE_GYRO),
 +	HUB_AXIS_MOUNTED(IIO_ANGL_VEL, Y, TYPE_GYRO),
 +	HUB_AXIS_MOUNTED(IIO_ANGL_VEL, Z, TYPE_GYRO),
-+	HUB_AXIS_MAGN(X),
-+	HUB_AXIS_MAGN(Y),
-+	HUB_AXIS_MAGN(Z),
++	HUB_AXIS_MOUNTED(IIO_MAGN, X, TYPE_MAGN),
++	HUB_AXIS_MOUNTED(IIO_MAGN, Y, TYPE_MAGN),
++	HUB_AXIS_MOUNTED(IIO_MAGN, Z, TYPE_MAGN),
 +	{
 +		.type = IIO_LIGHT,
 +		.address = TYPE_LIGHT,
@@ -427,11 +428,7 @@ index b68e81a90..196b27a0d 100644
  static int mt6885_read_label(struct iio_dev *indio_dev, const struct iio_chan_spec *chan,
  			     char *label)
  {
-@@ -450,12 +686,222 @@ static int mt6885_read_label(struct iio_dev *indio_dev, const struct iio_chan_sp
- 
- static const struct iio_info mt6885_info = {
- 	.read_raw = mt6885_read_raw,
-+	.write_raw = mt6885_write_raw,
+@@ -453,9 +691,217 @@ static const struct iio_info mt6885_info = {
  	.read_label = mt6885_read_label,
  };
  
@@ -446,6 +443,7 @@ index b68e81a90..196b27a0d 100644
 +	struct iio_trigger *trig;
 +	struct iio_dev *indio_dev;
 +	struct delayed_work work;
++	bool started;
 +	struct {
 +		s32 heading;
 +		aligned_s64 timestamp;
@@ -487,10 +485,10 @@ index b68e81a90..196b27a0d 100644
 + */
 +static int mt6885_heading(struct mt6885_hub *hub, int *heading)
 +{
-+	const s32 *a = hub->samples[TYPE_ACCEL].values, *raw = hub->samples[TYPE_MAGN].values;
-+	s64 east[3], north, m[3];
++	const s32 *a = hub->samples[TYPE_ACCEL].values, *m = hub->samples[TYPE_MAGN].values;
++	s64 east[3], north;
 +	u32 g;
-+	int i, ret;
++	int ret;
 +
 +	lockdep_assert_held(&hub->lock);
 +	ret = mt6885_sample_running(hub, TYPE_ACCEL);
@@ -503,11 +501,9 @@ index b68e81a90..196b27a0d 100644
 +	/* falling, or shaken */
 +	if (g < 5000 || g > 20000)
 +		return -EAGAIN;
-+	for (i = 0; i < 3; i++)
-+		m[i] = raw[i] - hub->magn_bias[i];
-+	east[0] = m[1] * a[2] - m[2] * a[1];
-+	east[1] = m[2] * a[0] - m[0] * a[2];
-+	east[2] = m[0] * a[1] - m[1] * a[0];
++	east[0] = (s64)m[1] * a[2] - (s64)m[2] * a[1];
++	east[1] = (s64)m[2] * a[0] - (s64)m[0] * a[2];
++	east[2] = (s64)m[0] * a[1] - (s64)m[1] * a[0];
 +	north = div_s64(a[2] * east[0] - a[0] * east[2], g);
 +	if (!east[1] && !north)
 +		return -EAGAIN;
@@ -515,26 +511,27 @@ index b68e81a90..196b27a0d 100644
 +	return 0;
 +}
 +
-+static bool mt6885_compass_ready(struct mt6885_hub *hub)
-+{
-+	return hub->magn_bias[0] || hub->magn_bias[1] || hub->magn_bias[2];
-+}
-+
 +static irqreturn_t mt6885_compass_handler(int irq, void *p)
 +{
 +	struct iio_poll_func *pf = p;
 +	struct iio_dev *indio_dev = pf->indio_dev;
 +	struct mt6885_compass *compass = iio_priv(indio_dev);
-+	int heading, ret = -ENODATA;
++	int heading;
 +
-+	scoped_guard(mutex, &compass->hub->lock)
-+		if (mt6885_compass_ready(compass->hub))
-+			ret = mt6885_heading(compass->hub, &heading);
-+	if (!ret) {
-+		compass->scan.heading = heading / 100;
-+		iio_push_to_buffers_with_timestamp(indio_dev, &compass->scan,
-+						   iio_get_time_ns(indio_dev));
++	/*
++	 * iio-sensor-proxy gives up a device without data in the first half second, which
++	 * is too short for both sensors to start: the first report has no measurement.
++	 * Later a failed one repeats the last heading, or an empty buffer would keep the
++	 * sensors on.  Like Android, report a heading the firmware is not sure of too:
++	 * it can only learn while somebody reads.
++	 */
++	if (compass->started) {
++		guard(mutex)(&compass->hub->lock);
++		if (!mt6885_heading(compass->hub, &heading))
++			compass->scan.heading = heading / 100;
 +	}
++	compass->started = true;
++	iio_push_to_buffers_with_timestamp(indio_dev, &compass->scan, iio_get_time_ns(indio_dev));
 +	iio_trigger_notify_done(indio_dev->trig);
 +	return IRQ_HANDLED;
 +}
@@ -557,10 +554,12 @@ index b68e81a90..196b27a0d 100644
 +{
 +	struct mt6885_compass *compass = iio_trigger_get_drvdata(trig);
 +
-+	if (on)
++	if (on) {
++		compass->started = false;
 +		queue_delayed_work(system_freezable_wq, &compass->work, 0);
-+	else
++	} else {
 +		cancel_delayed_work_sync(&compass->work);
++	}
 +	return 0;
 +}
 +
@@ -581,11 +580,8 @@ index b68e81a90..196b27a0d 100644
 +		*val2 = 100000;		/* tenths of a degree */
 +		return IIO_VAL_INT_PLUS_MICRO;
 +	case IIO_CHAN_INFO_RAW:
-+		scoped_guard(mutex, &compass->hub->lock) {
-+			if (!mt6885_compass_ready(compass->hub))
-+				return -ENODATA;
++		scoped_guard(mutex, &compass->hub->lock)
 +			ret = mt6885_heading(compass->hub, val);
-+		}
 +		*val /= 100;
 +		return ret ?: IIO_VAL_INT;
 +	default:
@@ -676,7 +672,7 @@ index b68e81a90..196b27a0d 100644
  
  		ret = mt6885_sensor_cmd(hub, type - 1, HUB_SET_CUST);
  		if (ret || hub->reply_size < 8 + HUB_NAME_LEN ||
-@@ -501,20 +954,116 @@ static int mt6885_nanohub_probe(struct platform_device *pdev)
+@@ -501,20 +954,159 @@ static int mt6885_nanohub_probe(struct platform_device *pdev)
  		dev_info(dev, "sensor %u %s\n", type, hub->names[type]);
  	}
  
@@ -702,7 +698,7 @@ index b68e81a90..196b27a0d 100644
 +	return 0;
 +}
 +
-+/* One moment of the acceleration and of the magnetic field without any correction. */
++/* One moment of the acceleration and of the magnetic field, and how sure the latter is. */
 +static ssize_t motion_show(struct device *dev, struct device_attribute *attr, char *buf)
 +{
 +	struct mt6885_hub *hub = dev_get_drvdata(dev);
@@ -717,9 +713,51 @@ index b68e81a90..196b27a0d 100644
 -		dev_info(dev, "NanoHub initialized, sensor FIFO configured\n");
 -	return ret;
 +		ret = mt6885_sample_running(hub, TYPE_MAGN);
-+	return ret ?: sysfs_emit(buf, "%d %d %d %d %d %d\n", a[0], a[1], a[2], m[0], m[1], m[2]);
- }
++	return ret ?: sysfs_emit(buf, "%d %d %d %d %d %d %u\n",
++				 a[0], a[1], a[2], m[0], m[1], m[2], hub->magn_accuracy);
++}
 +static DEVICE_ATTR_ADMIN_RO(motion);
++
++/* Nine numbers of the firmware, see magn_cal: read before switching off, write after a start. */
++static ssize_t magn_calibration_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	struct mt6885_hub *hub = dev_get_drvdata(dev);
++	int i, len = 0;
++
++	guard(mutex)(&hub->lock);
++	for (i = 0; i < ARRAY_SIZE(hub->magn_cal); i++)
++		len += sysfs_emit_at(buf, len, "%d%c", (s32)le32_to_cpu(hub->magn_cal[i]),
++				     i < ARRAY_SIZE(hub->magn_cal) - 1 ? ' ' : '\n');
++	return len;
++}
++
++static ssize_t magn_calibration_store(struct device *dev, struct device_attribute *attr,
++				      const char *buf, size_t count)
++{
++	struct mt6885_hub *hub = dev_get_drvdata(dev);
++	u8 cfg[CHRE_CFG_SIZE] = {};
++	__le32 cal[ARRAY_SIZE(hub->magn_cal)];
++	s32 v[ARRAY_SIZE(hub->magn_cal)];
++	int i, ret;
++
++	if (!hub->info->keep_running)
++		return -EOPNOTSUPP;
++	if (sscanf(buf, "%d %d %d %d %d %d %d %d %d", &v[0], &v[1], &v[2], &v[3], &v[4],
++		   &v[5], &v[6], &v[7], &v[8]) != ARRAY_SIZE(v))
++		return -EINVAL;
++	for (i = 0; i < ARRAY_SIZE(v); i++)
++		cal[i] = cpu_to_le32(v[i]);
++	static_assert(sizeof(cal) <= sizeof(cfg));
++	memcpy(cfg, cal, sizeof(cal));
++
++	guard(mutex)(&hub->lock);
++	ret = mt6885_config(hub, TYPE_MAGN, CHRE_CFG_DATA, 0, cfg);
++	if (ret)
++		return ret;
++	memcpy(hub->magn_cal, cal, sizeof(cal));
++	return count;
++}
++static DEVICE_ATTR_ADMIN_RW(magn_calibration);
 +
 +/* All sensors the firmware has a name for, by Android type: more than have a channel. */
 +static ssize_t firmware_sensors_show(struct device *dev, struct device_attribute *attr, char *buf)
@@ -749,6 +787,7 @@ index b68e81a90..196b27a0d 100644
 +static struct attribute *mt6885_nanohub_attrs[] = {
 +	&dev_attr_firmware_sensors.attr,
 +	&dev_attr_motion.attr,
++	&dev_attr_magn_calibration.attr,
 +	NULL
 +};
 +ATTRIBUTE_GROUPS(mt6885_nanohub);
@@ -762,8 +801,8 @@ index b68e81a90..196b27a0d 100644
 +	guard(mutex)(&hub->lock);
 +	mt6885_stop_sensors(hub, true);
 +	return 0;
-+}
-+
+ }
+ 
 +static DEFINE_SIMPLE_DEV_PM_OPS(mt6885_nanohub_pm, mt6885_nanohub_suspend, NULL);
 +
 +static const u8 cph2201_sensors[] = { TYPE_ACCEL, TYPE_GYRO, TYPE_MAGN, TYPE_LIGHT };
@@ -791,7 +830,7 @@ index b68e81a90..196b27a0d 100644
 +	.light_stream = TYPE_LIGHT,
 +	.keep_running = true,
 +};
- 
++
  static const struct of_device_id mt6885_nanohub_match[] = {
 -	{ .compatible = "oppo,cph2201-nanohub" },
 +	{ .compatible = "oppo,cph2201-nanohub", .data = &cph2201_info },
@@ -799,7 +838,7 @@ index b68e81a90..196b27a0d 100644
  	{ }
  };
  
-@@ -524,6 +1073,8 @@ static struct platform_driver mt6885_nanohub_driver = {
+@@ -524,6 +1116,8 @@ static struct platform_driver mt6885_nanohub_driver = {
  		.name = "mt6885-nanohub",
  		.of_match_table = mt6885_nanohub_match,
  		.probe_type = PROBE_PREFER_ASYNCHRONOUS,

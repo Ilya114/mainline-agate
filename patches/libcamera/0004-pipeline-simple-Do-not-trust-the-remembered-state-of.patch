@@ -1,0 +1,51 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 1 Jan 2027 01:35:59 +0200
+Subject: [PATCH] pipeline: simple: Do not trust the remembered state of the
+ links
+
+With two sensors on one receiver chain, "cam -l" in one process leaves the
+links of the last camera behind, while a media server still believes in
+those of its own camera and starts a pipeline that is not connected.
+---
+ src/libcamera/pipeline/simple/simple.cpp | 10 +++++++---
+ 1 file changed, 7 insertions(+), 3 deletions(-)
+
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index 449d992..10faa5b 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -803,6 +803,11 @@ int SimpleCameraData::setupLinks()
+ 	 * need to process the link in the context of the sink entity, so
+ 	 * record the source link of the current entity as the sink link of the
+ 	 * next entity, and skip the first entity in the loop.
++	 *
++	 * Set the links even if they seem to be right: the flags are those of
++	 * the last change made here, and another process that has listed the
++	 * cameras since then leaves the links of its last camera behind. The
++	 * kernel does nothing for a link that is in the wanted state.
+ 	 */
+ 	MediaLink *sinkLink = nullptr;
+ 
+@@ -826,8 +831,7 @@ int SimpleCameraData::setupLinks()
+ 				if (link == sinkLink)
+ 					continue;
+ 
+-				if ((link->flags() & MEDIA_LNK_FL_ENABLED) &&
+-				    !(link->flags() & MEDIA_LNK_FL_IMMUTABLE)) {
++				if (!(link->flags() & MEDIA_LNK_FL_IMMUTABLE)) {
+ 					ret = link->setEnabled(false);
+ 					if (ret < 0)
+ 						return ret;
+@@ -835,7 +839,7 @@ int SimpleCameraData::setupLinks()
+ 			}
+ 		}
+ 
+-		if (!(sinkLink->flags() & MEDIA_LNK_FL_ENABLED)) {
++		if (!(sinkLink->flags() & MEDIA_LNK_FL_IMMUTABLE)) {
+ 			ret = sinkLink->setEnabled(true);
+ 			if (ret < 0)
+ 				return ret;
+-- 
+2.43.0
+

@@ -715,7 +715,7 @@ index 000000000..384af75ee
 +}
 diff --git a/tools/agate/mkboot.py b/tools/agate/mkboot.py
 new file mode 100644
-index 000000000..4704d296b
+index 000000000..87a3dac31
 --- /dev/null
 +++ b/tools/agate/mkboot.py
 @@ -0,0 +1,191 @@
@@ -850,7 +850,7 @@ index 000000000..4704d296b
 +              ('sbin/bootloader', 0o120777, b'/init', (0, 0))]
 +    files += [tool('sbin/' + n, 'arch/' + n) for n in (
 +        'agate-phone-setup',
-+        'agate-wifi-files', 'agate-wireless', 'agate-modem', 'agate-call', 'agate-sleep', 'agate-compass', 'agate-camera')]
++        'agate-wifi-files', 'agate-wireless', 'agate-modem', 'agate-call', 'agate-sleep', 'agate-camera')]
 +    # only for a new installation, see mkarch.py
 +    files += [tool('usr/share/agate/install/' + n, 'arch/' + n) for n in ('agate-firstboot', 'agate-setup')]
 +    # for mkarch.py and agate-update

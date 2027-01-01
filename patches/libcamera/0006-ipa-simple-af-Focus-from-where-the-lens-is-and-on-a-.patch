@@ -1,0 +1,764 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 1 Jan 2027 01:54:54 +0200
+Subject: [PATCH] ipa: simple: af: Focus from where the lens is, and on a point
+
+The lens climbs from its place to the sharper side instead of going from one
+end to the other each time, which takes half as many moves and makes less
+noise.  A new scan needs a larger and longer change of the picture.
+
+The sharpness is measured in 15 x 15 zones, so that the new control
+debug::AfPoint can choose the ones around a point that was touched.
+
+The GPU debayer scales the frame, while the statistics were made from its top
+left corner in the size of the output: exposure, white balance and focus did
+not see the rest of the picture.  They now get the part that is shown, and a
+cropped picture shows the middle of the frame instead of its edge.
+---
+ .../internal/software_isp/swisp_stats.h       |  16 +-
+ .../internal/software_isp/swstats_cpu.h       |  17 +-
+ src/ipa/simple/algorithms/af.cpp              | 243 +++++++++++++++---
+ src/ipa/simple/algorithms/af.h                |  28 +-
+ src/libcamera/control_ids_debug.yaml          |  14 +-
+ src/libcamera/software_isp/debayer_egl.cpp    |  26 +-
+ src/libcamera/software_isp/debayer_egl.h      |   1 +
+ src/libcamera/software_isp/swstats_cpu.cpp    |  66 ++---
+ 8 files changed, 323 insertions(+), 88 deletions(-)
+
+diff --git a/include/libcamera/internal/software_isp/swisp_stats.h b/include/libcamera/internal/software_isp/swisp_stats.h
+index b83cc82..dd15428 100644
+--- a/include/libcamera/internal/software_isp/swisp_stats.h
++++ b/include/libcamera/internal/software_isp/swisp_stats.h
+@@ -43,20 +43,28 @@ struct SwIspStats {
+ 	 * \brief A histogram of luminance values of all the sampled pixels
+ 	 */
+ 	Histogram yHistogram;
++	/**
++	 * \brief Number of zones the frame has in each direction for the focus
++	 */
++	static constexpr unsigned int kFocusZones = 15;
++	/**
++	 * \brief Zones of the frame, line by line
++	 */
++	using FocusZones = std::array<uint64_t, kFocusZones * kFocusZones>;
+ 	/**
+ 	 * \brief Sum of the squared differences between neighbouring samples in
+-	 *        the middle of the frame, a measure of the sharpness
++	 *        each zone, a measure of the sharpness
+ 	 */
+-	uint64_t focusEnergy;
++	FocusZones focusEnergy;
+ 	/**
+ 	 * \brief Sum of the samples focusEnergy was calculated from
+ 	 */
+-	uint64_t focusSum;
++	FocusZones focusSum;
+ 	/**
+ 	 * \brief Number of samples focusEnergy was calculated from, 0 if the
+ 	 *        format is not supported
+ 	 */
+-	uint64_t focusCount;
++	FocusZones focusCount;
+ };
+ 
+ } /* namespace libcamera */
+diff --git a/include/libcamera/internal/software_isp/swstats_cpu.h b/include/libcamera/internal/software_isp/swstats_cpu.h
+index 8cfd0f3..aa3ecd9 100644
+--- a/include/libcamera/internal/software_isp/swstats_cpu.h
++++ b/include/libcamera/internal/software_isp/swstats_cpu.h
+@@ -87,6 +87,7 @@ public:
+ 
+ private:
+ 	using statsProcessFn = void (SwStatsCpu::*)(const uint8_t *src[], SwIspStats &stats);
++	using focusProcessFn = void (SwStatsCpu::*)(unsigned int row, const uint8_t *src[], SwIspStats &stats);
+ 	using processFrameFn = void (SwStatsCpu::*)(MappedFrameBuffer &in);
+ 
+ 	int setupStandardBayerOrder(BayerFormat::Order order);
+@@ -105,14 +106,18 @@ private:
+ 
+ 	/* Sharpness, unpacked formats only */
+ 	template<typename pixel_t>
+-	void focusUnpackedLine0(const uint8_t *src[], SwIspStats &stats);
++	void focusUnpackedLine0(unsigned int row, const uint8_t *src[], SwIspStats &stats);
+ 	void focusLine(unsigned int y, const uint8_t *src[], SwIspStats &stats)
+ 	{
+-		if (!focus0_ || y < static_cast<unsigned int>(focusWindow_.y) ||
+-		    y >= (focusWindow_.y + focusWindow_.height))
++		unsigned int row;
++
++		if (!focus0_ || !focusZone_.height ||
++		    y < static_cast<unsigned int>(window_.y))
+ 			return;
+ 
+-		(this->*focus0_)(src, stats);
++		row = (y - window_.y) / focusZone_.height;
++		if (row < SwIspStats::kFocusZones)
++			(this->*focus0_)(row, src, stats);
+ 	}
+ 
+ 	void processBayerFrame2(MappedFrameBuffer &in);
+@@ -122,13 +127,13 @@ private:
+ 	/* Variables set by configure(), used every line */
+ 	statsProcessFn stats0_;
+ 	statsProcessFn stats2_;
+-	statsProcessFn focus0_ = nullptr;
++	focusProcessFn focus0_ = nullptr;
+ 	bool swapLines_;
+ 
+ 	unsigned int ySkipMask_;
+ 
+ 	Rectangle window_;
+-	Rectangle focusWindow_;
++	Size focusZone_;
+ 	std::vector<uint8_t> lineBuffer_;
+ 
+ 	Size patternSize_;
+diff --git a/src/ipa/simple/algorithms/af.cpp b/src/ipa/simple/algorithms/af.cpp
+index dad7741..cdca84a 100644
+--- a/src/ipa/simple/algorithms/af.cpp
++++ b/src/ipa/simple/algorithms/af.cpp
+@@ -2,9 +2,10 @@
+ /*
+  * Autofocus by contrast
+  *
+- * The lens goes from one end towards the other in large steps until the middle
+- * of the picture gets clearly less sharp again, then in small steps around the
+- * best place. In continuous mode this starts again when the picture has changed.
++ * The lens starts where it is and goes, in large steps, to the side on which the
++ * picture gets sharper until it has passed the best place, then in small steps
++ * around that place. Only when no side is better does it go all the way. In
++ * continuous mode this starts again when the picture has changed.
+  */
+ 
+ #include "af.h"
+@@ -29,23 +30,33 @@ namespace ipa::soft::algorithms {
+ static constexpr unsigned int kSettleMax = 6;
+ /* Below this part of the best sharpness the best place has been passed */
+ static constexpr double kPassed = 0.7;
++/* When climbing, one place this much worse is enough, else it takes two */
++static constexpr double kWorse = 0.9;
+ /* The best place has to be this much sharper than the worst one */
+ static constexpr double kMinContrast = 1.25;
++/* A climb that found less than this has only seen noise */
++static constexpr double kMinClimb = 1.15;
+ /* Statistics that have to differ before a new scan */
+-static constexpr unsigned int kChangedFocused = 3;
+-static constexpr unsigned int kChangedFailed = 8;
++static constexpr unsigned int kChangedFocused = 5;
++static constexpr unsigned int kChangedFailed = 20;
++static constexpr unsigned int kChangedPoint = 12;
+ /*
+  * A lamp that goes on or off does not change the distance. No new scan until
+  * the exposure has followed and a picture with flash is taken.
+  */
+ static constexpr unsigned int kLampHold = 14;
+ 
++/* controls::debug::AfPoint, 1000 * y + x in thousandths */
++static constexpr int32_t kPointMax = 999999;
++static constexpr int32_t kPointCentre = 500500;
++
+ int Af::init(IPAContext &context, const ValueNode &tuningData)
+ {
+ 	min_ = tuningData["min"].get<int32_t>(min_);
+ 	max_ = tuningData["max"].get<int32_t>(max_);
+ 	coarse_ = std::max(tuningData["coarse"].get<int32_t>(coarse_), 1);
+ 	fine_ = std::max(tuningData["fine"].get<int32_t>(fine_), 1);
++	start_ = tuningData["start"].get<int32_t>(start_);
+ 
+ 	const std::array<ControlValue, 2> modes{ {
+ 		ControlValue(static_cast<int32_t>(controls::AfModeAuto)),
+@@ -56,6 +67,8 @@ int Af::init(IPAContext &context, const ValueNode &tuningData)
+ 			    ControlValue(static_cast<int32_t>(controls::AfModeContinuous)));
+ 	context.ctrlMap[&controls::AfTrigger] =
+ 		ControlInfo(Span<const ControlValue>(controls::AfTriggerValues));
++	context.ctrlMap[&controls::debug::AfPoint] =
++		ControlInfo(0, kPointMax, kPointCentre);
+ 
+ 	return 0;
+ }
+@@ -69,6 +82,7 @@ int Af::configure([[maybe_unused]] IPAContext &context, const IPAConfigInfo &con
+ 	}
+ 
+ 	continuous_ = true;
++	setCentre();
+ 	restart();
+ 
+ 	return 0;
+@@ -100,6 +114,12 @@ void Af::queueRequest([[maybe_unused]] IPAContext &context,
+ 		else if (!scanning)
+ 			restart();
+ 	}
++
++	const auto &point = controls.get(controls::debug::AfPoint);
++	if (point && *point >= 0 && *point <= kPointMax) {
++		setPoint(*point);
++		restart();
++	}
+ }
+ 
+ void Af::restart()
+@@ -110,6 +130,56 @@ void Af::restart()
+ 	lastBrightness_ = 0;
+ }
+ 
++/* A third of the width and height */
++void Af::setCentre()
++{
++	constexpr unsigned int first = SwIspStats::kFocusZones / 3;
++	constexpr unsigned int last = SwIspStats::kFocusZones - 1 - first;
++
++	window_ = { first, first, last, last };
++	pointed_ = false;
++}
++
++/* The zone that holds the point and those around it */
++void Af::setPoint(int32_t point)
++{
++	constexpr unsigned int zones = SwIspStats::kFocusZones;
++	unsigned int x = std::clamp((point % 1000) * zones / 1000, 1U, zones - 2);
++	unsigned int y = std::clamp((point / 1000) * zones / 1000, 1U, zones - 2);
++
++	window_ = { x - 1, y - 1, x + 1, y + 1 };
++	pointed_ = true;
++
++	LOG(IPASoftAf, Info) << "Focus on " << point % 1000 << "," << point / 1000;
++}
++
++bool Af::measure(const SwIspStats &stats, unsigned int black,
++		 double &sharpness, double &brightness) const
++{
++	uint64_t energy = 0;
++	uint64_t sum = 0;
++	uint64_t count = 0;
++
++	for (unsigned int y = window_.y0; y <= window_.y1; y++) {
++		for (unsigned int x = window_.x0; x <= window_.x1; x++) {
++			unsigned int zone = y * SwIspStats::kFocusZones + x;
++
++			energy += stats.focusEnergy[zone];
++			sum += stats.focusSum[zone];
++			count += stats.focusCount[zone];
++		}
++	}
++
++	if (!count)
++		return false;
++
++	brightness = std::max(static_cast<double>(sum) / count - black, 1.0);
++	sharpness = static_cast<double>(energy) / count / (brightness * brightness);
++	sharpness = std::max(sharpness, 1e-9);
++
++	return true;
++}
++
+ void Af::move(IPAContext &context, int32_t position)
+ {
+ 	target_ = std::clamp(position, min_, max_);
+@@ -117,8 +187,13 @@ void Af::move(IPAContext &context, int32_t position)
+ }
+ 
+ /* The top of the parabola through the sharpest place and its neighbours */
+-int32_t Af::bestPosition() const
++int32_t Af::bestPosition()
+ {
++	std::sort(samples_.begin(), samples_.end(),
++		  [](const Sample &a, const Sample &b) {
++			  return a.position < b.position;
++		  });
++
+ 	size_t best = 0;
+ 	for (size_t i = 1; i < samples_.size(); i++) {
+ 		if (samples_[i].sharpness > samples_[best].sharpness)
+@@ -140,62 +215,153 @@ int32_t Af::bestPosition() const
+ 	return position + std::lround(shift * (samples_[best + 1].position - position));
+ }
+ 
++/* The first sample is the one of the place where the lens is. */
++void Af::startClimb(int32_t step)
++{
++	samples_.clear();
++	climbStep_ = step;
++	reversed_ = false;
++}
++
++/*
++ * Go on to the side on which the picture gets sharper. If it is not the first
++ * one, go back to the start and try the other. True when there is no more to see.
++ */
++bool Af::climb(IPAContext &context, int32_t lens, double sharpness)
++{
++	samples_.push_back({ lens, sharpness });
++
++	const auto highest = std::max_element(
++		samples_.begin(), samples_.end(),
++		[](const Sample &a, const Sample &b) {
++			return a.sharpness < b.sharpness;
++		});
++	const size_t since = samples_.end() - highest - 1;
++
++	bool ended = since >= 2 || (since == 1 && sharpness < kWorse * highest->sharpness);
++	int32_t next = lens + climbStep_;
++
++	if (!ended && next >= min_ && next <= max_) {
++		move(context, next);
++		return false;
++	}
++
++	/* Has the other side of the start still to be seen? */
++	if (reversed_ || highest != samples_.begin())
++		return true;
++
++	/*
++	 * Keep the start and the place next to it; what was behind it does not
++	 * count for the way on the other side.
++	 */
++	const Sample start = samples_.front();
++	reversed_ = true;
++	climbStep_ = -climbStep_;
++	next = start.position + climbStep_;
++	if (next < min_ || next > max_)
++		return true;
++
++	if (samples_.size() > 1)
++		samples_ = { samples_[1], start };
++	move(context, next);
++	return false;
++}
++
++/* Small steps, from the best of the large ones */
++void Af::startFine(IPAContext &context)
++{
++	int32_t best = bestPosition();
++
++	state_ = State::Fine;
++	startClimb(fine_);
++	move(context, best);
++}
++
+ /* A scan is on, and there is a frame from the place the lens was sent to. */
+ void Af::step(IPAContext &context, int32_t lens, double sharpness, double brightness)
+ {
+ 	if (state_ != State::Settle && lens != target_)
+ 		return;
+ 
++	auto range = [this] {
++		auto [low, high] = std::minmax_element(
++			samples_.begin(), samples_.end(),
++			[](const Sample &a, const Sample &b) {
++				return a.sharpness < b.sharpness;
++			});
++		lowest_ = std::min(lowest_, low->sharpness);
++		highest_ = std::max(highest_, high->sharpness);
++	};
++
+ 	switch (state_) {
+ 	case State::Settle: {
+ 		bool stable = std::abs(brightness - lastBrightness_) < 0.05 * brightness;
+ 		if (!stable && ++count_ < kSettleMax)
+ 			break;
+ 
+-		samples_.clear();
+-		state_ = State::Coarse;
+-		move(context, min_);
++		lowest_ = sharpness;
++		highest_ = 0;
++		state_ = State::Climb;
++		/* The way to the far end is the shorter one for most pictures. */
++		startClimb(-coarse_);
++
++		if (lens < 0 || lens != target_) {
++			move(context, target_ < 0 ? start_ : target_);
++			break;
++		}
++
++		climb(context, lens, sharpness);
+ 		break;
+ 	}
+ 
+-	case State::Coarse: {
++	case State::Climb:
++		if (!climb(context, lens, sharpness))
++			break;
++
++		range();
++		if (highest_ > kMinClimb * lowest_) {
++			startFine(context);
++			break;
++		}
++
++		/* Too far away from the best place to see a way: look everywhere. */
++		samples_.clear();
++		state_ = State::Sweep;
++		climbStep_ = target_ - min_ < max_ - target_ ? coarse_ : -coarse_;
++		move(context, climbStep_ > 0 ? min_ : max_);
++		break;
++
++	case State::Sweep: {
+ 		samples_.push_back({ lens, sharpness });
++		range();
+ 
+-		auto [low, high] = std::minmax_element(
++		auto high = std::max_element(
+ 			samples_.begin(), samples_.end(),
+ 			[](const Sample &a, const Sample &b) {
+ 				return a.sharpness < b.sharpness;
+ 			});
+-		lowest_ = low->sharpness;
+-		highest_ = high->sharpness;
+ 
+ 		/* Two places in a row, one could be a hand that moved. */
+ 		size_t n = samples_.size();
+ 		bool passed = samples_.end() - high > 2 &&
+ 			      highest_ > kMinContrast * lowest_ &&
+-			      samples_[n - 1].sharpness < kPassed * highest_ &&
+-			      samples_[n - 2].sharpness < kPassed * highest_;
+-		if (!passed && lens < max_) {
+-			move(context, lens + coarse_);
++			      samples_[n - 1].sharpness < kPassed * high->sharpness &&
++			      samples_[n - 2].sharpness < kPassed * high->sharpness;
++		bool last = climbStep_ > 0 ? lens >= max_ : lens <= min_;
++		if (!passed && !last) {
++			move(context, lens + climbStep_);
+ 			break;
+ 		}
+ 
+-		int32_t best = high->position;
+-		samples_.clear();
+-		state_ = State::Fine;
+-		move(context, best - 2 * fine_);
+-		count_ = (std::min(best + 2 * fine_, max_) - target_) / fine_;
++		startFine(context);
+ 		break;
+ 	}
+ 
+ 	case State::Fine:
+-		samples_.push_back({ lens, sharpness });
+-		if (count_ > 0) {
+-			count_--;
+-			move(context, lens + fine_);
++		if (!climb(context, lens, sharpness))
+ 			break;
+-		}
+ 
++		range();
+ 		state_ = State::Final;
+ 		move(context, bestPosition());
+ 		break;
+@@ -232,7 +398,7 @@ void Af::watch(double sharpness, double brightness)
+ 	double ratio = sharpness / refSharpness_;
+ 	double light = brightness / refBrightness_;
+ 
+-	if (ratio > 0.6 && ratio < 1.7 && light > 0.5 && light < 2.0) {
++	if (ratio > 0.5 && ratio < 2.5 && light > 0.33 && light < 3.0) {
+ 		count_ = 0;
+ 		return;
+ 	}
+@@ -241,8 +407,12 @@ void Af::watch(double sharpness, double brightness)
+ 
+ 	bool stable = std::abs(sharpness - lastSharpness_) < 0.25 * lastSharpness_;
+ 	unsigned int enough = state_ == State::Failed ? kChangedFailed : kChangedFocused;
+-	if (count_ >= enough && (stable || count_ >= 4 * enough))
++	if (pointed_)
++		enough = std::max(enough, kChangedPoint);
++	if (count_ >= enough && (stable || count_ >= 4 * enough)) {
++		setCentre();
+ 		restart();
++	}
+ }
+ 
+ void Af::process(IPAContext &context, const uint32_t frame,
+@@ -252,23 +422,22 @@ void Af::process(IPAContext &context, const uint32_t frame,
+ 	const std::optional<int32_t> &lens = frameContext.sensor.lens;
+ 
+ 	/* The camera was stopped and started, the numbers begin again. */
+-	if (frame < lastFrame_ && continuous_)
++	if (frame < lastFrame_ && continuous_) {
++		setCentre();
+ 		restart();
++	}
+ 	lastFrame_ = frame;
+ 
+-	if (lens && stats->valid && stats->focusCount) {
+-		double mean = static_cast<double>(stats->focusSum) / stats->focusCount;
+-		double brightness = std::max(mean - context.activeState.blc.level, 1.0);
+-		double sharpness = static_cast<double>(stats->focusEnergy) /
+-				   stats->focusCount / (brightness * brightness);
+-		sharpness = std::max(sharpness, 1e-9);
++	double sharpness, brightness;
+ 
++	if (lens && stats->valid &&
++	    measure(*stats, context.activeState.blc.level, sharpness, brightness)) {
+ 		LOG(IPASoftAf, Debug)
+ 			<< "state " << static_cast<int>(state_) << " lens " << *lens
+ 			<< " sharpness " << sharpness << " brightness " << brightness;
+ 
+ 		if (state_ == State::Focused || state_ == State::Failed) {
+-			if (continuous_)
++			if (continuous_ && lastBrightness_ > 0)
+ 				watch(sharpness, brightness);
+ 		} else {
+ 			step(context, *lens, sharpness, brightness);
+diff --git a/src/ipa/simple/algorithms/af.h b/src/ipa/simple/algorithms/af.h
+index d6d9376..316046e 100644
+--- a/src/ipa/simple/algorithms/af.h
++++ b/src/ipa/simple/algorithms/af.h
+@@ -33,7 +33,8 @@ private:
+ 	enum class State {
+ 		Idle,
+ 		Settle,
+-		Coarse,
++		Climb,
++		Sweep,
+ 		Fine,
+ 		Final,
+ 		Focused,
+@@ -45,23 +46,44 @@ private:
+ 		double sharpness;
+ 	};
+ 
++	/* The zones that count, both ends included */
++	struct Window {
++		unsigned int x0, y0, x1, y1;
++	};
++
+ 	void restart();
++	void setCentre();
++	void setPoint(int32_t point);
++	bool measure(const SwIspStats &stats, unsigned int black,
++		     double &sharpness, double &brightness) const;
+ 	void move(IPAContext &context, int32_t position);
++	void startClimb(int32_t step);
++	bool climb(IPAContext &context, int32_t lens, double sharpness);
++	void startFine(IPAContext &context);
+ 	void step(IPAContext &context, int32_t lens, double sharpness, double brightness);
+ 	void watch(double sharpness, double brightness);
+-	int32_t bestPosition() const;
++	int32_t bestPosition();
+ 
+ 	int32_t min_ = 0;
+ 	int32_t max_ = 1000;
+ 	int32_t coarse_ = 80;
+ 	int32_t fine_ = 26;
++	/* Where to begin when nothing is known yet */
++	int32_t start_ = 400;
+ 
+ 	bool continuous_ = true;
++	/* The window is a point that was asked for, not the middle. */
++	bool pointed_ = false;
++	Window window_ = {};
+ 	State state_ = State::Settle;
+ 	uint32_t lastFrame_ = 0;
+-	int32_t target_ = 0;
++	int32_t target_ = -1;
+ 	unsigned int count_ = 0;
++
+ 	std::vector<Sample> samples_;
++	int32_t climbStep_ = 0;
++	bool reversed_ = false;
++
+ 	double lowest_ = 0;
+ 	double highest_ = 0;
+ 	double lastSharpness_ = 0;
+diff --git a/src/libcamera/control_ids_debug.yaml b/src/libcamera/control_ids_debug.yaml
+index 7975327..627657f 100644
+--- a/src/libcamera/control_ids_debug.yaml
++++ b/src/libcamera/control_ids_debug.yaml
+@@ -3,4 +3,16 @@
+ %YAML 1.1
+ ---
+ vendor: debug
+-controls: []
++controls:
++  - AfPoint:
++      type: int32_t
++      direction: in
++      description: |
++        Focus once on a point of the picture, as when it is touched on a
++        screen, then go back to the AfMode in use when the picture has changed.
++
++        The value is 1000 * y + x with x and y in thousandths of the width and
++        height of the picture as it is in the buffer, from its first pixel.
++
++        A plain number, because PipeWire passes no rectangles, so AfWindows can
++        not be used through it.
+diff --git a/src/libcamera/software_isp/debayer_egl.cpp b/src/libcamera/software_isp/debayer_egl.cpp
+index 02651fe..e7e28de 100644
+--- a/src/libcamera/software_isp/debayer_egl.cpp
++++ b/src/libcamera/software_isp/debayer_egl.cpp
+@@ -340,10 +340,15 @@ int DebayerEGL::configure(const StreamConfiguration &inputCfg,
+ 	window_.height = outputCfg.size.height;
+ 
+ 	/*
+-	 * Don't pass x,y from window_ since process() already adjusts for it.
+-	 * But crop the window to 2/3 of its width and height for speedup.
++	 * The statistics are made from the frame as it comes in, so they need
++	 * the part of it that is left in the scaled and cropped output.
+ 	 */
+-	stats_->setWindow(Rectangle(window_.size()));
++	const double scale = outputScale();
++	Size visible = Size(outputSize_.width / scale, outputSize_.height / scale)
++			       .boundedTo(inputCfg.size);
++	stats_->setWindow(Rectangle((inputCfg.size.width - visible.width) / 2,
++				    (inputCfg.size.height - visible.height) / 2,
++				    visible));
+ 
+ 	inputBufferCount_ = inputCfg.bufferCount;
+ 	outputBufferCount_ = outputCfg.bufferCount;
+@@ -391,6 +396,12 @@ uint32_t DebayerEGL::preferredInputStride(const PixelFormat &inputFormat, const
+ 	return info.stride(size.width, 0, 256);
+ }
+ 
++float DebayerEGL::outputScale() const
++{
++	return std::max(static_cast<float>(outputSize_.width) / nativeOutputSize_.width,
++			static_cast<float>(outputSize_.height) / nativeOutputSize_.height);
++}
++
+ void DebayerEGL::setShaderVariableValues(eGLImage &eglImageIn, const DebayerParams &params)
+ {
+ 	/*
+@@ -409,14 +420,15 @@ void DebayerEGL::setShaderVariableValues(eGLImage &eglImageIn, const DebayerPara
+ 	 * the input size. Keep the aspect ratio and prefer cropping over black
+ 	 * bars.
+ 	 */
+-	GLfloat scale = std::max((GLfloat)outputSize_.width / nativeOutputSize_.width,
+-				 (GLfloat)outputSize_.height / nativeOutputSize_.height);
+-	GLfloat trans = -(1.0f - scale);
++	GLfloat scale = outputScale();
++	/* To the corner, then back by half of what is too large for the output */
++	GLfloat transX = -(1.0f - scale) - (scale * width_ - outputSize_.width) / width_;
++	GLfloat transY = -(1.0f - scale) - (scale * height_ - outputSize_.height) / height_;
+ 	GLfloat projMatrix[] = {
+ 		scale, 0, 0, 0,
+ 		0, scale, 0, 0,
+ 		0, 0, 1, 0,
+-		trans, trans, 0, 1
++		transX, transY, 0, 1
+ 	};
+ 	/* Static const coordinates */
+ 	static const GLfloat vcoordinates[4][2] = {
+diff --git a/src/libcamera/software_isp/debayer_egl.h b/src/libcamera/software_isp/debayer_egl.h
+index d6223f3..4709858 100644
+--- a/src/libcamera/software_isp/debayer_egl.h
++++ b/src/libcamera/software_isp/debayer_egl.h
+@@ -66,6 +66,7 @@ private:
+ 	static int getOutputConfig(PixelFormat outputFormat, DebayerOutputConfig &config);
+ 	int initBayerShaders(PixelFormat inputFormat, PixelFormat outputFormat);
+ 	int getShaderVariableLocations();
++	float outputScale() const;
+ 	void setShaderVariableValues(eGLImage &eGLImageIn, const DebayerParams &params);
+ 	int debayerGPU(FrameBuffer *input, FrameBuffer *output, const DebayerParams &params, std::optional<MappedFrameBuffer> *mappedInputBuffer, std::optional<DmaSyncer> *inputBufferDmaSyncer);
+ 
+diff --git a/src/libcamera/software_isp/swstats_cpu.cpp b/src/libcamera/software_isp/swstats_cpu.cpp
+index 33edfff..54a33cb 100644
+--- a/src/libcamera/software_isp/swstats_cpu.cpp
++++ b/src/libcamera/software_isp/swstats_cpu.cpp
+@@ -382,25 +382,30 @@ void SwStatsCpu::statsGBRG12PLine0(const uint8_t *src[], SwIspStats &stats)
+  * keeps the noise of a dark picture from looking like detail.
+  */
+ template<typename pixel_t>
+-void SwStatsCpu::focusUnpackedLine0(const uint8_t *src[], SwIspStats &stats)
++void SwStatsCpu::focusUnpackedLine0(unsigned int row, const uint8_t *src[], SwIspStats &stats)
+ {
+ 	const uint8_t *line = swapLines_ ? src[2] : src[1];
+-	const pixel_t *g = reinterpret_cast<const pixel_t *>(line) + focusWindow_.x + 1;
+-	uint64_t energy = 0;
+-	uint64_t sum = 0;
+-	unsigned int count = 0;
++	const pixel_t *g = reinterpret_cast<const pixel_t *>(line) + window_.x + 1;
+ 
+-	for (unsigned int x = 0; x + 8 < focusWindow_.width; x += 2) {
+-		int32_t diff = (g[x] + g[x + 2]) - (g[x + 4] + g[x + 6]);
++	for (unsigned int column = 0; column < SwIspStats::kFocusZones; column++) {
++		const unsigned int zone = row * SwIspStats::kFocusZones + column;
++		uint64_t energy = 0;
++		uint64_t sum = 0;
++		unsigned int count = 0;
+ 
+-		energy += diff * diff;
+-		sum += g[x];
+-		count++;
+-	}
++		for (unsigned int x = 0; x + 8 < focusZone_.width; x += 2) {
++			int32_t diff = (g[x] + g[x + 2]) - (g[x + 4] + g[x + 6]);
++
++			energy += diff * diff;
++			sum += g[x];
++			count++;
++		}
+ 
+-	stats.focusEnergy += energy;
+-	stats.focusSum += sum;
+-	stats.focusCount += count;
++		stats.focusEnergy[zone] += energy;
++		stats.focusSum[zone] += sum;
++		stats.focusCount[zone] += count;
++		g += focusZone_.width;
++	}
+ }
+ 
+ /**
+@@ -420,9 +425,9 @@ void SwStatsCpu::startFrame(uint32_t frame)
+ 	for (auto &s : stats_) {
+ 		s.sum_ = RGB<uint64_t>({ 0, 0, 0 });
+ 		s.yHistogram.fill(0);
+-		s.focusEnergy = 0;
+-		s.focusSum = 0;
+-		s.focusCount = 0;
++		s.focusEnergy.fill(0);
++		s.focusSum.fill(0);
++		s.focusCount.fill(0);
+ 	}
+ }
+ 
+@@ -440,21 +445,25 @@ void SwStatsCpu::finishFrame(uint32_t frame, uint32_t bufferId)
+ 	if (valid) {
+ 		sharedStats_->sum_ = RGB<uint64_t>({ 0, 0, 0 });
+ 		sharedStats_->yHistogram.fill(0);
+-		sharedStats_->focusEnergy = 0;
+-		sharedStats_->focusSum = 0;
+-		sharedStats_->focusCount = 0;
++		sharedStats_->focusEnergy.fill(0);
++		sharedStats_->focusSum.fill(0);
++		sharedStats_->focusCount.fill(0);
+ 		for (const auto &s : stats_) {
+-			sharedStats_->focusEnergy += s.focusEnergy;
+-			sharedStats_->focusSum += s.focusSum;
+-			sharedStats_->focusCount += s.focusCount;
++			for (unsigned int j = 0; j < s.focusCount.size(); j++) {
++				sharedStats_->focusEnergy[j] += s.focusEnergy[j];
++				sharedStats_->focusSum[j] += s.focusSum[j];
++				sharedStats_->focusCount[j] += s.focusCount[j];
++			}
+ 			sharedStats_->sum_ += s.sum_;
+ 			for (unsigned int j = 0; j < SwIspStats::kYHistogramSize; j++)
+ 				sharedStats_->yHistogram[j] += s.yHistogram[j];
+ 		}
+ 
+ 		sharedStats_->sum_ >>= sumShift_;
+-		sharedStats_->focusSum >>= sumShift_;
+-		sharedStats_->focusEnergy >>= 2 * sumShift_;
++		for (uint64_t &sum : sharedStats_->focusSum)
++			sum >>= sumShift_;
++		for (uint64_t &energy : sharedStats_->focusEnergy)
++			energy >>= 2 * sumShift_;
+ 	}
+ 
+ 	sharedStats_->valid = valid;
+@@ -618,11 +627,8 @@ void SwStatsCpu::setWindow(const Rectangle &window)
+ 	if (patternSize_.height == 2 && window_.height > 1600)
+ 		ySkipMask_ = 0x0e;
+ 
+-	/* The sharpness counts in the middle: a third of the width and height */
+-	focusWindow_.x = window_.x + ((window_.width / 3) & ~1U);
+-	focusWindow_.y = window_.y + ((window_.height / 3) & ~1U);
+-	focusWindow_.width = window_.width / 3;
+-	focusWindow_.height = window_.height / 3;
++	focusZone_.width = (window_.width / SwIspStats::kFocusZones) & ~1U;
++	focusZone_.height = window_.height / SwIspStats::kFocusZones;
+ }
+ 
+ void SwStatsCpu::processBayerFrame2(MappedFrameBuffer &in)
+-- 
+2.43.0
+

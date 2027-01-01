@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
-Date: Thu, 31 Dec 2026 18:45:25 +0200
+Date: Thu, 31 Dec 2026 18:55:40 +0200
 Subject: [PATCH] arm64: dts: mediatek: add the Xiaomi 11T (agate)
 
 On top of chopin, with the values of the stock tree of agate where they differ.  The supplies that have
@@ -15,10 +15,10 @@ knows is deleted in -unused.dtsi, the camera is in -camera.dtsi.
 - rotation counts anticlockwise: 270 for the main camera.
 ---
  arch/arm64/boot/dts/mediatek/Makefile         |    2 +
- .../mediatek/mt6893-xiaomi-agate-camera.dtsi  |  219 +++
+ .../mediatek/mt6893-xiaomi-agate-camera.dtsi  |  437 +++++
  .../mediatek/mt6893-xiaomi-agate-unused.dtsi  |  212 +++
  .../boot/dts/mediatek/mt6893-xiaomi-agate.dts | 1557 +++++++++++++++++
- 4 files changed, 1990 insertions(+)
+ 4 files changed, 2208 insertions(+)
  create mode 100644 arch/arm64/boot/dts/mediatek/mt6893-xiaomi-agate-camera.dtsi
  create mode 100644 arch/arm64/boot/dts/mediatek/mt6893-xiaomi-agate-unused.dtsi
  create mode 100644 arch/arm64/boot/dts/mediatek/mt6893-xiaomi-agate.dts
@@ -45,15 +45,17 @@ index 819767ded..3520baad9 100644
  dtb-$(CONFIG_ARCH_MEDIATEK) += mt6795-sony-xperia-m5.dtb
 diff --git a/arch/arm64/boot/dts/mediatek/mt6893-xiaomi-agate-camera.dtsi b/arch/arm64/boot/dts/mediatek/mt6893-xiaomi-agate-camera.dtsi
 new file mode 100644
-index 000000000..1b7f36e1d
+index 000000000..35ca42fa7
 --- /dev/null
 +++ b/arch/arm64/boot/dts/mediatek/mt6893-xiaomi-agate-camera.dtsi
-@@ -0,0 +1,219 @@
+@@ -0,0 +1,437 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
-+ * The main camera: a Samsung S5KHM2 on three C-PHY trios.  Its frames go through the receiver
-+ * (SENINF) and the first of the simple capture engines (CAMSV) to memory as they come from the
-+ * sensor; the image processor of the SoC is not used.
++ * The main camera, a Samsung S5KHM2 on three C-PHY trios, and two on four D-PHY lanes: the front
++ * one, an OmniVision OV16A1Q, and the wide one, a Sony IMX355.  The frames go through a receiver
++ * (SENINF) for each and the first of the simple capture engines (CAMSV) to memory as they come
++ * from the sensor; the image processor of the SoC is not used.  With one engine for all, only one
++ * camera runs at a time.
 + *
 + * The blocks are those of mt6885-camera.dtsi of mt6889-mainline.  The capture engine is at the
 + * port that shares its larb with nothing we use, and writes physical addresses: the IOMMU here
@@ -80,6 +82,24 @@ index 000000000..1b7f36e1d
 +		gpio = <&pio 4 GPIO_ACTIVE_HIGH>;
 +		enable-active-high;
 +	};
++
++	agate_cam1_avdd: regulator-cam1-avdd {
++		compatible = "regulator-fixed";
++		regulator-name = "cam1_avdd";
++		regulator-min-microvolt = <2800000>;
++		regulator-max-microvolt = <2800000>;
++		gpio = <&pio 111 GPIO_ACTIVE_HIGH>;
++		enable-active-high;
++	};
++
++	agate_cam1_dvdd: regulator-cam1-dvdd {
++		compatible = "regulator-fixed";
++		regulator-name = "cam1_dvdd";
++		regulator-min-microvolt = <1200000>;
++		regulator-max-microvolt = <1200000>;
++		gpio = <&pio 109 GPIO_ACTIVE_HIGH>;
++		enable-active-high;
++	};
 +};
 +
 +&mt_pmic_vcamio_ldo_reg {
@@ -95,9 +115,35 @@ index 000000000..1b7f36e1d
 +		};
 +	};
 +
++	agate_cam1_pins: agate-cam1-pins {
++		pins-mclk {
++			pinmux = <(MTK_PIN_NO(137) | 1)>;
++			drive-strength = <4>;
++		};
++	};
++
++	agate_cam3_pins: agate-cam3-pins {
++		pins-mclk {
++			pinmux = <(MTK_PIN_NO(151) | 1)>;
++			drive-strength = <4>;
++		};
++	};
++
 +	agate_i2c2_pins: agate-i2c2-pins {
 +		pins-bus {
 +			pinmux = <(MTK_PIN_NO(141) | 1)>, <(MTK_PIN_NO(142) | 1)>;
++		};
++	};
++
++	agate_i2c4_pins: agate-i2c4-pins {
++		pins-bus {
++			pinmux = <(MTK_PIN_NO(139) | 1)>, <(MTK_PIN_NO(140) | 1)>;
++		};
++	};
++
++	agate_i2c8_pins: agate-i2c8-pins {
++		pins-bus {
++			pinmux = <(MTK_PIN_NO(122) | 1)>, <(MTK_PIN_NO(123) | 1)>;
 +		};
 +	};
 +};
@@ -142,6 +188,7 @@ index 000000000..1b7f36e1d
 +		vddio-supply = <&mt_pmic_vcamio_ldo_reg>;	/* pulls up the bus */
 +		dongwoon,sac-mode = <2>;
 +		dongwoon,vcm-prescale = <0x7c>;
++		dongwoon,rest-position = <512>;
 +	};
 +
 +	image-sensor@10 {
@@ -171,6 +218,111 @@ index 000000000..1b7f36e1d
 +	};
 +};
 +
++&i2c4 {
++	pinctrl-names = "default";
++	pinctrl-0 = <&agate_i2c4_pins>;
++	clocks = <&imp_iic_wrap_s 2>, <&infracfg_ao 73>;
++	clock-frequency = <400000>;
++	status = "okay";
++
++	/* The vendor nodes would take the addresses. */
++	/delete-node/ camera_eeprom1@51;
++	/delete-node/ camera_eeprom4@51;
++	/delete-node/ camera_sub@10;
++	/delete-node/ camera_sub_eeprom@51;
++
++	/* Supplies of the wide camera; the other two outputs are for the macro one. */
++	regulator@28 {
++		compatible = "willsemi,wl2866d1";
++		reg = <0x28>;
++		index = <2>;
++
++		agate_cam3_dvdd: dvdd2 {
++			offset = /bits/ 16 <1>;
++			regulator-name = "cam3_dvdd";
++			regulator-min-microvolt = <600000>;
++			regulator-max-microvolt = <1800000>;
++			init-voltage = <1260000>;
++			vin-supply = <&mt_pmic_vcamio_ldo_reg>;	/* pulls up the bus */
++		};
++
++		agate_cam3_avdd: avdd2 {
++			offset = /bits/ 16 <3>;
++			regulator-name = "cam3_avdd";
++			regulator-min-microvolt = <1200000>;
++			regulator-max-microvolt = <4300000>;
++			init-voltage = <2800000>;
++			vin-supply = <&mt_pmic_vcamio_ldo_reg>;
++		};
++	};
++
++	image-sensor@10 {
++		compatible = "ovti,ov16a1q";
++		reg = <0x10>;
++		pinctrl-names = "default";
++		pinctrl-0 = <&agate_cam1_pins>;
++		clocks = <&topckgen CLK_TOP_CAMTG5_SEL>;
++		assigned-clocks = <&topckgen CLK_TOP_CAMTG5_SEL>;
++		assigned-clock-parents = <&topckgen CLK_TOP_UNIVPLL_192M_D8>;
++		reset-gpios = <&pio 131 GPIO_ACTIVE_LOW>;
++		vdda-supply = <&agate_cam1_avdd>;
++		vddd-supply = <&agate_cam1_dvdd>;
++		vddio-supply = <&mt_pmic_vcamio_ldo_reg>;
++		orientation = <0>;
++		rotation = <90>;
++
++		port {
++			agate_cam1_out: endpoint {
++				bus-type = <MEDIA_BUS_TYPE_CSI2_DPHY>;
++				data-lanes = <1 2 3 4>;
++				link-frequencies = /bits/ 64 <378000000>;
++				remote-endpoint = <&agate_seninf0_in>;
++			};
++		};
++	};
++};
++
++&i2c8 {
++	pinctrl-names = "default";
++	pinctrl-0 = <&agate_i2c8_pins>;
++	clocks = <&imp_iic_wrap_s 4>, <&infracfg_ao 73>;
++	clock-frequency = <400000>;
++	status = "okay";
++
++	/delete-node/ camera_eeprom2@52;
++	/delete-node/ camera_eeprom3@50;
++	/delete-node/ camera_main_two@37;
++	/delete-node/ camera_main_two_eeprom@52;
++	/delete-node/ camera_main_two_af@0c;
++	/delete-node/ camera_sub_two@1a;
++	/delete-node/ camera_sub_two_eeprom@50;
++
++	image-sensor@1a {
++		compatible = "sony,imx355";
++		reg = <0x1a>;
++		pinctrl-names = "default";
++		pinctrl-0 = <&agate_cam3_pins>;
++		clocks = <&topckgen CLK_TOP_CAMTG3_SEL>;
++		assigned-clocks = <&topckgen CLK_TOP_CAMTG3_SEL>;
++		assigned-clock-parents = <&topckgen CLK_TOP_UNIVPLL_192M_D8>;
++		reset-gpios = <&pio 144 GPIO_ACTIVE_LOW>;
++		avdd-supply = <&agate_cam3_avdd>;
++		dvdd-supply = <&agate_cam3_dvdd>;
++		dovdd-supply = <&mt_pmic_vcamio_ldo_reg>;
++		orientation = <1>;
++		rotation = <270>;
++
++		port {
++			agate_cam3_out: endpoint {
++				bus-type = <MEDIA_BUS_TYPE_CSI2_DPHY>;
++				data-lanes = <1 2 3 4>;
++				link-frequencies = /bits/ 64 <360000000>;
++				remote-endpoint = <&agate_seninf1_in>;
++			};
++		};
++	};
++};
++
 +&camsys {
 +	compatible = "mediatek,mt6885-camsys";
 +	reg = <0x0 0x1a000000 0x0 0x1000>, <0x0 0x1f000000 0x0 0x1000>;
@@ -184,13 +336,36 @@ index 000000000..1b7f36e1d
 +
 +/ {
 +	/*
-+	 * Receiver and delays are from the vendor user space: libcameracustom has the main camera
-+	 * on receiver 3 (front 0, macro 2, wide 1), libcam.halsensor the delays.  The node covers
-+	 * all four so that mtk_seninf6s.csi_port can select another one.
++	 * Receivers and delays are from the vendor user space: libcameracustom has the main
++	 * camera on receiver 3, the front one on 0, the wide on 1 and the macro on 2,
++	 * libcam.halsensor the delays of the main camera.  Those of the other two are what
++	 * mt6889-mainline found for another D-PHY sensor.
 +	 */
-+	agate_csi_rx: phy@11c80000 {
++	agate_csi_rx0: phy@11c80000 {
 +		compatible = "mediatek,mt6885-csi-rx";
-+		reg = <0x0 0x11c80000 0x0 0x10000>;
++		reg = <0x0 0x11c80000 0x0 0x4000>;
++		#phy-cells = <1>;
++		phy-type = <PHY_TYPE_DPHY>;
++		mediatek,csi-port = "0";
++		num-lanes = <4>;
++		dphy_settle_delay_dt = <0x20>;
++		settle_delay_ck = <0>;
++	};
++
++	agate_csi_rx1: phy@11c84000 {
++		compatible = "mediatek,mt6885-csi-rx";
++		reg = <0x0 0x11c84000 0x0 0x4000>;
++		#phy-cells = <1>;
++		phy-type = <PHY_TYPE_DPHY>;
++		mediatek,csi-port = "1";
++		num-lanes = <4>;
++		dphy_settle_delay_dt = <0x20>;
++		settle_delay_ck = <0>;
++	};
++
++	agate_csi_rx3: phy@11c8c000 {
++		compatible = "mediatek,mt6885-csi-rx";
++		reg = <0x0 0x11c8c000 0x0 0x4000>;
 +		#phy-cells = <1>;
 +		phy-type = <PHY_TYPE_CPHY>;
 +		mediatek,csi-port = "3";
@@ -218,10 +393,53 @@ index 000000000..1b7f36e1d
 +					 <&topckgen CLK_TOP_UNIVPLL_D4_D2>,
 +					 <&topckgen CLK_TOP_UNIVPLL_D4_D2>;
 +
++		/* the way of these two to the capture engine is that of the last one */
++		seninf-csi0 {
++			compatible = "mediatek,mt6885-seninf";
++			mediatek,csi-port = "0";
++			phys = <&agate_csi_rx0 PHY_TYPE_DPHY>;
++			phy-names = "csi0";
++
++			ports {
++				#address-cells = <1>;
++				#size-cells = <0>;
++
++				port@0 {
++					reg = <0>;
++					agate_seninf0_in: endpoint {
++						bus-type = <MEDIA_BUS_TYPE_CSI2_DPHY>;
++						data-lanes = <1 2 3 4>;
++						remote-endpoint = <&agate_cam1_out>;
++					};
++				};
++			};
++		};
++
++		seninf-csi1 {
++			compatible = "mediatek,mt6885-seninf";
++			mediatek,csi-port = "1";
++			phys = <&agate_csi_rx1 PHY_TYPE_DPHY>;
++			phy-names = "csi1";
++
++			ports {
++				#address-cells = <1>;
++				#size-cells = <0>;
++
++				port@0 {
++					reg = <0>;
++					agate_seninf1_in: endpoint {
++						bus-type = <MEDIA_BUS_TYPE_CSI2_DPHY>;
++						data-lanes = <1 2 3 4>;
++						remote-endpoint = <&agate_cam3_out>;
++					};
++				};
++			};
++		};
++
 +		seninf-csi3 {
 +			compatible = "mediatek,mt6885-seninf";
 +			mediatek,csi-port = "3";
-+			phys = <&agate_csi_rx PHY_TYPE_CPHY>;
++			phys = <&agate_csi_rx3 PHY_TYPE_CPHY>;
 +			phy-names = "csi3";
 +
 +			ports {
@@ -488,7 +706,7 @@ index 000000000..6ab6cbd23
 +};
 diff --git a/arch/arm64/boot/dts/mediatek/mt6893-xiaomi-agate.dts b/arch/arm64/boot/dts/mediatek/mt6893-xiaomi-agate.dts
 new file mode 100644
-index 000000000..a5ec57830
+index 000000000..937524791
 --- /dev/null
 +++ b/arch/arm64/boot/dts/mediatek/mt6893-xiaomi-agate.dts
 @@ -0,0 +1,1557 @@
@@ -887,9 +1105,7 @@ index 000000000..a5ec57830
 +/* I2C: chargers, gauges, amplifiers and camera supplies.  LK leaves charging configured, and nothing needs them yet, except i2c0, i2c5, i2c7 and i2c9, see the end. */
 +&i2c1 { status = "disabled"; };
 +&i2c3 { status = "disabled"; };
-+&i2c4 { status = "disabled"; };
 +&i2c6 { status = "disabled"; };
-+&i2c8 { status = "disabled"; };
 +&i2c10 { status = "disabled"; };
 +&i2c11 { status = "disabled"; };
 +&i2c12 { status = "disabled"; };
@@ -1105,6 +1321,8 @@ index 000000000..a5ec57830
 +&i2c9 {
 +	clocks = <&imp_iic_wrap_e 1>, <&infracfg_ao 73>;
 +	status = "okay";
++
++	willsemi,ldo@28 { status = "disabled"; };	/* the chopin has a second one */
 +
 +	agate_gauge: fuel-gauge@55 {
 +		compatible = "ti,bq27z561";

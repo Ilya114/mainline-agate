@@ -1,0 +1,270 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 1 Jan 2027 02:36:42 +0200
+Subject: [PATCH] media: i2c: imx355: only modes that show the whole picture
+
+libcamera takes the smallest mode that is large enough.  For 1920x1080 that was a piece from the middle of
+the sensor, 1924 wide: no wide angle any more, and no multiple of 8, which the receiver needs.
+---
+ drivers/media/i2c/imx355.c | 210 -------------------------------------
+ 1 file changed, 210 deletions(-)
+
+diff --git a/drivers/media/i2c/imx355.c b/drivers/media/i2c/imx355.c
+index 8eb8588cb..bba546954 100644
+--- a/drivers/media/i2c/imx355.c
++++ b/drivers/media/i2c/imx355.c
+@@ -259,11 +259,6 @@ static const struct cci_reg_sequence imx355_global_regs[] = {
+ 	{ CCI_REG8(0x684f), 0x04 },
+ };
+ 
+-static const struct cci_reg_sequence mode_3268x2448_regs[] = {
+-	{ CCI_REG8(0x0700), 0x00 },
+-	{ CCI_REG8(0x0701), 0x10 },
+-};
+-
+ static const struct cci_reg_sequence mode_3264x2448_regs[] = {
+ 	{ CCI_REG8(0x0700), 0x00 },
+ 	{ CCI_REG8(0x0701), 0x10 },
+@@ -274,26 +269,6 @@ static const struct cci_reg_sequence mode_3280x2464_regs[] = {
+ 	{ CCI_REG8(0x0701), 0x10 },
+ };
+ 
+-static const struct cci_reg_sequence mode_1940x1096_regs[] = {
+-	{ CCI_REG8(0x0700), 0x00 },
+-	{ CCI_REG8(0x0701), 0x10 },
+-};
+-
+-static const struct cci_reg_sequence mode_1936x1096_regs[] = {
+-	{ CCI_REG8(0x0700), 0x00 },
+-	{ CCI_REG8(0x0701), 0x10 },
+-};
+-
+-static const struct cci_reg_sequence mode_1924x1080_regs[] = {
+-	{ CCI_REG8(0x0700), 0x00 },
+-	{ CCI_REG8(0x0701), 0x10 },
+-};
+-
+-static const struct cci_reg_sequence mode_1920x1080_regs[] = {
+-	{ CCI_REG8(0x0700), 0x00 },
+-	{ CCI_REG8(0x0701), 0x10 },
+-};
+-
+ static const struct cci_reg_sequence mode_1640x1232_regs[] = {
+ 	{ CCI_REG8(0x0700), 0x00 },
+ 	{ CCI_REG8(0x0701), 0x10 },
+@@ -304,31 +279,6 @@ static const struct cci_reg_sequence mode_1640x922_regs[] = {
+ 	{ CCI_REG8(0x0701), 0x10 },
+ };
+ 
+-static const struct cci_reg_sequence mode_1300x736_regs[] = {
+-	{ CCI_REG8(0x0700), 0x00 },
+-	{ CCI_REG8(0x0701), 0x10 },
+-};
+-
+-static const struct cci_reg_sequence mode_1296x736_regs[] = {
+-	{ CCI_REG8(0x0700), 0x00 },
+-	{ CCI_REG8(0x0701), 0x10 },
+-};
+-
+-static const struct cci_reg_sequence mode_1284x720_regs[] = {
+-	{ CCI_REG8(0x0700), 0x00 },
+-	{ CCI_REG8(0x0701), 0x10 },
+-};
+-
+-static const struct cci_reg_sequence mode_1280x720_regs[] = {
+-	{ CCI_REG8(0x0700), 0x00 },
+-	{ CCI_REG8(0x0701), 0x10 },
+-};
+-
+-static const struct cci_reg_sequence mode_820x616_regs[] = {
+-	{ CCI_REG8(0x0700), 0x02 },
+-	{ CCI_REG8(0x0701), 0x78 },
+-};
+-
+ static const char * const imx355_test_pattern_menu[] = {
+ 	"Disabled",
+ 	"Solid Colour",
+@@ -355,22 +305,6 @@ static const struct imx355_mode supported_modes[] = {
+ 			.regs = mode_3280x2464_regs,
+ 		},
+ 	},
+-	{
+-		.width = 3268,
+-		.height = 2448,
+-		.crop = {
+-			.width = 3268,
+-			.height = 2448,
+-			.left = 8,
+-			.top = 8,
+-		},
+-		.fll_def = 2615,
+-		.llp = 3672,
+-		.reg_list = {
+-			.num_of_regs = ARRAY_SIZE(mode_3268x2448_regs),
+-			.regs = mode_3268x2448_regs,
+-		},
+-	},
+ 	{
+ 		.width = 3264,
+ 		.height = 2448,
+@@ -387,70 +321,6 @@ static const struct imx355_mode supported_modes[] = {
+ 			.regs = mode_3264x2448_regs,
+ 		},
+ 	},
+-	{
+-		.width = 1940,
+-		.height = 1096,
+-		.crop = {
+-			.width = 1940,
+-			.height = 1096,
+-			.left = 672,
+-			.top = 684,
+-		},
+-		.fll_def = 1306,
+-		.llp = 3672,
+-		.reg_list = {
+-			.num_of_regs = ARRAY_SIZE(mode_1940x1096_regs),
+-			.regs = mode_1940x1096_regs,
+-		},
+-	},
+-	{
+-		.width = 1936,
+-		.height = 1096,
+-		.crop = {
+-			.width = 1936,
+-			.height = 1096,
+-			.left = 672,
+-			.top = 684,
+-		},
+-		.fll_def = 1306,
+-		.llp = 3672,
+-		.reg_list = {
+-			.num_of_regs = ARRAY_SIZE(mode_1936x1096_regs),
+-			.regs = mode_1936x1096_regs,
+-		},
+-	},
+-	{
+-		.width = 1924,
+-		.height = 1080,
+-		.crop = {
+-			.width = 1924,
+-			.height = 1080,
+-			.left = 680,
+-			.top = 692,
+-		},
+-		.fll_def = 1306,
+-		.llp = 3672,
+-		.reg_list = {
+-			.num_of_regs = ARRAY_SIZE(mode_1924x1080_regs),
+-			.regs = mode_1924x1080_regs,
+-		},
+-	},
+-	{
+-		.width = 1920,
+-		.height = 1080,
+-		.crop = {
+-			.width = 1920,
+-			.height = 1080,
+-			.left = 680,
+-			.top = 692,
+-		},
+-		.fll_def = 1306,
+-		.llp = 3672,
+-		.reg_list = {
+-			.num_of_regs = ARRAY_SIZE(mode_1920x1080_regs),
+-			.regs = mode_1920x1080_regs,
+-		},
+-	},
+ 	{
+ 		.width = 1640,
+ 		.height = 1232,
+@@ -483,86 +353,6 @@ static const struct imx355_mode supported_modes[] = {
+ 			.regs = mode_1640x922_regs,
+ 		},
+ 	},
+-	{
+-		.width = 1300,
+-		.height = 736,
+-		.crop = {
+-			.width = 2600,
+-			.height = 1472,
+-			.left = 344,
+-			.top = 496,
+-		},
+-		.fll_def = 1306,
+-		.llp = 1836,
+-		.reg_list = {
+-			.num_of_regs = ARRAY_SIZE(mode_1300x736_regs),
+-			.regs = mode_1300x736_regs,
+-		},
+-	},
+-	{
+-		.width = 1296,
+-		.height = 736,
+-		.crop = {
+-			.width = 2592,
+-			.height = 1472,
+-			.left = 344,
+-			.top = 496,
+-		},
+-		.fll_def = 1306,
+-		.llp = 1836,
+-		.reg_list = {
+-			.num_of_regs = ARRAY_SIZE(mode_1296x736_regs),
+-			.regs = mode_1296x736_regs,
+-		},
+-	},
+-	{
+-		.width = 1284,
+-		.height = 720,
+-		.crop = {
+-			.width = 2568,
+-			.height = 1440,
+-			.left = 360,
+-			.top = 512,
+-		},
+-		.fll_def = 1306,
+-		.llp = 1836,
+-		.reg_list = {
+-			.num_of_regs = ARRAY_SIZE(mode_1284x720_regs),
+-			.regs = mode_1284x720_regs,
+-		},
+-	},
+-	{
+-		.width = 1280,
+-		.height = 720,
+-		.crop = {
+-			.width = 2560,
+-			.height = 1440,
+-			.left = 360,
+-			.top = 512,
+-		},
+-		.fll_def = 1306,
+-		.llp = 1836,
+-		.reg_list = {
+-			.num_of_regs = ARRAY_SIZE(mode_1280x720_regs),
+-			.regs = mode_1280x720_regs,
+-		},
+-	},
+-	{
+-		.width = 820,
+-		.height = 616,
+-		.crop = {
+-			.width = 3280,
+-			.height = 2464,
+-			.left = 0,
+-			.top = 0,
+-		},
+-		.fll_def = 652,
+-		.llp = 3672,
+-		.reg_list = {
+-			.num_of_regs = ARRAY_SIZE(mode_820x616_regs),
+-			.regs = mode_820x616_regs,
+-		},
+-	},
+ };
+ 
+ static inline struct imx355 *to_imx355(struct v4l2_subdev *_sd)
+-- 
+2.43.0
+

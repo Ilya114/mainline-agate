@@ -1,12 +1,12 @@
 # libcamera for the Xiaomi 11T: autofocus in the software ISP and the properties of its
-# main camera, Samsung S5KHM2.  Used by builders/build-arch.sh, which puts the patched
+# cameras, Samsung S5KHM2, OmniVision OV16A1Q, Sony IMX355.  Used by builders/build-arch.sh, which puts the patched
 # sources into the folder "source" beside this file.
 _url=https://github.com/libcamera-org/libcamera.git
 _tag=v0.7.2
 _commit=191e202178f02430b5942397c70d215cdd2056fa
 pkgname=libcamera-agate
 pkgver=0.7.2
-pkgrel=3
+pkgrel=8
 pkgdesc='Camera support library, with autofocus for the Xiaomi 11T'
 arch=(aarch64)
 url='https://libcamera.org/'

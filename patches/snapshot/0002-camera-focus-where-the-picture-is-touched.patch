@@ -1,0 +1,326 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 1 Jan 2027 01:56:32 +0200
+Subject: [PATCH] camera: focus where the picture is touched
+
+The point goes to the control debug::AfPoint of the patched libcamera, through
+pw-cli, because GStreamer passes no controls to a PipeWire node.
+---
+ aperture/src/camera.rs        | 33 ++++++++++++++-
+ aperture/src/viewfinder.rs    | 79 +++++++++++++++++++++++++++++++++++
+ data/resources/ui/camera.ui   |  2 +-
+ src/widgets/camera.rs         | 38 ++++++++++++++++-
+ src/widgets/guidelines_bin.rs | 47 ++++++++++++++++++++-
+ 5 files changed, 194 insertions(+), 5 deletions(-)
+
+diff --git a/aperture/src/camera.rs b/aperture/src/camera.rs
+index fbe0f06..2f5592f 100644
+--- a/aperture/src/camera.rs
++++ b/aperture/src/camera.rs
+@@ -1,13 +1,18 @@
+ // SPDX-License-Identifier: GPL-3.0-or-later
+ use std::collections::HashMap;
++use std::ffi::OsStr;
+ 
+ use gst::prelude::DeviceExt;
+-use gtk::glib;
+ use gtk::prelude::*;
+ use gtk::subclass::prelude::*;
++use gtk::{gio, glib};
+ 
+ use crate::utils;
+ 
++/// The control `debug::AfPoint` of libcamera, as PipeWire numbers it:
++/// `SPA_PROP_START_CUSTOM` and the number of the control.
++const PROP_AF_POINT: u32 = 0x0100_0000 + 30_001;
++
+ mod imp {
+     use std::cell::OnceCell;
+ 
+@@ -137,6 +142,32 @@ impl Camera {
+         }
+     }
+ 
++    /// Asks the camera to focus on a point of the picture, given in parts of
++    /// its width and height as it is in the buffers.
++    ///
++    /// GStreamer passes no controls to a PipeWire node, `pw-cli` does. A camera
++    /// without this control does not mind.
++    pub(crate) fn focus_on(&self, x: f64, y: f64) -> bool {
++        let device = self.device();
++        if !device.has_property_with_type("id", u32::static_type()) {
++            return false;
++        }
++
++        let id = device.property::<u32>("id").to_string();
++        let thousandths = |part: f64| (part * 1000.0).clamp(0.0, 999.0) as u32;
++        let point = 1000 * thousandths(y) + thousandths(x);
++        let props = format!("{{ \"{PROP_AF_POINT}\": {point} }}");
++        let argv = ["pw-cli", "set-param", &id, "Props", &props].map(OsStr::new);
++
++        match gio::Subprocess::newv(&argv, gio::SubprocessFlags::STDOUT_SILENCE) {
++            Ok(_) => true,
++            Err(err) => {
++                log::error!("Could not run pw-cli to focus: {err}");
++                false
++            }
++        }
++    }
++
+     pub(crate) fn new(device: &gst::Device) -> Self {
+         glib::Object::builder().property("device", device).build()
+     }
+diff --git a/aperture/src/viewfinder.rs b/aperture/src/viewfinder.rs
+index 7209cb5..488a2a3 100644
+--- a/aperture/src/viewfinder.rs
++++ b/aperture/src/viewfinder.rs
+@@ -572,6 +572,85 @@ impl Viewfinder {
+         }
+     }
+ 
++    /// Focuses on what is at the given point of the widget.
++    ///
++    /// # Returns
++    ///
++    /// whether the camera was asked to focus: not if the point is outside of
++    /// the picture, and only for cameras on the back.
++    pub fn focus_at(&self, x: f64, y: f64) -> bool {
++        let imp = self.imp();
++
++        if !matches!(self.state(), ViewfinderState::Ready) || imp.is_front_camera.get() {
++            return false;
++        }
++
++        let Some(camera) = self.camera() else {
++            return false;
++        };
++        let Some((x, y)) = self.picture_position(x, y) else {
++            return false;
++        };
++        let (x, y) = self.buffer_position(x, y);
++
++        camera.focus_on(x, y)
++    }
++
++    /// From a point of the widget to parts of the width and height of the
++    /// picture, which is as large as possible in the middle of the widget.
++    fn picture_position(&self, x: f64, y: f64) -> Option<(f64, f64)> {
++        let (width, height) = (f64::from(self.width()), f64::from(self.height()));
++        let aspect_ratio = self.aspect_ratio();
++        if aspect_ratio <= f64::EPSILON || width < 1.0 || height < 1.0 {
++            return None;
++        }
++
++        let picture_width = width.min(height * aspect_ratio);
++        let picture_height = picture_width / aspect_ratio;
++        let x = (x - (width - picture_width) / 2.0) / picture_width;
++        let y = (y - (height - picture_height) / 2.0) / picture_height;
++
++        ((0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y)).then_some((x, y))
++    }
++
++    /// From the picture as it is shown to the picture in the buffers, which
++    /// the sink turns as the tag of the camera says.
++    fn buffer_position(&self, x: f64, y: f64) -> (f64, f64) {
++        let mut orientation = String::new();
++
++        if let Some(pad) = self
++            .imp()
++            .camera_element
++            .get()
++            .and_then(|element| element.static_pad("src"))
++        {
++            let mut index = 0;
++            while let Some(event) = pad.sticky_event::<gst::event::Tag>(index) {
++                if let Some(value) = event.tag().get::<gst::tags::ImageOrientation>() {
++                    orientation = value.get().to_string();
++                }
++                index += 1;
++            }
++        }
++
++        // The tag tells how far to turn the buffer clockwise.
++        let (buffer_x, buffer_y) = if orientation.ends_with("rotate-90") {
++            (y, 1.0 - x)
++        } else if orientation.ends_with("rotate-180") {
++            (1.0 - x, 1.0 - y)
++        } else if orientation.ends_with("rotate-270") {
++            (1.0 - y, x)
++        } else {
++            (x, y)
++        };
++
++        if orientation.starts_with("flip") {
++            (1.0 - buffer_x, buffer_y)
++        } else {
++            (buffer_x, buffer_y)
++        }
++    }
++
+     /// Takes a picture.
+     ///
+     /// The recording will be saved to `location`. This method throws an error
+diff --git a/data/resources/ui/camera.ui b/data/resources/ui/camera.ui
+index 7f216ba..61d160c 100644
+--- a/data/resources/ui/camera.ui
++++ b/data/resources/ui/camera.ui
+@@ -101,7 +101,7 @@
+                 <property name="content">
+                   <object class="GtkWindowHandle">
+                     <child>
+-                      <object class="GtkOverlay">
++                      <object class="GtkOverlay" id="overlay">
+                         <child type="overlay">
+                           <object class="GtkRevealer" id="recording_revealer">
+                             <property name="halign">center</property>
+diff --git a/src/widgets/camera.rs b/src/widgets/camera.rs
+index 3861bd6..c365608 100644
+--- a/src/widgets/camera.rs
++++ b/src/widgets/camera.rs
+@@ -7,7 +7,7 @@ use anyhow::Context;
+ use ashpd::desktop::camera;
+ use gettextrs::gettext;
+ use gtk::CompositeTemplate;
+-use gtk::{gio, glib};
++use gtk::{gio, glib, graphene};
+ 
+ use super::CameraControls;
+ use crate::enums::ControlsLayout;
+@@ -63,6 +63,8 @@ mod imp {
+         #[template_child]
+         pub recording_label: TemplateChild<gtk::Label>,
+ 
++        #[template_child]
++        pub overlay: TemplateChild<gtk::Overlay>,
+         #[template_child]
+         pub viewfinder: TemplateChild<aperture::Viewfinder>,
+         #[template_child]
+@@ -222,6 +224,19 @@ mod imp {
+                 }
+             ));
+ 
++            // Buttons above the picture take their clicks before this.
++            let click = gtk::GestureClick::new();
++            click.connect_released(glib::clone!(
++                #[weak]
++                obj,
++                move |_, n_press, x, y| {
++                    if n_press == 1 {
++                        obj.focus_at(x, y);
++                    }
++                }
++            ));
++            self.overlay.add_controller(click);
++
+             self.flash_button.set_visible(lamp::is_available());
+             self.flash_button.connect_toggled(glib::clone!(
+                 #[weak]
+@@ -498,6 +513,27 @@ impl Camera {
+         }
+     }
+ 
++    /// Focuses on a point of the overlay.
++    fn focus_at(&self, x: f64, y: f64) {
++        let imp = self.imp();
++
++        if matches!(self.capture_mode(), crate::CaptureMode::QrDetection) {
++            return;
++        }
++
++        let point = graphene::Point::new(x as f32, y as f32);
++        let Some(point) = imp.overlay.compute_point(&*imp.viewfinder, &point) else {
++            return;
++        };
++
++        if imp
++            .viewfinder
++            .focus_at(f64::from(point.x()), f64::from(point.y()))
++        {
++            imp.guidelines.show_focus(point.x(), point.y());
++        }
++    }
++
+     fn camera_switched(&self) {
+         let provider = self.imp().provider.get().unwrap();
+ 
+diff --git a/src/widgets/guidelines_bin.rs b/src/widgets/guidelines_bin.rs
+index 44fda7f..9353e82 100644
+--- a/src/widgets/guidelines_bin.rs
++++ b/src/widgets/guidelines_bin.rs
+@@ -1,10 +1,14 @@
+ // SPDX-License-Identifier: GPL-3.0-or-later
+ use adw::prelude::*;
+ use adw::subclass::prelude::*;
+-use gtk::{gdk, glib, graphene};
++use gtk::{gdk, glib, graphene, gsk};
++
++/// How long the ring around the point of the focus is shown
++const FOCUS_RING_TIME: std::time::Duration = std::time::Duration::from_millis(1500);
++const FOCUS_RING_RADIUS: f32 = 32.0;
+ 
+ mod imp {
+-    use std::cell::{Cell, OnceCell};
++    use std::cell::{Cell, OnceCell, RefCell};
+     use std::sync::Once;
+ 
+     use super::*;
+@@ -18,6 +22,9 @@ mod imp {
+         pub draw_guidelines: Cell<bool>,
+ 
+         pub animation: OnceCell<adw::TimedAnimation>,
++
++        pub focus_point: Cell<Option<(f32, f32)>>,
++        pub focus_source: RefCell<Option<glib::SourceId>>,
+     }
+ 
+     impl GuidelinesBin {
+@@ -77,6 +84,15 @@ mod imp {
+         fn snapshot(&self, snapshot: &gtk::Snapshot) {
+             self.parent_snapshot(snapshot);
+ 
++            if let Some((x, y)) = self.focus_point.get() {
++                let size = 2.0 * FOCUS_RING_RADIUS;
++                let rect =
++                    graphene::Rect::new(x - FOCUS_RING_RADIUS, y - FOCUS_RING_RADIUS, size, size);
++                let ring = gsk::RoundedRect::from_rect(rect, FOCUS_RING_RADIUS);
++                let colors = std::array::from_fn(|_| gdk::RGBA::new(1.0, 1.0, 1.0, 0.9));
++                snapshot.append_border(&ring, &[2.0; 4], &colors);
++            }
++
+             if let Some(vf) = self.obj().child().and_downcast::<aperture::Viewfinder>() {
+                 let aspect = vf.aspect_ratio();
+ 
+@@ -160,3 +176,30 @@ impl Default for GuidelinesBin {
+         glib::Object::new()
+     }
+ }
++
++impl GuidelinesBin {
++    /// Shows for a moment where the camera focuses.
++    pub fn show_focus(&self, x: f32, y: f32) {
++        let imp = self.imp();
++
++        imp.focus_point.set(Some((x, y)));
++        self.queue_draw();
++
++        let source = glib::timeout_add_local_once(
++            FOCUS_RING_TIME,
++            glib::clone!(
++                #[weak(rename_to = obj)]
++                self,
++                move || {
++                    let imp = obj.imp();
++                    imp.focus_source.take();
++                    imp.focus_point.set(None);
++                    obj.queue_draw();
++                }
++            ),
++        );
++        if let Some(old) = imp.focus_source.replace(Some(source)) {
++            old.remove();
++        }
++    }
++}
+-- 
+2.43.0
+

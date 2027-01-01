@@ -1,10 +1,11 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
-Date: Thu, 31 Dec 2026 18:45:23 +0200
+Date: Thu, 31 Dec 2026 18:55:38 +0200
 Subject: [PATCH] media: mediatek: isp6s: the MT6893, RAW10 with one sample per
  word
 
 The capture engine works without the IOMMU here: it is the one of the display.
+Several receivers share the engine, as on the MT6885: one camera at a time.
 mtk_seninf6s.csi_port and .settle replace what the device tree says, .report tells what came in.
 
 The software ISP of libcamera wants the 10 bits of a sample in the lower bits of 16.  The packer does
@@ -12,10 +13,10 @@ that in mode 0x2d, found by trying them all; 0x0c to 0x1f write every second sam
 ---
  .../platform/mediatek/isp6s/camsv/mtk_camsv.c |  1 -
  .../platform/mediatek/isp6s/camsv/mtk_camsv.h |  1 +
- .../mediatek/isp6s/camsv/mtk_camsv_hw.c       | 40 ++++++++++++++++++-
- .../mediatek/isp6s/camsv/mtk_camsv_video.c    | 31 +++++++++++++-
- .../mediatek/isp6s/seninf/mtk_seninf.c        | 40 ++++++++++++++++++-
- 5 files changed, 109 insertions(+), 4 deletions(-)
+ .../mediatek/isp6s/camsv/mtk_camsv_hw.c       | 40 ++++++++++++++++-
+ .../mediatek/isp6s/camsv/mtk_camsv_video.c    | 31 ++++++++++++-
+ .../mediatek/isp6s/seninf/mtk_seninf.c        | 45 ++++++++++++++++++-
+ 5 files changed, 113 insertions(+), 5 deletions(-)
 
 diff --git a/drivers/media/platform/mediatek/isp6s/camsv/mtk_camsv.c b/drivers/media/platform/mediatek/isp6s/camsv/mtk_camsv.c
 index cf9f86be5..95f8c3e18 100644
@@ -180,7 +181,7 @@ index ff5a6b0e0..49fe0b9c6 100644
  	V4L2_PIX_FMT_SGRBG12,
  	V4L2_PIX_FMT_SBGGR12,
 diff --git a/drivers/media/platform/mediatek/isp6s/seninf/mtk_seninf.c b/drivers/media/platform/mediatek/isp6s/seninf/mtk_seninf.c
-index 9bf1bf1aa..d2d090d9f 100644
+index 9bf1bf1aa..d9e33d169 100644
 --- a/drivers/media/platform/mediatek/isp6s/seninf/mtk_seninf.c
 +++ b/drivers/media/platform/mediatek/isp6s/seninf/mtk_seninf.c
 @@ -38,6 +38,7 @@
@@ -241,23 +242,35 @@ index 9bf1bf1aa..d2d090d9f 100644
  		dev_dbg(ctx->dev, "phy rx: cphy_settle_delay_dt %d dphy_settle_delay_dt %d settle_delay_ck %d hs_trail_parameter %d",
  			 port_ctx->cphy_settle_delay_dt,
  			 port_ctx->dphy_settle_delay_dt,
-@@ -1352,6 +1380,15 @@ static int seninf_s_stream(struct v4l2_subdev *sd, int enable)
+@@ -1352,6 +1380,16 @@ static int seninf_s_stream(struct v4l2_subdev *sd, int enable)
  
  		// g_seninf_ops->_debug(ctx);
  	} else {
 +		if (report) {
 +			void __iomem *csi2 = ctx->reg_if_csi2[ctx->seninf_idx];
 +
++			port_ctx = phy_get_drvdata(ctx->phy);
 +			dev_info(ctx->dev, "port %d settle 0x%x: packets 0x%x status 0x%x\n",
-+				 ctx->port, ((struct mtk_mipi_cdphy_port *)
-+					     phy_get_drvdata(ctx->phy))->cphy_settle_delay_dt,
++				 ctx->port, ctx->is_cphy ? port_ctx->cphy_settle_delay_dt :
++							   port_ctx->dphy_settle_delay_dt,
 +				 SENINF_READ_REG(csi2, SENINF_CSI2_PACKET_CNT_STATUS),
 +				 SENINF_READ_REG(csi2, SENINF_CSI2_IRQ_STATUS));
 +		}
  		phy_power_off(ctx->phy);
  		ret = v4l2_subdev_call(ctx->sensor_sd, video, s_stream, 0);
  		if (ret) {
-@@ -2151,6 +2188,7 @@ static const struct of_device_id mtk_seninf_of_match[] = {
+@@ -1554,7 +1592,9 @@ static int seninf_notifier_bound(struct v4l2_async_notifier *notifier,
+ 		}
+ 
+ 		if (of_device_is_compatible(ctx->core->dev->of_node,
+-					    "mediatek,mt6885-seninf-core")) {
++					    "mediatek,mt6885-seninf-core") ||
++		    of_device_is_compatible(ctx->core->dev->of_node,
++					    "mediatek,mt6893-seninf-core")) {
+ 			struct seninf_ctx *rx;
+ 
+ 			ctx->core->shared_sink = &sd_entity->pads[i];
+@@ -2151,6 +2191,7 @@ static const struct of_device_id mtk_seninf_of_match[] = {
  	{ .compatible = "mediatek,mt6858-seninf-core", .data = &mt6789_data },
  	{ .compatible = "mediatek,mt6877-seninf-core", .data = &mt6877_data },
  	{ .compatible = "mediatek,mt6885-seninf-core", .data = &mt6877_data },
