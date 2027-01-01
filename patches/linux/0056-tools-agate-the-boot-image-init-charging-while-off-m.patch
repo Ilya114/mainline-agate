@@ -718,7 +718,7 @@ index 000000000..84bf5d82f
 +}
 diff --git a/tools/agate/mkboot.py b/tools/agate/mkboot.py
 new file mode 100644
-index 000000000..87a3dac31
+index 000000000..fc0ca8411
 --- /dev/null
 +++ b/tools/agate/mkboot.py
 @@ -0,0 +1,191 @@
@@ -852,10 +852,10 @@ index 000000000..87a3dac31
 +              ('sbin/agate-i2cget', 0o120777, b'/init', (0, 0)),
 +              ('sbin/bootloader', 0o120777, b'/init', (0, 0))]
 +    files += [tool('sbin/' + n, 'arch/' + n) for n in (
-+        'agate-phone-setup',
-+        'agate-wifi-files', 'agate-wireless', 'agate-modem', 'agate-call', 'agate-sleep', 'agate-camera')]
++        'agate-wifi-files', 'agate-wireless', 'agate-modem', 'agate-call', 'agate-sleep')]
 +    # only for a new installation, see mkarch.py
-+    files += [tool('usr/share/agate/install/' + n, 'arch/' + n) for n in ('agate-firstboot', 'agate-setup')]
++    files += [tool('usr/share/agate/install/' + n, 'arch/' + n) for n in (
++        'agate-firstboot', 'agate-setup', 'agate-phone-setup')]
 +    # for mkarch.py and agate-update
 +    top = os.path.join(here, 'arch', 'root')
 +    dirs = {'usr/share/agate'}

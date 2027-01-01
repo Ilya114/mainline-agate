@@ -11,7 +11,7 @@ image says so.  agate-update brings our files into an installed system.
  tools/agate/arch/agate-firstboot              | 134 ++++
  tools/agate/arch/agate-phone-setup            |  28 +
  tools/agate/arch/agate-setup                  |   8 +
- tools/agate/arch/agate-update                 | 136 ++++
+ tools/agate/arch/agate-update                 | 139 ++++
  tools/agate/arch/phosh-touch.c                |  72 ++
  tools/agate/arch/root/etc/dconf/profile/user  |   2 +
  tools/agate/arch/root/etc/greetd/config.toml  |  14 +
@@ -48,7 +48,7 @@ image says so.  agate-update brings our files into an installed system.
  .../alsa/ucm2/conf.d/mt6893_mt6359/HiFi.conf  | 109 +++
  .../conf.d/mt6893_mt6359/mt6893_mt6359.conf   |   8 +
  tools/agate/mkarch.py                         | 712 ++++++++++++++++++
- 40 files changed, 1431 insertions(+)
+ 40 files changed, 1434 insertions(+)
  create mode 100644 tools/agate/arch/agate-firstboot
  create mode 100755 tools/agate/arch/agate-phone-setup
  create mode 100644 tools/agate/arch/agate-setup
@@ -280,10 +280,10 @@ index 000000000..460e1d92b
 +echo "pacman is ready"
 diff --git a/tools/agate/arch/agate-update b/tools/agate/arch/agate-update
 new file mode 100644
-index 000000000..dbb051d70
+index 000000000..4c65b65c4
 --- /dev/null
 +++ b/tools/agate/arch/agate-update
-@@ -0,0 +1,136 @@
+@@ -0,0 +1,139 @@
 +#!/bin/sh
 +# agate-update ROOT VERSION: a new boot image brings its own versions of our tools and
 +# services into Arch.  Runs before Arch starts, once for each image.  Only the files
@@ -344,7 +344,7 @@ index 000000000..dbb051d70
 +	usr/local/bin/agate-gpu usr/local/bin/agate-gpu-test usr/local/bin/agate-gputest usr/local/bin/agate-cpu \
 +	usr/local/bin/agate-fps usr/local/bin/agate-dispdump usr/local/bin/agate-check usr/local/bin/agate-temp \
 +	usr/local/bin/agate-paint usr/local/bin/agate-compass usr/local/bin/agate-held usr/local/bin/agate-guard \
-+	etc/tmpfiles.d/agate-camera.conf usr/local/bin/agate-pump usr/local/bin/agate-wifi usr/local/bin/agate-bt \
++	etc/tmpfiles.d/agate-camera.conf usr/local/bin/agate-camera etc/agate-camera usr/local/bin/agate-pump usr/local/bin/agate-wifi usr/local/bin/agate-bt \
 +	etc/systemd/system/agate-guard.service etc/systemd/system/multi-user.target.wants/agate-guard.service; do
 +	[ -e "$root/$f" ] || [ -L "$root/$f" ] || continue
 +	rm -f "$root/$f" || bad=1
@@ -359,24 +359,27 @@ index 000000000..dbb051d70
 +ls "$root"/etc/systemd/network/*.network >/dev/null 2>&1 ||
 +	rm -f "$root/etc/systemd/system/multi-user.target.wants/systemd-networkd.service"
 +# the installation: needed once
-+finish() {	# finish TOOL DONE
-+	if [ -e "$root/$2" ]; then
-+		rm -f "$root/usr/local/bin/$1" "$root/etc/systemd/system/$1.service" \
-+			"$root/etc/systemd/system/multi-user.target.wants/$1.service" || bad=1
++finish() {	# finish TOOL TEST...: when the test says that it has done its work
++	t=$1
++	shift
++	if "$@"; then
++		rm -f "$root/usr/local/bin/$t" "$root/etc/systemd/system/$t.service" \
++			"$root/etc/systemd/system/multi-user.target.wants/$t.service" || bad=1
 +	else
-+		put "/usr/share/agate/install/$1" "usr/local/bin/$1" 755
-+		put "etc/systemd/system/$1.service" "etc/systemd/system/$1.service" 644
++		put "/usr/share/agate/install/$t" "usr/local/bin/$t" 755
++		put "etc/systemd/system/$t.service" "etc/systemd/system/$t.service" 644
 +	fi
 +}
-+finish agate-firstboot var/lib/agate/firstboot-done
-+finish agate-setup etc/pacman.d/gnupg/trustdb.gpg
++finish agate-firstboot [ -e "$root/var/lib/agate/firstboot-done" ]
++finish agate-setup [ -e "$root/etc/pacman.d/gnupg/trustdb.gpg" ]
++finish agate-phone-setup [ ! -e "$root/var/lib/agate/want-modem" -a ! -e "$root/var/lib/agate/want-gps" ]
 +for f in etc/systemd/system/agate-*.service etc/systemd/system/greetd.service.d/*.conf \
 +	etc/systemd/system/systemd-suspend.service.d/*.conf etc/systemd/user/agate-*.service etc/udev/rules.d/*agate*.rules \
 +	etc/systemd/user/mobi.phosh.Shell.service.d/50-agate.conf usr/local/lib/agate-phosh-touch.so etc/profile.d/agate.sh usr/lib/NetworkManager/conf.d/50-agate.conf \
 +	etc/ssh/sshd_config.d/agate.conf etc/libcamera/* etc/wireplumber/wireplumber.conf.d/*agate*.conf \
 +	usr/lib/environment.d/50-agate.conf usr/share/agate/display-panels/* usr/share/alsa/ucm2/conf.d/mt6893_mt6359/* \
 +	usr/local/share/dbus-1/services/*; do
-+	case $f in */agate-firstboot.service | */agate-setup.service) continue ;; esac
++	case $f in */agate-firstboot.service | */agate-setup.service | */agate-phone-setup.service) continue ;; esac
 +	[ -f "$f" ] && put "$f" "$f" 644
 +done
 +if [ "$greetd" ]; then

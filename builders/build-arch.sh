@@ -2,20 +2,7 @@
 # Builds userdata-agate.img: Arch Linux ARM with Phosh for the Xiaomi 11T, with the patched
 # libcamera (autofocus), Snapshot (flash), ModemManager (modem) and OpenGPS.  With the modem come
 # Calls and Chats (gnome-calls, chatty) of Arch.
-# Run build-kernel.sh first.
-#
-#   bash builders/build-arch.sh                      the whole system
-#   bash builders/build-arch.sh src                  only clone and patch the packages
-#   bash builders/build-arch.sh packages             only build the packages
-#   bash builders/build-arch.sh --no-packages        without the patched packages
-#   bash builders/build-arch.sh --qemu               with the compilers of the ARM system, slow
-#   bash builders/build-arch.sh --apn internet       access point, asked for when not given
-#   bash builders/build-arch.sh --no-modem           do not set up the modem at the first start, no Calls and Chats
-#   bash builders/build-arch.sh --no-gps             the same for the GPS
-#   bash builders/build-arch.sh --with-panvk         also PanVK, the Vulkan driver, experimental
-#   bash builders/build-arch.sh --add tmux           one more package (can be repeated)
-#   bash builders/build-arch.sh --ssh-key ~/.ssh/id_ed25519.pub    ssh over Wi-Fi
-#   bash builders/build-arch.sh --mirror http://...  this mirror and not the fastest one
+# Run build-kernel.sh first.  Without arguments it prints what it can do.
 #
 # Each folder in builders/packages is a package: its PKGBUILD says which commit to clone,
 # the patches come from the folder of the same name in patches/.  It is compiled in an
@@ -39,10 +26,43 @@ MKARCH=$BUILD/linux/tools/agate/mkarch.py
 
 die() { echo "ERROR: $*" >&2; exit 1; }
 
+usage() {
+	cat <<'EOF'
+Builds Arch Linux ARM with Phosh for the Xiaomi 11T: build/userdata-agate.img
+Run build-kernel.sh first. No root needed, nothing is flashed.
+
+Usage: bash builders/build-arch.sh COMMAND [OPTIONS]
+
+Commands:
+  all                 the whole system
+  packages            only build the patched packages
+  src                 only clone and patch their sources
+  help                this text
+
+Options:
+  --with-panvk        also PanVK, the Vulkan driver, experimental
+  --no-packages       without the patched packages
+  --no-modem          do not set up the modem at the first start, no Calls and Chats
+  --no-gps            do not set up the GPS at the first start
+  --apn NAME          access point of the mobile network, asked for when not given
+  --add PACKAGE       one more package of Arch (can be repeated)
+  --ssh-key FILE      public key for ssh over Wi-Fi
+  --mirror URL        this mirror and not the fastest one
+  --qemu              with the compilers of the ARM system, slow
+
+Examples:
+  bash builders/build-arch.sh all
+  bash builders/build-arch.sh all --with-panvk --apn internet --add tmux
+  bash builders/build-arch.sh packages --with-panvk
+EOF
+}
+[ $# -gt 0 ] || { usage; exit 0; }
+
 what=all packages=1 native=1 modem=1 panvk=0 apn= mirror=() args=()
 while [ $# -gt 0 ]; do
 	case $1 in
-	src | packages) what=$1 ;;
+	all | src | packages) what=$1 ;;
+	help | -h | --help) usage; exit 0 ;;
 	--no-packages) packages=0 ;;
 	--qemu) native=0 ;;
 	--no-modem) modem=0; args+=("$1") ;;
@@ -51,7 +71,7 @@ while [ $# -gt 0 ]; do
 	--apn) [ $# -ge 2 ] || die "$1 needs a value"; apn=$2; shift ;;
 	--mirror) [ $# -ge 2 ] || die "$1 needs a value"; mirror=(--mirror "$2"); shift ;;
 	--add | --ssh-key) [ $# -ge 2 ] || die "$1 needs a value"; args+=("$1" "$2"); shift ;;
-	*) die "unknown argument: $1" ;;
+	*) die "unknown argument: $1, see: bash builders/build-arch.sh help" ;;
 	esac
 	shift
 done

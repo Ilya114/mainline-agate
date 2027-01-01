@@ -8,7 +8,11 @@
 # They are put together in build/linux; linux/ itself is never changed.  The next run
 # only applies what is new and only compiles what has changed.
 #
-# STOCK=FILE   the stock boot image of the phone (boot_a or boot_b), needed as a template
+# builders/boot-template.img is the boot image of Xiaomi without kernel and ramdisk: what is left
+# are the load addresses and the device tree that the bootloader wants to see.  Xiaomi
+# has published the sources of that tree with its kernel (GPL-2.0).
+#
+# STOCK=FILE   another template, for example a whole stock boot image
 # ROOTFS=FILE  Alpine mini root file system, downloaded when not given
 # JOBS=N       how many jobs at the same time
 # Nothing is flashed.
@@ -20,7 +24,7 @@ SRC=$BUILD/linux
 OUT=$BUILD/kernel
 LOG=$BUILD/kernel.log
 BOOT=$BUILD/boot-agate.img
-STOCK=${STOCK:-/run/media/$(id -un)/HDD/Data/Xiaomi11T Backup/boot_b.bin}
+STOCK=${STOCK:-$TOP/builders/boot-template.img}
 ALPINE=alpine-minirootfs-3.25.1-aarch64.tar.gz
 ALPINE_URL=https://dl-cdn.alpinelinux.org/alpine/v3.25/releases/aarch64/$ALPINE
 ALPINE_SHA=ec3045bc27d4fdb0a6f4405f7f8a71058477832225c03f853f062e949d442964
@@ -41,10 +45,6 @@ if [ ${#miss[@]} -gt 0 ]; then
 	echo "Fedora:        sudo dnf install git make clang lld llvm flex bison bc python3 openssl openssl-devel elfutils-libelf-devel curl"
 	echo "Debian/Ubuntu: sudo apt install git make clang lld llvm flex bison bc python3 openssl libssl-dev libelf-dev curl"
 	exit 1
-fi
-if [ "${1:-}" != src ] && [ ! -f "$STOCK" ]; then
-	die "no stock boot image at $STOCK
-Give its path:  STOCK=/path/boot_b.bin bash builders/build-kernel.sh"
 fi
 
 # ------------------------------------------------------------- sources
