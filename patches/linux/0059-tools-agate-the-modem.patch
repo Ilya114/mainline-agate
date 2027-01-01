@@ -1,22 +1,22 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
-Date: Thu, 31 Dec 2026 18:45:29 +0200
+Date: Thu, 31 Dec 2026 18:55:44 +0200
 Subject: [PATCH] tools: agate: the modem
 
 The file server and the start of the modem, the choice of the SIM card, the PIN without showing it, and
 the way to ModemManager.  The protocol follows ccci-fsd and ccci-rpcd of Serlk
 (github.com/Serlk/titan2-tools, GPL-2.0-or-later).
 ---
- tools/agate/arch/agate-modem | 1273 ++++++++++++++++++++++++++++++++++
- 1 file changed, 1273 insertions(+)
+ tools/agate/arch/agate-modem | 1278 ++++++++++++++++++++++++++++++++++
+ 1 file changed, 1278 insertions(+)
  create mode 100755 tools/agate/arch/agate-modem
 
 diff --git a/tools/agate/arch/agate-modem b/tools/agate/arch/agate-modem
 new file mode 100755
-index 000000000..09339cb01
+index 000000000..de59c2097
 --- /dev/null
 +++ b/tools/agate/arch/agate-modem
-@@ -0,0 +1,1273 @@
+@@ -0,0 +1,1278 @@
 +#!/usr/bin/env python3
 +# SPDX-License-Identifier: GPL-2.0-or-later
 +"""The modem of the phone: its files and its start.  The rest is up to ModemManager.
@@ -68,7 +68,7 @@ index 000000000..09339cb01
 +UNIT_FILE = '/etc/systemd/system/' + UNIT
 +UNIT_TEXT = '''[Unit]
 +Description=The modem and its files
-+After=agate-firstboot.service agate-wireless.service NetworkManager.service systemd-resolved.service
++After=agate-firstboot.service NetworkManager.service systemd-resolved.service
 +ConditionPathExists=/proc/device-tree/modem@10209000
 +
 +[Service]
@@ -1013,10 +1013,10 @@ index 000000000..09339cb01
 +
 +    log('starting the modem. All requests: /var/log/agate-modem.log')
 +    threading.Thread(target=go, daemon=True).start()
-+    seen, told, ready = 'gated', 0, None
++    seen, told = 'gated', 0
 +    try:
 +        while True:
-+            for fd, _ in poll(ports):
++            for fd, _ in poll(ports, 500 if seen == 'ready' else 50):
 +                port = next(p for p in ports if p.fd == fd)
 +                try:
 +                    port.feed(os.read(fd, 0x8000))
@@ -1027,14 +1027,11 @@ index 000000000..09339cb01
 +                log(f'state: {seen} -> {now}, {count[0]} requests so far')
 +                seen = now
 +                if now == 'ready':
-+                    ready = time.monotonic()
++                    threading.Thread(target=settle, daemon=True).start()
 +                if now == 'exception':
 +                    time.sleep(2)		# the kernel writes the reason to dmesg
 +                    log('the modem has stopped by itself, see dmesg')
 +                    break
-+            if ready and time.monotonic() - ready > 4:	# it used to stop right after "ready"
-+                ready = None
-+                threading.Thread(target=settle, daemon=True).start()
 +            if count[0] >= told + 500:
 +                told = count[0]
 +                log(f'{count[0]} requests')
@@ -1055,11 +1052,11 @@ index 000000000..09339cb01
 +        shutil.rmtree(RUN, ignore_errors=True)
 +
 +
-+def poll(ports):
++def poll(ports, wait):
 +    p = select.poll()
 +    for port in ports:
 +        p.register(port.fd, select.POLLIN)
-+    return [(fd, ev) for fd, ev in p.poll(500) if ev & select.POLLIN]
++    return [(fd, ev) for fd, ev in p.poll(wait) if ev & select.POLLIN]
 +
 +
 +# ---- AT commands ---------------------------------------------------------------------
@@ -1139,8 +1136,15 @@ index 000000000..09339cb01
 +        return (field(ask(fd, 'AT+CFUN?'), 'CFUN') or ['?'])[0]
 +
 +    try:
-+        for cmd in ('ATE0', 'AT+CMEE=2'):
-+            ask(fd, cmd)
++        # "ready" comes before it listens to commands; go on as soon as it does
++        until = time.monotonic() + 30
++        while not good(ask(fd, 'ATE0', 0.3)) and time.monotonic() < until and state() == 'ready':
++            pass
++        # the earlier ones may be answered now, too: not to be taken for the next answer
++        while select.select([fd], [], [], 0.2)[0] and os.read(fd, 4096):
++            pass
++        log('the modem answers')
++        ask(fd, 'AT+CMEE=2')
 +        # Each SIM card has a half of the modem of its own; all commands go to this one now,
 +        # those of ModemManager, too, for it uses the same port.
 +        run(f'AT+ESUO={slot() + 3}')
@@ -1149,11 +1153,12 @@ index 000000000..09339cb01
 +            ask(fd, 'AT+CFUN=4', 20)
 +
 +        def wait():
-+            for _ in range(15):
++            until = time.monotonic() + 15
++            while True:
 +                card = sim(fd)
-+                if card in ('READY', 'SIM PIN', 'SIM PUK'):
++                if card in ('READY', 'SIM PIN', 'SIM PUK') or time.monotonic() > until:
 +                    break
-+                time.sleep(1)
++                time.sleep(0.2)
 +            return card
 +
 +        card = wait()
