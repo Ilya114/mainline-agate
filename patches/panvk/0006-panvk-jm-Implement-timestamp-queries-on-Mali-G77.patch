@@ -1,0 +1,214 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: miyoubiix <dayesofficial@gmail.com>
+Date: Mon, 28 Dec 2026 12:35:05 +0800
+Subject: [PATCH] panvk/jm: Implement timestamp queries on Mali-G77
+
+Record GPU system timestamps in a separate Job Manager batch. Wait for earlier fragment work before writing the report and use the Panfrost counter requirement while that batch runs. The CPU and GPU query readers share a single 64-bit report and a separate availability word.
+
+Generated-by: LLM
+---
+ src/panfrost/libpan/query_pool.cl             |  5 +++
+ src/panfrost/vulkan/jm/panvk_cmd_buffer.h     |  1 +
+ src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c    |  1 +
+ src/panfrost/vulkan/jm/panvk_vX_cmd_query.c   | 41 +++++++++++++++++--
+ src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c   |  2 +
+ src/panfrost/vulkan/panvk_physical_device.c   |  5 +--
+ .../vulkan/panvk_vX_physical_device.c         |  9 ++--
+ src/panfrost/vulkan/panvk_vX_query_pool.c     | 14 ++++++-
+ 8 files changed, 65 insertions(+), 13 deletions(-)
+
+diff --git a/src/panfrost/libpan/query_pool.cl b/src/panfrost/libpan/query_pool.cl
+index 5edc48309c6..a6f1787ac61 100644
+--- a/src/panfrost/libpan/query_pool.cl
++++ b/src/panfrost/libpan/query_pool.cl
+@@ -130,6 +130,11 @@ panlib_copy_query_result(uint64_t pool_addr, global uint32_t *available_addr,
+       case VK_QUERY_TYPE_OCCLUSION:
+          write_occlusion_query_result(dst, 0, flags, report_addr, report_count);
+          break;
++#if PAN_ARCH == 9
++      case VK_QUERY_TYPE_TIMESTAMP:
++         vk_write_query(dst, 0, flags, report_addr[0]);
++         break;
++#endif
+       default:
+          UNREACHABLE("Unsupported query type");
+          break;
+diff --git a/src/panfrost/vulkan/jm/panvk_cmd_buffer.h b/src/panfrost/vulkan/jm/panvk_cmd_buffer.h
+index 3842f5d9d9a..d08c91b6328 100644
+--- a/src/panfrost/vulkan/jm/panvk_cmd_buffer.h
++++ b/src/panfrost/vulkan/jm/panvk_cmd_buffer.h
+@@ -59,6 +59,7 @@ struct panvk_batch {
+    } tiler;
+    struct pan_tls_info tlsinfo;
+    unsigned wls_total_size;
++   bool needs_cycle_count;
+    bool issued;
+ };
+ 
+diff --git a/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
+index 7f046c8bc15..0325bfc2cbc 100644
+--- a/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
+@@ -3006,5 +3006,6 @@ panvk_per_arch(CmdEndRendering2KHR)(
+       panvk_per_arch(cmd_close_batch)(cmdbuf);
+       cmdbuf->cur_batch = NULL;
+       panvk_per_arch(cmd_meta_resolve_attachments)(cmdbuf);
++      cmdbuf->state.gfx.render.view_mask = 0;
+    }
+ }
+diff --git a/src/panfrost/vulkan/jm/panvk_vX_cmd_query.c b/src/panfrost/vulkan/jm/panvk_vX_cmd_query.c
+index e2d79e3c11f..21d3d993a81 100644
+--- a/src/panfrost/vulkan/jm/panvk_vX_cmd_query.c
++++ b/src/panfrost/vulkan/jm/panvk_vX_cmd_query.c
+@@ -15,6 +15,7 @@
+ #include "genxml/gen_macros.h"
+ 
+ #include "panvk_buffer.h"
++#include "panvk_cmd_alloc.h"
+ #include "panvk_cmd_buffer.h"
+ #include "panvk_cmd_meta.h"
+ #include "panvk_cmd_precomp.h"
+@@ -45,8 +46,9 @@ panvk_emit_write_job(struct panvk_cmd_buffer *cmd, struct panvk_batch *batch,
+                      enum mali_write_value_type type, uint64_t addr,
+                      uint64_t value)
+ {
+-   struct pan_ptr job =
+-      pan_pool_alloc_desc(&cmd->desc_pool.base, WRITE_VALUE_JOB);
++   struct pan_ptr job = panvk_cmd_alloc_desc(cmd, WRITE_VALUE_JOB);
++   if (!job.gpu)
++      return;
+ 
+    pan_section_pack(job.cpu, WRITE_VALUE_JOB, PAYLOAD, payload) {
+       payload.type = type;
+@@ -121,10 +123,41 @@ panvk_per_arch(CmdWriteTimestamp2)(VkCommandBuffer commandBuffer,
+                                    VkPipelineStageFlags2 stage,
+                                    VkQueryPool queryPool, uint32_t query)
+ {
+-   UNUSED VK_FROM_HANDLE(panvk_cmd_buffer, cmd, commandBuffer);
+-   UNUSED VK_FROM_HANDLE(panvk_query_pool, pool, queryPool);
++#if PAN_ARCH == 9
++   VK_FROM_HANDLE(panvk_cmd_buffer, cmd, commandBuffer);
++   VK_FROM_HANDLE(panvk_query_pool, pool, queryPool);
+ 
++   /* WRITE_VALUE executes on the non-fragment chain. Use a batch boundary
++    * for every stage so the timestamp also waits for earlier fragment jobs.
++    * The next batch waits for both the timestamp and availability writes.
++    */
++   const bool resume = cmd->cur_batch != NULL;
++   const bool preserve_fb = resume && cmd->cur_batch->fb.desc.gpu;
++   const unsigned views = MAX2(1, util_bitcount(cmd->state.gfx.render.view_mask));
++   panvk_per_arch(cmd_close_batch)(cmd);
++   struct panvk_batch *batch = panvk_per_arch(cmd_open_batch)(cmd);
++
++   /* The kernel enables the GPU timestamp counter while this chain runs. */
++   batch->needs_cycle_count = true;
++
++   /* Each active view consumes a consecutive query slot. */
++   for (unsigned i = 0; i < views; i++) {
++      panvk_emit_write_job(cmd, batch, MALI_WRITE_VALUE_TYPE_SYSTEM_TIMESTAMP,
++                           panvk_query_report_dev_addr(pool, query + i), 0);
++      panvk_emit_write_job(cmd, batch, MALI_WRITE_VALUE_TYPE_IMMEDIATE_32,
++                           panvk_query_available_dev_addr(pool, query + i), 1);
++   }
++   panvk_per_arch(cmd_close_batch)(cmd);
++
++   if (resume) {
++      panvk_per_arch(cmd_open_batch)(cmd);
++      /* A final store or resolve may still be needed without another draw. */
++      if (preserve_fb)
++         panvk_per_arch(cmd_alloc_fb_desc)(cmd);
++   }
++#else
+    panvk_stub();
++#endif
+ }
+ 
+ VKAPI_ATTR void VKAPI_CALL
+diff --git a/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c b/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c
+index cd203fa26f8..d8c852b591b 100644
+--- a/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c
++++ b/src/panfrost/vulkan/jm/panvk_vX_gpu_queue.c
+@@ -76,6 +76,8 @@ panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
+          .in_sync_count = nr_in_fences,
+          .out_sync = queue->sync,
+          .jc = batch->vtc_jc.first_job,
++         .requirements =
++            batch->needs_cycle_count ? PANFROST_JD_REQ_CYCLE_COUNT : 0,
+       };
+ 
+       ret = pan_kmod_ioctl(dev->drm_fd, DRM_IOCTL_PANFROST_SUBMIT, &submit);
+diff --git a/src/panfrost/vulkan/panvk_physical_device.c b/src/panfrost/vulkan/panvk_physical_device.c
+index d88dc2ec30a..07d02f7c652 100644
+--- a/src/panfrost/vulkan/panvk_physical_device.c
++++ b/src/panfrost/vulkan/panvk_physical_device.c
+@@ -573,10 +573,7 @@ panvk_GetPhysicalDeviceQueueFamilyProperties2(
+             some CTS tests */
+          .queueCount = arch >= 10 ? 2 : 1,
+          .timestampValidBits =
+-            arch >= 10 &&
+-                  physical_device->kmod.dev->props.gpu_can_query_timestamp
+-               ? 64
+-               : 0,
++            physical_device->vk.properties.timestampComputeAndGraphics ? 64 : 0,
+          .minImageTransferGranularity = {1, 1, 1},
+       },
+       [PANVK_QUEUE_FAMILY_BIND] = {
+diff --git a/src/panfrost/vulkan/panvk_vX_physical_device.c b/src/panfrost/vulkan/panvk_vX_physical_device.c
+index c342e59fd15..44d32fc252e 100644
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
+@@ -871,6 +871,9 @@ panvk_per_arch(get_physical_device_properties)(
+    const bool has_disk_cache = device->vk.disk_cache != NULL;
+    unsigned max_threads_per_wg =
+       pan_max_threads_per_wg(&device->kmod.dev->props);
++   const bool g77 = device->model->gpu_prod_id == PAN_PROD_ID(9, 0, 0);
++   const float timestamp_period =
++      PAN_ARCH >= 10 || g77 ? panvk_get_gpu_system_timestamp_period(device) : 0;
+ 
+    /* Ensure that the max threads count per workgroup is valid for Bifrost */
+    assert(PAN_ARCH > 8 || max_threads_per_wg <= 1024);
+@@ -1055,9 +1058,9 @@ panvk_per_arch(get_physical_device_properties)(
+       .storageImageSampleCounts = VK_SAMPLE_COUNT_1_BIT,
+       .maxSampleMaskWords = 1,
+       .timestampComputeAndGraphics =
+-         PAN_ARCH >= 10 && device->kmod.dev->props.gpu_can_query_timestamp,
+-      .timestampPeriod =
+-         PAN_ARCH >= 10 ? panvk_get_gpu_system_timestamp_period(device) : 0,
++         PAN_ARCH >= 10 ? device->kmod.dev->props.gpu_can_query_timestamp
++                        : timestamp_period > 0,
++      .timestampPeriod = timestamp_period,
+       .maxClipDistances = 0,
+       .maxCullDistances = 0,
+       .maxCombinedClipAndCullDistances = 0,
+diff --git a/src/panfrost/vulkan/panvk_vX_query_pool.c b/src/panfrost/vulkan/panvk_vX_query_pool.c
+index 65db1d4ef1a..a3e7caafe4f 100644
+--- a/src/panfrost/vulkan/panvk_vX_query_pool.c
++++ b/src/panfrost/vulkan/panvk_vX_query_pool.c
+@@ -60,7 +60,12 @@ panvk_per_arch(CreateQueryPool)(VkDevice _device,
+ #endif
+       break;
+    }
+-#if PAN_ARCH >= 10
++#if PAN_ARCH == 9
++   case VK_QUERY_TYPE_TIMESTAMP:
++      /* JM has one ordered stream and a separate availability word. */
++      reports_per_query = 1;
++      break;
++#elif PAN_ARCH >= 10
+    case VK_QUERY_TYPE_TIMESTAMP: {
+       /* One value per subqueue + 1 value for metadata. */
+       reports_per_query = PANVK_SUBQUEUE_COUNT + 1;
+@@ -271,7 +276,12 @@ panvk_per_arch(GetQueryPoolResults)(VkDevice _device, VkQueryPool queryPool,
+                                                 pool->reports_per_query);
+             break;
+          }
+-#if PAN_ARCH >= 10
++#if PAN_ARCH == 9
++         case VK_QUERY_TYPE_TIMESTAMP:
++            if (write_results)
++               cpu_write_query_result(dst, 0, flags, src[0].value);
++            break;
++#elif PAN_ARCH >= 10
+          case VK_QUERY_TYPE_TIMESTAMP: {
+             if (write_results)
+                cpu_write_timestamp_query_result(dst, 0, flags, src,

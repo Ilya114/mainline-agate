@@ -1,0 +1,48 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 1 Jan 2027 15:55:24 +0200
+Subject: [PATCH] panvk: Recognize the Mali-G77 of the Xiaomi 11T
+
+Its kernel reports the GPU as a Mali-G57 (0x9093), so that the OpenGL
+drivers of released Mesa versions accept it.  Map that back to the G77,
+which enables timestamps and Vulkan 1.4 here.  A real Mali-G57 has at most
+six cores and is left alone.
+---
+ src/panfrost/vulkan/panvk_physical_device.c | 17 +++++++++++++++++
+ 1 file changed, 17 insertions(+)
+
+diff --git a/src/panfrost/vulkan/panvk_physical_device.c b/src/panfrost/vulkan/panvk_physical_device.c
+index 2cb0a4552ab..9030db37051 100644
+--- a/src/panfrost/vulkan/panvk_physical_device.c
++++ b/src/panfrost/vulkan/panvk_physical_device.c
+@@ -73,6 +73,21 @@ PER_ARCH_FUNCS(12);
+ PER_ARCH_FUNCS(13);
+ PER_ARCH_FUNCS(14);
+ 
++/* The kernel of the Xiaomi 11T reports its Mali-G77 as a Mali-G57, because
++ * released versions of Mesa know only the latter.  Undo that here, so that
++ * everything this driver enables for the G77 is used.  No Mali-G57 has more
++ * than six cores.
++ */
++static void
++fixup_g77_gpu_id(struct pan_kmod_dev_props *props)
++{
++   const uint64_t prod_id_mask = BITFIELD64_RANGE(16, 16);
++
++   if ((props->gpu_id & prod_id_mask) == (UINT64_C(0x9093) << 16) &&
++       pan_query_core_count(props) > 6)
++      props->gpu_id = (props->gpu_id & ~prod_id_mask) | (UINT64_C(0x9080) << 16);
++}
++
+ static VkResult
+ create_kmod_dev(struct panvk_physical_device *device,
+                 const struct panvk_instance *instance, drmDevicePtr drm_device)
+@@ -105,6 +120,8 @@ create_kmod_dev(struct panvk_physical_device *device,
+                           "cannot create device");
+    }
+ 
++   fixup_g77_gpu_id(&device->kmod.dev->props);
++
+    if (PANVK_DEBUG(STARTUP))
+       mesa_logi("Found compatible device '%s'.", path);
+ 

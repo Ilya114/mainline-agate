@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: miyoubiix <dayesofficial@gmail.com>
+Date: Mon, 28 Dec 2026 06:18:08 +0800
+Subject: [PATCH] panvk/jm: Select the first primitive list in each v9 layer
+ context
+
+Each layer has a separate tiler context on JM. Set its base layer so the framebuffer uses internal index zero while still passing the original layer to fragment shaders.
+---
+ src/panfrost/vulkan/jm/panvk_vX_cmd_buffer.c | 9 +++++++--
+ 1 file changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/src/panfrost/vulkan/jm/panvk_vX_cmd_buffer.c b/src/panfrost/vulkan/jm/panvk_vX_cmd_buffer.c
+index e41cd75ffa3..a3dd11883aa 100644
+--- a/src/panfrost/vulkan/jm/panvk_vX_cmd_buffer.c
++++ b/src/panfrost/vulkan/jm/panvk_vX_cmd_buffer.c
+@@ -315,10 +315,15 @@ panvk_per_arch(cmd_prepare_tiler_context)(struct panvk_cmd_buffer *cmdbuf,
+    }
+ 
+ out_set_layer_ctx:
+-   if (PAN_ARCH >= 9)
++   if (PAN_ARCH >= 9) {
+       batch->tiler.ctx.valhall.desc = tiler_desc;
+-   else
++      /* JM has one context per layer. Each context has a single primitive
++       * list, so the framebuffer's internal layer index must always be 0.
++       */
++      batch->tiler.ctx.valhall.layer_offset = layer_idx;
++   } else {
+       batch->tiler.ctx.bifrost.desc = tiler_desc;
++   }
+ 
+    return VK_SUCCESS;
+ }

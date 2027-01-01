@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: miyoubiix <dayesofficial@gmail.com>
+Date: Mon, 28 Dec 2026 13:43:35 +0800
+Subject: [PATCH] panvk: Quiet the warning for the Mali-G77 Vulkan 1.4 path
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Suppress the startup warning when the G77 meets this fork’s Vulkan 1.4 requirements. Keep the conformance version and warnings for other paths unchanged.
+
+Generated-by: LLM
+---
+ src/panfrost/vulkan/panvk_physical_device.c    | 3 ---
+ src/panfrost/vulkan/panvk_vX_physical_device.c | 6 ++++++
+ 2 files changed, 6 insertions(+), 3 deletions(-)
+
+diff --git a/src/panfrost/vulkan/panvk_physical_device.c b/src/panfrost/vulkan/panvk_physical_device.c
+index 07d02f7c652..2cb0a4552ab 100644
+--- a/src/panfrost/vulkan/panvk_physical_device.c
++++ b/src/panfrost/vulkan/panvk_physical_device.c
+@@ -457,9 +457,6 @@ panvk_physical_device_init(struct panvk_physical_device *device,
+       device->csf.tiler.max_chunks = 64;
+    }
+ 
+-   if (arch != 10)
+-      vk_warn_non_conformant_implementation("panvk");
+-
+    struct vk_device_extension_table supported_extensions;
+    panvk_arch_dispatch(arch, get_physical_device_extensions, instance,
+                        device, &supported_extensions);
+diff --git a/src/panfrost/vulkan/panvk_vX_physical_device.c b/src/panfrost/vulkan/panvk_vX_physical_device.c
+index a96ada9e6f7..d208269d773 100644
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
+@@ -881,6 +881,12 @@ panvk_per_arch(get_physical_device_properties)(
+       g77 && timestamp_period > 0 && max_cbuf_atts >= 8 &&
+       max_threads_per_wg >= 256;
+ 
++   /* Quiet device detection for this fork's G77 build. Keep the actual
++    * conformance version independent of the advertised API version.
++    */
++   if (PAN_ARCH != 10 && !g77_supports_vulkan_1_4)
++      vk_warn_non_conformant_implementation("panvk");
++
+    /* Ensure that the max threads count per workgroup is valid for Bifrost */
+    assert(PAN_ARCH > 8 || max_threads_per_wg <= 1024);
+ 

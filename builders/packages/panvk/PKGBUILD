@@ -1,0 +1,57 @@
+# PanVK, the Vulkan driver of Mesa for Mali GPUs, with the support for the Mali-G77
+# by miyoubiix, https://github.com/mt6889-mainline/mesa.  Experimental, built only with
+# build-arch.sh --with-panvk, which puts the patched sources into the folder "source"
+# beside this file.  OpenGL stays with the package mesa of Arch.
+# The commit is one of Mesa itself, from the development of 27.0.
+_url=https://github.com/mt6889-mainline/mesa.git
+_tag=
+_commit=6bdce2d3e53f35b3bed209688bffe83c0757b272
+pkgname=vulkan-panfrost-agate
+pkgver=27.0.0.devel
+pkgrel=1
+pkgdesc='Vulkan driver for the Mali-G77 of the Xiaomi 11T, experimental'
+arch=(aarch64)
+url='https://docs.mesa3d.org/drivers/panfrost.html'
+license=(MIT)
+depends=(expat glibc libdisplay-info libdrm libgcc libstdc++ libx11 libxcb libxshmfence
+         spirv-tools systemd-libs vulkan-icd-loader wayland xcb-util-keysyms zlib zstd)
+makedepends=(clang libxrandr llvm meson python-mako python-packaging python-yaml
+             spirv-headers spirv-llvm-translator wayland-protocols xorgproto)
+provides=(vulkan-driver "vulkan-panfrost=1:$pkgver")
+conflicts=(vulkan-panfrost)
+options=(!debug !lto)
+
+build() {
+  # The shaders of the driver itself are compiled by two programs that are built first,
+  # they need clang and LLVM.  The driver does not.
+  meson setup "$startdir/source" build \
+    --prefix=/usr --libdir=lib --sysconfdir=/etc \
+    --buildtype=plain --auto-features=disabled --wrap-mode=nodownload \
+    -D b_ndebug=true \
+    -D platforms=wayland,x11 \
+    -D vulkan-drivers=panfrost \
+    -D gallium-drivers= \
+    -D opengl=false \
+    -D glx=disabled \
+    -D llvm=enabled \
+    -D shared-llvm=enabled \
+    -D spirv-tools=enabled \
+    -D panfrost-rust=false \
+    -D shader-cache=enabled \
+    -D xmlconfig=enabled \
+    -D expat=enabled \
+    -D zlib=enabled \
+    -D zstd=enabled \
+    -D display-info=enabled \
+    -D video-codecs=
+  meson compile -C build
+}
+
+package() {
+  # not "meson install": it would bring files of the package mesa as well
+  install -Dm755 build/src/panfrost/vulkan/libvulkan_panfrost.so -t "$pkgdir/usr/lib"
+  install -Dm644 build/src/panfrost/vulkan/panfrost_icd.*.json -t "$pkgdir/usr/share/vulkan/icd.d"
+  install -Dm644 "$startdir/50-panvk-agate.conf" -t "$pkgdir/usr/lib/environment.d"
+  install -Dm644 "$startdir/panvk-agate.sh" -t "$pkgdir/etc/profile.d"
+  install -Dm644 "$startdir/source/licenses/MIT" -t "$pkgdir/usr/share/licenses/$pkgname"
+}

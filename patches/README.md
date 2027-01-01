@@ -10,6 +10,7 @@ copyright and license headers.
 | `libcamera` | [libcamera](https://libcamera.org/) | `v0.7.2` | LGPL-2.1-or-later, tuning file CC0-1.0 |
 | `snapshot` | [Snapshot](https://gitlab.gnome.org/GNOME/snapshot) | `51.0` | GPL-3.0-or-later |
 | `modemmanager` | [ModemManager](https://gitlab.freedesktop.org/mobile-broadband/ModemManager) | `7f0bf17ab518` (1.25.95) | GPL-2.0-or-later, the library LGPL-2.1-or-later |
+| `panvk` | [Mesa](https://gitlab.freedesktop.org/mesa/mesa), built only with `--with-panvk` | `6bdce2d3e53f` (27.0.0-devel) | MIT |
 | `opengps` | [OpenGPS for the MT6885](https://github.com/mt6889-mainline/opengps-mt6889) | `ed5e95d0a3c1` (0.3.2) | GPL-2.0-or-later |
 
 Patches by "Claude" were written with Claude for this phone. The others, and what those by
@@ -50,6 +51,12 @@ driver or topic, then the device tree, the configuration and `tools/agate`.
 ## opengps
 
 - The receiver is by **miyoubiix**. The patch adds the Xiaomi 11T, its MT6893 and NMEA for GeoClue.
+
+## panvk
+
+- `0001` to `0009` are by **miyoubiix**, [mt6889-mainline/mesa](https://github.com/mt6889-mainline/mesa),
+  branch `mt6889/g77`: PanVK on the Mali-G77. Some are marked as written with a language model.
+- `0010` is for the Xiaomi 11T, whose kernel reports the G77 as a G57.
 
 ## Not in here
 

@@ -12,6 +12,7 @@
 #   bash builders/build-arch.sh --apn internet       access point, asked for when not given
 #   bash builders/build-arch.sh --no-modem           do not set up the modem at the first start, no Calls and Chats
 #   bash builders/build-arch.sh --no-gps             the same for the GPS
+#   bash builders/build-arch.sh --with-panvk         also PanVK, the Vulkan driver, experimental
 #   bash builders/build-arch.sh --add tmux           one more package (can be repeated)
 #   bash builders/build-arch.sh --ssh-key ~/.ssh/id_ed25519.pub    ssh over Wi-Fi
 #   bash builders/build-arch.sh --mirror http://...  this mirror and not the fastest one
@@ -38,7 +39,7 @@ MKARCH=$BUILD/linux/tools/agate/mkarch.py
 
 die() { echo "ERROR: $*" >&2; exit 1; }
 
-what=all packages=1 native=1 modem=1 apn= mirror=() args=()
+what=all packages=1 native=1 modem=1 panvk=0 apn= mirror=() args=()
 while [ $# -gt 0 ]; do
 	case $1 in
 	src | packages) what=$1 ;;
@@ -46,6 +47,7 @@ while [ $# -gt 0 ]; do
 	--qemu) native=0 ;;
 	--no-modem) modem=0; args+=("$1") ;;
 	--no-gps) args+=("$1") ;;
+	--with-panvk) panvk=1 ;;
 	--apn) [ $# -ge 2 ] || die "$1 needs a value"; apn=$2; shift ;;
 	--mirror) [ $# -ge 2 ] || die "$1 needs a value"; mirror=(--mirror "$2"); shift ;;
 	--add | --ssh-key) [ $# -ge 2 ] || die "$1 needs a value"; args+=("$1" "$2"); shift ;;
@@ -53,6 +55,7 @@ while [ $# -gt 0 ]; do
 	esac
 	shift
 done
+[ $panvk = 0 ] || [ $packages = 1 ] || die "--with-panvk needs the packages, not --no-packages"
 
 need="git"
 [ $what = src ] || need="git python3 gpg openssl mke2fs debugfs e2fsck"
@@ -372,6 +375,7 @@ if [ $packages = 1 ]; then
 	todo=() all=()
 	for d in "$TOP"/builders/packages/*/PKGBUILD; do
 		p=$(basename "$(dirname "$d")")
+		[ "$p" != panvk ] || [ $panvk = 1 ] || continue
 		all+=("$p")
 		if [ $what = src ]; then
 			prepare "$p"
@@ -400,6 +404,8 @@ if [ $packages = 1 ]; then
 	for p in "${all[@]}"; do args+=(--local "$(finished "$p")"); done
 	# the camera for PipeWire, and "cam"
 	args+=(--add pipewire-libcamera --add libcamera-tools)
+	# vulkaninfo and vkcube
+	[ $panvk = 0 ] || args+=(--add vulkan-tools)
 fi
 [ $what = all ] || { echo "== Packages: $PKGS"; exit 0; }
 
