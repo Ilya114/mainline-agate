@@ -40,6 +40,7 @@ image says so.  agate-update brings our files into an installed system.
  .../root/etc/udev/rules.d/70-agate-call.rules |   2 +
  .../etc/udev/rules.d/70-agate-haptics.rules   |   2 +
  .../etc/udev/rules.d/72-agate-camera.rules    |   3 +
+ .../udev/rules.d/73-agate-charge-limit.rules  |   2 +
  .../wireplumber.conf.d/51-agate-cameras.conf  |  15 +
  .../lib/NetworkManager/conf.d/50-agate.conf   |  15 +
  .../root/usr/lib/environment.d/50-agate.conf  |   2 +
@@ -48,7 +49,7 @@ image says so.  agate-update brings our files into an installed system.
  .../alsa/ucm2/conf.d/mt6893_mt6359/HiFi.conf  | 109 +++
  .../conf.d/mt6893_mt6359/mt6893_mt6359.conf   |   8 +
  tools/agate/mkarch.py                         | 712 ++++++++++++++++++
- 40 files changed, 1434 insertions(+)
+ 41 files changed, 1436 insertions(+)
  create mode 100644 tools/agate/arch/agate-firstboot
  create mode 100755 tools/agate/arch/agate-phone-setup
  create mode 100644 tools/agate/arch/agate-setup
@@ -81,6 +82,7 @@ image says so.  agate-update brings our files into an installed system.
  create mode 100644 tools/agate/arch/root/etc/udev/rules.d/70-agate-call.rules
  create mode 100644 tools/agate/arch/root/etc/udev/rules.d/70-agate-haptics.rules
  create mode 100644 tools/agate/arch/root/etc/udev/rules.d/72-agate-camera.rules
+ create mode 100644 tools/agate/arch/root/etc/udev/rules.d/73-agate-charge-limit.rules
  create mode 100644 tools/agate/arch/root/etc/wireplumber/wireplumber.conf.d/51-agate-cameras.conf
  create mode 100644 tools/agate/arch/root/usr/lib/NetworkManager/conf.d/50-agate.conf
  create mode 100644 tools/agate/arch/root/usr/lib/environment.d/50-agate.conf
@@ -573,7 +575,7 @@ index 000000000..74ca06405
 +xwayland=true
 diff --git a/tools/agate/arch/root/etc/profile.d/agate.sh b/tools/agate/arch/root/etc/profile.d/agate.sh
 new file mode 100644
-index 000000000..3acead78c
+index 000000000..16b345ae9
 --- /dev/null
 +++ b/tools/agate/arch/root/etc/profile.d/agate.sh
 @@ -0,0 +1,13 @@
@@ -581,7 +583,7 @@ index 000000000..3acead78c
 +
 +  Arch Linux ARM on Xiaomi 11T (agate), mainline Linux.
 +
-+  agate-modem   status, phosh     agate-battery   charge and charger
++  agate-modem   status, phosh     agate-battery   charge, charger, limit
 +  bootloader    into fastboot
 +
 +  Wi-Fi, BT:    journalctl -u agate-wireless
@@ -838,6 +840,14 @@ index 000000000..3f97387a0
 +# libcamera takes its buffers from here; the camera itself is in 70-uaccess.rules already
 +SUBSYSTEM=="dma_heap", GROUP="video", MODE="0660", TAG+="uaccess"
 +KERNEL=="udmabuf", GROUP="video", MODE="0660", TAG+="uaccess"
+diff --git a/tools/agate/arch/root/etc/udev/rules.d/73-agate-charge-limit.rules b/tools/agate/arch/root/etc/udev/rules.d/73-agate-charge-limit.rules
+new file mode 100644
+index 000000000..71faa9f24
+--- /dev/null
++++ b/tools/agate/arch/root/etc/udev/rules.d/73-agate-charge-limit.rules
+@@ -0,0 +1,2 @@
++# the limit of "agate-battery limit", kept in /var/lib/agate/charge-limit
++ACTION=="add", SUBSYSTEM=="power_supply", TEST=="charge_control_end_threshold", RUN+="/usr/local/bin/agate-battery limit saved"
 diff --git a/tools/agate/arch/root/etc/wireplumber/wireplumber.conf.d/51-agate-cameras.conf b/tools/agate/arch/root/etc/wireplumber/wireplumber.conf.d/51-agate-cameras.conf
 new file mode 100644
 index 000000000..9e0dc479c
