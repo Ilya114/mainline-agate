@@ -95,6 +95,17 @@ Three more scripts are there only for the installation and are removed at the ne
 
 Most of them are started automatically. Only `agate-battery`, `bootloader` and the `status` commands (`agate-modem status`, `agate-call status`) are meant to be run by hand.
 
+## Forked/added apps and packages
+
+Patched by this project (the patches are in [`patches/`](patches), their authors are listed in [`patches/README.md`](patches/README.md)):
+
+- [ModemManager](https://gitlab.freedesktop.org/mobile-broadband/ModemManager) (`modemmanager-agate`): support for the MediaTek modem of the phone (calls, SMS, mobile data, choice of the SIM card)
+- [libcamera](https://libcamera.org/) (`libcamera-agate`): autofocus and the cameras of the Xiaomi 11T
+- [Snapshot](https://apps.gnome.org/Snapshot/) (`snapshot-agate`): flash button and focus by touch
+- [OpenGPS](https://github.com/mt6889-mainline/opengps-mt6889): GPS receiver, with the Xiaomi 11T and GeoClue support added
+- [Mesa with PanVK](https://github.com/mt6889-mainline/mesa) (`vulkan-panfrost-agate`): experimental Vulkan driver for the Mali-G77, only with `--with-panvk`
+- [fbkeyboard](https://github.com/bakonyiferenc/fbkeyboard): on-screen keyboard for the text console
+
 ### Credits
 - [Twaik Yont](https://github.com/twaik)
 - [Others](patches/README.md)
