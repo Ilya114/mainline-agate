@@ -29,7 +29,7 @@ Patches by "Claude" were written with Claude for this phone. The others, and wha
   GPL-2.0, with drivers of MediaTek, STMicroelectronics, Awinic, Lion Semiconductor, Texas
   Instruments and The Linux Foundation: registers, sequences and limits for the screen, touch,
   vibration, charging, the cameras and calls. The drivers name their source at the top.
-- **Linaro**: `s5khm2.c`, `ov16a1q.c` and `s5k5e9.c` have the structure of `s5kjn1.c`.
+- **Linaro**: `s5khm2.c` and `ov16a1q.c` have the structure of `s5kjn1.c`.
 - **Julian Winkler** and **Ferenc Bakonyi**, [fbkeyboard](https://github.com/bakonyiferenc/fbkeyboard),
   GPL-3.0-or-later: the keyboard before Phosh, `tools/agate/fbkeyboard.c`, a program of its own.
 - **Serlk**, [titan2-tools](https://github.com/Serlk/titan2-tools), GPL-2.0-or-later: the protocols in

@@ -15,10 +15,10 @@ knows is deleted in -unused.dtsi, the camera is in -camera.dtsi.
 - rotation counts anticlockwise: 270 for the main camera.
 ---
  arch/arm64/boot/dts/mediatek/Makefile         |    2 +
- .../mediatek/mt6893-xiaomi-agate-camera.dtsi  |  531 ++++++
+ .../mediatek/mt6893-xiaomi-agate-camera.dtsi  |  437 +++++
  .../mediatek/mt6893-xiaomi-agate-unused.dtsi  |  212 +++
  .../boot/dts/mediatek/mt6893-xiaomi-agate.dts | 1557 +++++++++++++++++
- 4 files changed, 2302 insertions(+)
+ 4 files changed, 2208 insertions(+)
  create mode 100644 arch/arm64/boot/dts/mediatek/mt6893-xiaomi-agate-camera.dtsi
  create mode 100644 arch/arm64/boot/dts/mediatek/mt6893-xiaomi-agate-unused.dtsi
  create mode 100644 arch/arm64/boot/dts/mediatek/mt6893-xiaomi-agate.dts
@@ -45,14 +45,14 @@ index 819767ded..3520baad9 100644
  dtb-$(CONFIG_ARCH_MEDIATEK) += mt6795-sony-xperia-m5.dtb
 diff --git a/arch/arm64/boot/dts/mediatek/mt6893-xiaomi-agate-camera.dtsi b/arch/arm64/boot/dts/mediatek/mt6893-xiaomi-agate-camera.dtsi
 new file mode 100644
-index 000000000..5f3ff2f87
+index 000000000..35ca42fa7
 --- /dev/null
 +++ b/arch/arm64/boot/dts/mediatek/mt6893-xiaomi-agate-camera.dtsi
-@@ -0,0 +1,531 @@
+@@ -0,0 +1,437 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
-+ * The main camera, a Samsung S5KHM2 on three C-PHY trios, and three on D-PHY lanes: the front one,
-+ * an OmniVision OV16A1Q, the wide one, a Sony IMX355, and the macro one, a Samsung S5K5E9.  The frames go through a receiver
++ * The main camera, a Samsung S5KHM2 on three C-PHY trios, and two on four D-PHY lanes: the front
++ * one, an OmniVision OV16A1Q, and the wide one, a Sony IMX355.  The frames go through a receiver
 + * (SENINF) for each and the first of the simple capture engines (CAMSV) to memory as they come
 + * from the sensor; the image processor of the SoC is not used.  With one engine for all, only one
 + * camera runs at a time.
@@ -118,13 +118,6 @@ index 000000000..5f3ff2f87
 +	agate_cam1_pins: agate-cam1-pins {
 +		pins-mclk {
 +			pinmux = <(MTK_PIN_NO(137) | 1)>;
-+			drive-strength = <4>;
-+		};
-+	};
-+
-+	agate_cam2_pins: agate-cam2-pins {
-+		pins-mclk {
-+			pinmux = <(MTK_PIN_NO(136) | 1)>;
 +			drive-strength = <4>;
 +		};
 +	};
@@ -238,20 +231,11 @@ index 000000000..5f3ff2f87
 +	/delete-node/ camera_sub@10;
 +	/delete-node/ camera_sub_eeprom@51;
 +
-+	/* Supplies of the macro and the wide camera. */
++	/* Supplies of the wide camera; the other two outputs are for the macro one. */
 +	regulator@28 {
 +		compatible = "willsemi,wl2866d1";
 +		reg = <0x28>;
 +		index = <2>;
-+
-+		agate_cam2_dvdd: dvdd1 {
-+			offset = /bits/ 16 <0>;
-+			regulator-name = "cam2_dvdd";
-+			regulator-min-microvolt = <600000>;
-+			regulator-max-microvolt = <1800000>;
-+			init-voltage = <1050000>;
-+			vin-supply = <&mt_pmic_vcamio_ldo_reg>;	/* pulls up the bus */
-+		};
 +
 +		agate_cam3_dvdd: dvdd2 {
 +			offset = /bits/ 16 <1>;
@@ -260,15 +244,6 @@ index 000000000..5f3ff2f87
 +			regulator-max-microvolt = <1800000>;
 +			init-voltage = <1260000>;
 +			vin-supply = <&mt_pmic_vcamio_ldo_reg>;	/* pulls up the bus */
-+		};
-+
-+		agate_cam2_avdd: avdd1 {
-+			offset = /bits/ 16 <2>;
-+			regulator-name = "cam2_avdd";
-+			regulator-min-microvolt = <1200000>;
-+			regulator-max-microvolt = <4300000>;
-+			init-voltage = <2800000>;
-+			vin-supply = <&mt_pmic_vcamio_ldo_reg>;
 +		};
 +
 +		agate_cam3_avdd: avdd2 {
@@ -322,15 +297,6 @@ index 000000000..5f3ff2f87
 +	/delete-node/ camera_sub_two@1a;
 +	/delete-node/ camera_sub_two_eeprom@50;
 +
-+	agate_cam2_lens: camera-lens@c {
-+		compatible = "dongwoon,dw9800k";	/* DW9800VAF for the vendor */
-+		reg = <0x0c>;
-+		vdd-supply = <&agate_vtp>;
-+		vddio-supply = <&mt_pmic_vcamio_ldo_reg>;	/* pulls up the bus */
-+		dongwoon,sac-mode = <2>;
-+		dongwoon,vcm-prescale = <3>;
-+	};
-+
 +	image-sensor@1a {
 +		compatible = "sony,imx355";
 +		reg = <0x1a>;
@@ -357,34 +323,6 @@ index 000000000..5f3ff2f87
 +	};
 +};
 +
-+&i2c8 {
-+	image-sensor@2d {
-+		compatible = "samsung,s5k5e9";
-+		reg = <0x2d>;
-+		pinctrl-names = "default";
-+		pinctrl-0 = <&agate_cam2_pins>;
-+		clocks = <&topckgen CLK_TOP_CAMTG4_SEL>;
-+		assigned-clocks = <&topckgen CLK_TOP_CAMTG4_SEL>;
-+		assigned-clock-parents = <&topckgen CLK_TOP_UNIVPLL_192M_D8>;
-+		reset-gpios = <&pio 130 GPIO_ACTIVE_LOW>;
-+		vdda-supply = <&agate_cam2_avdd>;
-+		vddd-supply = <&agate_cam2_dvdd>;
-+		vddio-supply = <&mt_pmic_vcamio_ldo_reg>;
-+		lens-focus = <&agate_cam2_lens>;
-+		orientation = <1>;
-+		rotation = <270>;
-+
-+		port {
-+			agate_cam2_out: endpoint {
-+				bus-type = <MEDIA_BUS_TYPE_CSI2_DPHY>;
-+				data-lanes = <1 2>;
-+				link-frequencies = /bits/ 64 <438000000>;
-+				remote-endpoint = <&agate_seninf2_in>;
-+			};
-+		};
-+	};
-+};
-+
 +&camsys {
 +	compatible = "mediatek,mt6885-camsys";
 +	reg = <0x0 0x1a000000 0x0 0x1000>, <0x0 0x1f000000 0x0 0x1000>;
@@ -400,7 +338,7 @@ index 000000000..5f3ff2f87
 +	/*
 +	 * Receivers and delays are from the vendor user space: libcameracustom has the main
 +	 * camera on receiver 3, the front one on 0, the wide on 1 and the macro on 2,
-+	 * libcam.halsensor the delays of the main camera.  Those of the others are what
++	 * libcam.halsensor the delays of the main camera.  Those of the other two are what
 +	 * mt6889-mainline found for another D-PHY sensor.
 +	 */
 +	agate_csi_rx0: phy@11c80000 {
@@ -421,17 +359,6 @@ index 000000000..5f3ff2f87
 +		phy-type = <PHY_TYPE_DPHY>;
 +		mediatek,csi-port = "1";
 +		num-lanes = <4>;
-+		dphy_settle_delay_dt = <0x20>;
-+		settle_delay_ck = <0>;
-+	};
-+
-+	agate_csi_rx2: phy@11c88000 {
-+		compatible = "mediatek,mt6885-csi-rx";
-+		reg = <0x0 0x11c88000 0x0 0x4000>;
-+		#phy-cells = <1>;
-+		phy-type = <PHY_TYPE_DPHY>;
-+		mediatek,csi-port = "2";
-+		num-lanes = <2>;
 +		dphy_settle_delay_dt = <0x20>;
 +		settle_delay_ck = <0>;
 +	};
@@ -466,7 +393,7 @@ index 000000000..5f3ff2f87
 +					 <&topckgen CLK_TOP_UNIVPLL_D4_D2>,
 +					 <&topckgen CLK_TOP_UNIVPLL_D4_D2>;
 +
-+		/* the way of these three to the capture engine is that of the last one */
++		/* the way of these two to the capture engine is that of the last one */
 +		seninf-csi0 {
 +			compatible = "mediatek,mt6885-seninf";
 +			mediatek,csi-port = "0";
@@ -504,27 +431,6 @@ index 000000000..5f3ff2f87
 +						bus-type = <MEDIA_BUS_TYPE_CSI2_DPHY>;
 +						data-lanes = <1 2 3 4>;
 +						remote-endpoint = <&agate_cam3_out>;
-+					};
-+				};
-+			};
-+		};
-+
-+		seninf-csi2 {
-+			compatible = "mediatek,mt6885-seninf";
-+			mediatek,csi-port = "2";
-+			phys = <&agate_csi_rx2 PHY_TYPE_DPHY>;
-+			phy-names = "csi2";
-+
-+			ports {
-+				#address-cells = <1>;
-+				#size-cells = <0>;
-+
-+				port@0 {
-+					reg = <0>;
-+					agate_seninf2_in: endpoint {
-+						bus-type = <MEDIA_BUS_TYPE_CSI2_DPHY>;
-+						data-lanes = <1 2>;
-+						remote-endpoint = <&agate_cam2_out>;
 +					};
 +				};
 +			};

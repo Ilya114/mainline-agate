@@ -1,6 +1,7 @@
 #!/bin/bash
 # Builds userdata-agate.img: Arch Linux ARM with Phosh for the Xiaomi 11T, with the patched
-# libcamera (autofocus), Snapshot (flash), ModemManager (modem) and OpenGPS.
+# libcamera (autofocus), Snapshot (flash), ModemManager (modem) and OpenGPS.  With the modem come
+# Calls and Chats (gnome-calls, chatty) of Arch.
 # Run build-kernel.sh first.
 #
 #   bash builders/build-arch.sh                      the whole system
@@ -9,7 +10,7 @@
 #   bash builders/build-arch.sh --no-packages        without the patched packages
 #   bash builders/build-arch.sh --qemu               with the compilers of the ARM system, slow
 #   bash builders/build-arch.sh --apn internet       access point, asked for when not given
-#   bash builders/build-arch.sh --no-modem           do not set up the modem at the first start
+#   bash builders/build-arch.sh --no-modem           do not set up the modem at the first start, no Calls and Chats
 #   bash builders/build-arch.sh --no-gps             the same for the GPS
 #   bash builders/build-arch.sh --add tmux           one more package (can be repeated)
 #   bash builders/build-arch.sh --ssh-key ~/.ssh/id_ed25519.pub    ssh over Wi-Fi
@@ -420,6 +421,10 @@ if [ $packages = 1 ] && [ $modem = 1 ] && [ -z "$apn" ]; then
 	read -rp "Access point (APN) of the mobile network [internet]: " apn
 fi
 [ -z "$apn" ] || args+=(--apn "$apn")
+# telephone and messages, of no use without our ModemManager
+if [ $packages = 1 ] && [ $modem = 1 ]; then
+	args+=(--add gnome-calls --add chatty)
+fi
 
 lang=${LANG:-en_US.UTF-8}
 case $lang in *.UTF-8 | *.utf8) lang=${lang%.*}.UTF-8 ;; *) lang=en_US.UTF-8 ;; esac

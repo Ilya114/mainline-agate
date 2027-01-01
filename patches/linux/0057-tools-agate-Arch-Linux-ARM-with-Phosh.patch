@@ -40,7 +40,7 @@ image says so.  agate-update brings our files into an installed system.
  .../root/etc/udev/rules.d/70-agate-call.rules |   2 +
  .../etc/udev/rules.d/70-agate-haptics.rules   |   2 +
  .../etc/udev/rules.d/72-agate-camera.rules    |   3 +
- .../wireplumber.conf.d/51-agate-cameras.conf  |  21 +
+ .../wireplumber.conf.d/51-agate-cameras.conf  |  15 +
  .../lib/NetworkManager/conf.d/50-agate.conf   |  15 +
  .../root/usr/lib/environment.d/50-agate.conf  |   2 +
  .../org.mobian_project.CallAudio.service      |   5 +
@@ -48,7 +48,7 @@ image says so.  agate-update brings our files into an installed system.
  .../alsa/ucm2/conf.d/mt6893_mt6359/HiFi.conf  | 109 +++
  .../conf.d/mt6893_mt6359/mt6893_mt6359.conf   |   8 +
  tools/agate/mkarch.py                         | 712 ++++++++++++++++++
- 40 files changed, 1435 insertions(+)
+ 40 files changed, 1429 insertions(+)
  create mode 100644 tools/agate/arch/agate-firstboot
  create mode 100755 tools/agate/arch/agate-phone-setup
  create mode 100644 tools/agate/arch/agate-setup
@@ -280,7 +280,7 @@ index 000000000..460e1d92b
 +echo "pacman is ready"
 diff --git a/tools/agate/arch/agate-update b/tools/agate/arch/agate-update
 new file mode 100644
-index 000000000..c76b9c076
+index 000000000..dbb051d70
 --- /dev/null
 +++ b/tools/agate/arch/agate-update
 @@ -0,0 +1,136 @@
@@ -373,7 +373,7 @@ index 000000000..c76b9c076
 +for f in etc/systemd/system/agate-*.service etc/systemd/system/greetd.service.d/*.conf \
 +	etc/systemd/system/systemd-suspend.service.d/*.conf etc/systemd/user/agate-*.service etc/udev/rules.d/*agate*.rules \
 +	etc/systemd/user/mobi.phosh.Shell.service.d/50-agate.conf usr/local/lib/agate-phosh-touch.so etc/profile.d/agate.sh usr/lib/NetworkManager/conf.d/50-agate.conf \
-+	etc/ssh/sshd_config.d/agate.conf etc/libcamera/* \
++	etc/ssh/sshd_config.d/agate.conf etc/libcamera/* etc/wireplumber/wireplumber.conf.d/*agate*.conf \
 +	usr/lib/environment.d/50-agate.conf usr/share/agate/display-panels/* usr/share/alsa/ucm2/conf.d/mt6893_mt6359/* \
 +	usr/local/share/dbus-1/services/*; do
 +	case $f in */agate-firstboot.service | */agate-setup.service) continue ;; esac
@@ -835,29 +835,23 @@ index 000000000..3f97387a0
 +KERNEL=="udmabuf", GROUP="video", MODE="0660", TAG+="uaccess"
 diff --git a/tools/agate/arch/root/etc/wireplumber/wireplumber.conf.d/51-agate-cameras.conf b/tools/agate/arch/root/etc/wireplumber/wireplumber.conf.d/51-agate-cameras.conf
 new file mode 100644
-index 000000000..51b84e4f5
+index 000000000..9e0dc479c
 --- /dev/null
 +++ b/tools/agate/arch/root/etc/wireplumber/wireplumber.conf.d/51-agate-cameras.conf
-@@ -0,0 +1,21 @@
-+# Three cameras are on the back, and all would be called "Built-in Back Camera".
+@@ -0,0 +1,15 @@
++# By themselves both cameras on the back would be called "Built-in Back Camera".
 +monitor.libcamera.rules = [
 +  {
-+    matches = [ { node.name = "~libcamera_input.*i2c8.*_1a.*" } ]
-+    actions = {
-+      update-props = {
-+        node.description = "Wide Camera"
-+        node.nick = "Wide Camera"
-+      }
-+    }
++    matches = [ { node.name = "~libcamera_input.*i2c2_.*" } ]
++    actions = { update-props = { node.description = "Main Camera", node.nick = "Main Camera" } }
 +  }
 +  {
-+    matches = [ { node.name = "~libcamera_input.*i2c8.*_2d.*" } ]
-+    actions = {
-+      update-props = {
-+        node.description = "Macro Camera"
-+        node.nick = "Macro Camera"
-+      }
-+    }
++    matches = [ { node.name = "~libcamera_input.*i2c8_.*" } ]
++    actions = { update-props = { node.description = "Wide Camera", node.nick = "Wide Camera" } }
++  }
++  {
++    matches = [ { node.name = "~libcamera_input.*i2c4_.*" } ]
++    actions = { update-props = { node.description = "Front Camera", node.nick = "Front Camera" } }
 +  }
 +]
 diff --git a/tools/agate/arch/root/usr/lib/NetworkManager/conf.d/50-agate.conf b/tools/agate/arch/root/usr/lib/NetworkManager/conf.d/50-agate.conf
