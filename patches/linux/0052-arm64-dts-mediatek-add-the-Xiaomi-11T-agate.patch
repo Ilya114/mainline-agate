@@ -18,9 +18,9 @@ knows is deleted in -unused.dtsi, the camera is in -camera.dtsi.
 ---
  arch/arm64/boot/dts/mediatek/Makefile         |    2 +
  .../mediatek/mt6893-xiaomi-agate-camera.dtsi  |  437 +++++
- .../mediatek/mt6893-xiaomi-agate-unused.dtsi  |  212 +++
- .../boot/dts/mediatek/mt6893-xiaomi-agate.dts | 1648 +++++++++++++++++
- 4 files changed, 2299 insertions(+)
+ .../mediatek/mt6893-xiaomi-agate-unused.dtsi  |  212 ++
+ .../boot/dts/mediatek/mt6893-xiaomi-agate.dts | 1698 +++++++++++++++++
+ 4 files changed, 2349 insertions(+)
  create mode 100644 arch/arm64/boot/dts/mediatek/mt6893-xiaomi-agate-camera.dtsi
  create mode 100644 arch/arm64/boot/dts/mediatek/mt6893-xiaomi-agate-unused.dtsi
  create mode 100644 arch/arm64/boot/dts/mediatek/mt6893-xiaomi-agate.dts
@@ -708,10 +708,10 @@ index 000000000..6ab6cbd23
 +};
 diff --git a/arch/arm64/boot/dts/mediatek/mt6893-xiaomi-agate.dts b/arch/arm64/boot/dts/mediatek/mt6893-xiaomi-agate.dts
 new file mode 100644
-index 000000000..4f8a812e2
+index 000000000..12b635ddf
 --- /dev/null
 +++ b/arch/arm64/boot/dts/mediatek/mt6893-xiaomi-agate.dts
-@@ -0,0 +1,1648 @@
+@@ -0,0 +1,1698 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Xiaomi 11T (agate), MT6893.
@@ -1104,10 +1104,9 @@ index 000000000..4f8a812e2
 +&spi5 { status = "disabled"; };
 +&spi7 { status = "disabled"; };
 +
-+/* I2C: chargers, gauges, amplifiers and camera supplies.  LK leaves charging configured, and nothing needs them yet, except i2c0, i2c5, i2c7 and i2c9, see the end. */
++/* I2C: chargers, gauges, amplifiers and camera supplies.  LK leaves charging configured, and nothing needs them yet, except i2c0, i2c5, i2c6, i2c7 and i2c9, see the end. */
 +&i2c1 { status = "disabled"; };
 +&i2c3 { status = "disabled"; };
-+&i2c6 { status = "disabled"; };
 +&i2c10 { status = "disabled"; };
 +&i2c11 { status = "disabled"; };
 +&i2c12 { status = "disabled"; };
@@ -1802,11 +1801,41 @@ index 000000000..4f8a812e2
 +	};
 +};
 +
++/* NFC: ST21NFC or ST54 */
++&i2c6 {
++	clocks = <&imp_iic_wrap_n 1>, <&infracfg_ao 73>, <&infracfg_ao 63>;
++	clock-names = "main", "dma", "arb";
++	clock-frequency = <400000>;
++	status = "okay";
++
++	/* what chopin has on this bus */
++	ext_buck_vmddr@51 { status = "disabled"; };
++	ext_buck_vufs12@56 { status = "disabled"; };
++	speaker_amp@34 { status = "disabled"; };
++	cs35l41@40 { status = "disabled"; };
++	cs35l41@42 { status = "disabled"; };
++	i2c_lcd_bias@11 { status = "disabled"; };
++	dp_switch@50 { status = "disabled"; };
++	ext_buck_vmddr@61 { status = "disabled"; };
++
++	/* the numbers from the vendor tree and the overlay of agate; the reset is active low */
++	nfc@8 {
++		compatible = "st,st21nfcd";
++		reg = <0x08>;
++		interrupt-parent = <&pio>;
++		interrupts = <11 4>;		/* level high */
++		reset-gpios = <&pio 10 1>;
++		clocks = <&agate_xo_nfc>;
++		pinctrl-names = "default";
++		pinctrl-0 = <&agate_nfc_pins>;
++	};
++};
++
 +&i2c7 {
 +	clocks = <&imp_iic_wrap_s 3>, <&infracfg_ao 73>;
 +	status = "okay";
 +
-+	/* NFC and camera supplies: no driver yet. */
++	/* NFC of chopin, here on i2c6, and a supply of cameras */
 +	st21nfc@08 { status = "disabled"; };
 +	nfc@08 { status = "disabled"; };
 +	willsemi,ldo@28 { status = "disabled"; };
@@ -1849,6 +1878,22 @@ index 000000000..4f8a812e2
 +	};
 +};
 +
++&pio {
++	agate_nfc_pins: nfc-pins {
++		irq {
++			pinmux = <0xb00>;	/* GPIO 11 */
++			input-enable;
++			bias-pull-down = <102>;	/* R1, this pin wants a resistor */
++		};
++
++		reset {
++			pinmux = <0xa00>;	/* GPIO 10 */
++			bias-disable;
++			output-high;
++		};
++	};
++};
++
 +&sound {
 +	mediatek,audio-codec = <&agate_codec>;
 +	extcon = <&agate_audio_switch>;
@@ -1880,6 +1925,11 @@ index 000000000..4f8a812e2
 +
 +/* Microphones: analog ones at the PMIC.  The first is at the bottom, on AIN0. */
 +&main_pmic {
++	agate_xo_nfc: clock-controller {
++		compatible = "mediatek,mt6359-dcxo";
++		#clock-cells = <0>;
++	};
++
 +	agate_codec: audio-codec {
 +		/* DCC, coupled directly: what the vendor driver assumes when nothing is said */
 +		mediatek,mic-type-0 = <3>;

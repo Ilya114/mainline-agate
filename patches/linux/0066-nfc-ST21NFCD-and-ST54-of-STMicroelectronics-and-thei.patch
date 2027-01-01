@@ -1,0 +1,634 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 1 Jan 2027 19:16:21 +0200
+Subject: [PATCH] nfc: ST21NFCD and ST54 of STMicroelectronics, and their clock
+ from the MT6359
+
+NCI 2.0 over I2C without the NDLC layer of st-nci.  After a reset the NFC part has to be turned on with a
+command of ST, upon which the chip starts once more; this happens before the init of the NCI core.  Pins
+from the vendor kernel for the Xiaomi 11T; the protocol from its st21nfc.c and from the open HAL of Android
+(hardware/st/nfc, Apache-2.0), the code is new.  The 26 MHz of the chip are on only while NFC is in use.
+---
+ drivers/clk/mediatek/Kconfig           |   7 +
+ drivers/clk/mediatek/Makefile          |   1 +
+ drivers/clk/mediatek/clk-mt6359-dcxo.c | 116 +++++++
+ drivers/mfd/mt6397-core.c              |   3 +
+ drivers/nfc/Kconfig                    |  11 +
+ drivers/nfc/Makefile                   |   1 +
+ drivers/nfc/st21nfc.c                  | 403 +++++++++++++++++++++++++
+ 7 files changed, 542 insertions(+)
+ create mode 100644 drivers/clk/mediatek/clk-mt6359-dcxo.c
+ create mode 100644 drivers/nfc/st21nfc.c
+
+diff --git a/drivers/clk/mediatek/Kconfig b/drivers/clk/mediatek/Kconfig
+index 6df1cadc3..2d90bf784 100644
+--- a/drivers/clk/mediatek/Kconfig
++++ b/drivers/clk/mediatek/Kconfig
+@@ -373,6 +373,13 @@ config COMMON_CLK_MT6797_VENCSYS
+ 	help
+ 	  This driver supports MediaTek MT6797 vencsys clocks.
+ 
++config COMMON_CLK_MT6359_DCXO
++	tristate "Oscillator output of the MediaTek MT6359 PMIC for NFC"
++	depends on MFD_MT6397
++	help
++	  The MT6359 has an oscillator output for an NFC chip.  Say Y here
++	  if your board uses it.
++
+ config COMMON_CLK_MT6893
+ 	tristate "System clock driver for MediaTek Dimensity 1200 MT6893"
+ 	depends on ARM64 || COMPILE_TEST
+diff --git a/drivers/clk/mediatek/Makefile b/drivers/clk/mediatek/Makefile
+index 4baedbc13..c3f176348 100644
+--- a/drivers/clk/mediatek/Makefile
++++ b/drivers/clk/mediatek/Makefile
+@@ -51,6 +51,7 @@ obj-$(CONFIG_COMMON_CLK_MT2712_MFGCFG) += clk-mt2712-mfg.o
+ obj-$(CONFIG_COMMON_CLK_MT2712_MMSYS) += clk-mt2712-mm.o
+ obj-$(CONFIG_COMMON_CLK_MT2712_VDECSYS) += clk-mt2712-vdec.o
+ obj-$(CONFIG_COMMON_CLK_MT2712_VENCSYS) += clk-mt2712-venc.o
++obj-$(CONFIG_COMMON_CLK_MT6359_DCXO) += clk-mt6359-dcxo.o
+ obj-$(CONFIG_COMMON_CLK_MT6893) += clk-mt6893-apmixedsys.o clk-mt6893-topckgen.o \
+ 				   clk-mt6893-infra_ao.o
+ obj-$(CONFIG_COMMON_CLK_MT6893_CAMSYS) += clk-mt6885-cam.o
+diff --git a/drivers/clk/mediatek/clk-mt6359-dcxo.c b/drivers/clk/mediatek/clk-mt6359-dcxo.c
+new file mode 100644
+index 000000000..41b415167
+--- /dev/null
++++ b/drivers/clk/mediatek/clk-mt6359-dcxo.c
+@@ -0,0 +1,116 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * The output of the MT6359 crystal oscillator for the NFC chip
++ *
++ * The oscillator of the PMIC has an output of its own, 26 MHz, for each chip that wants one.
++ * Those of the SoC, the radio and the modem are switched by hardware and are not touched here.
++ *
++ * Registers and order of the steps: clkbuf_v1 of the MediaTek vendor kernel,
++ * Copyright (C) 2019 MediaTek Inc.
++ */
++
++#include <linux/clk-provider.h>
++#include <linux/mfd/mt6397/core.h>
++#include <linux/mod_devicetable.h>
++#include <linux/module.h>
++#include <linux/platform_device.h>
++#include <linux/regmap.h>
++
++#define DCXO_CW00		0x788
++#define DCXO_CW00_SET		0x78a
++#define DCXO_CW00_CLR		0x78c
++#define  XO_EXTBUF3_MODE	GENMASK(7, 6)	/* 0: switched by the next bit */
++#define  XO_EXTBUF3_EN_M	BIT(8)
++
++struct mt6359_dcxo {
++	struct clk_hw hw;
++	struct regmap *regmap;
++};
++
++static struct mt6359_dcxo *to_dcxo(struct clk_hw *hw)
++{
++	return container_of(hw, struct mt6359_dcxo, hw);
++}
++
++/* The registers are behind the PMIC wrapper, which may sleep: prepare, not enable. */
++static int mt6359_dcxo_prepare(struct clk_hw *hw)
++{
++	struct regmap *map = to_dcxo(hw)->regmap;
++	int ret;
++
++	ret = regmap_write(map, DCXO_CW00_CLR, XO_EXTBUF3_MODE);
++	if (ret)
++		return ret;
++	return regmap_write(map, DCXO_CW00_SET, XO_EXTBUF3_EN_M);
++}
++
++static void mt6359_dcxo_unprepare(struct clk_hw *hw)
++{
++	struct regmap *map = to_dcxo(hw)->regmap;
++
++	regmap_write(map, DCXO_CW00_CLR, XO_EXTBUF3_MODE);
++	regmap_write(map, DCXO_CW00_CLR, XO_EXTBUF3_EN_M);
++}
++
++static int mt6359_dcxo_is_prepared(struct clk_hw *hw)
++{
++	unsigned int val;
++
++	if (regmap_read(to_dcxo(hw)->regmap, DCXO_CW00, &val))
++		return 0;
++	return (val & (XO_EXTBUF3_MODE | XO_EXTBUF3_EN_M)) == XO_EXTBUF3_EN_M;
++}
++
++static unsigned long mt6359_dcxo_recalc_rate(struct clk_hw *hw, unsigned long parent_rate)
++{
++	return 26000000;
++}
++
++static const struct clk_ops mt6359_dcxo_ops = {
++	.prepare = mt6359_dcxo_prepare,
++	.unprepare = mt6359_dcxo_unprepare,
++	.is_prepared = mt6359_dcxo_is_prepared,
++	.recalc_rate = mt6359_dcxo_recalc_rate,
++};
++
++static int mt6359_dcxo_probe(struct platform_device *pdev)
++{
++	struct mt6397_chip *pmic = dev_get_drvdata(pdev->dev.parent);
++	struct device *dev = &pdev->dev;
++	struct clk_init_data init = {
++		.name = "xo_nfc",
++		.ops = &mt6359_dcxo_ops,
++	};
++	struct mt6359_dcxo *dcxo;
++	int ret;
++
++	dcxo = devm_kzalloc(dev, sizeof(*dcxo), GFP_KERNEL);
++	if (!dcxo)
++		return -ENOMEM;
++
++	dcxo->regmap = pmic->regmap;
++	dcxo->hw.init = &init;
++	ret = devm_clk_hw_register(dev, &dcxo->hw);
++	if (ret)
++		return ret;
++
++	return devm_of_clk_add_hw_provider(dev, of_clk_hw_simple_get, &dcxo->hw);
++}
++
++static const struct of_device_id mt6359_dcxo_of_match[] = {
++	{ .compatible = "mediatek,mt6359-dcxo" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, mt6359_dcxo_of_match);
++
++static struct platform_driver mt6359_dcxo_driver = {
++	.probe = mt6359_dcxo_probe,
++	.driver = {
++		.name = "mt6359-dcxo",
++		.of_match_table = mt6359_dcxo_of_match,
++	},
++};
++module_platform_driver(mt6359_dcxo_driver);
++
++MODULE_DESCRIPTION("MT6359 crystal oscillator output for NFC");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/mfd/mt6397-core.c b/drivers/mfd/mt6397-core.c
+index 9ec951996..fe204d5d7 100644
+--- a/drivers/mfd/mt6397-core.c
++++ b/drivers/mfd/mt6397-core.c
+@@ -236,6 +236,9 @@ static const struct mfd_cell mt6359_devs[] = {
+ 	{
+ 		.name = "mt6359-auxadc",
+ 		.of_compatible = "mediatek,mt6359-auxadc"
++	}, {
++		.name = "mt6359-dcxo",
++		.of_compatible = "mediatek,mt6359-dcxo"
+ 	},
+ 	{ .name = "mt6359-regulator", },
+ 	{
+diff --git a/drivers/nfc/Kconfig b/drivers/nfc/Kconfig
+index 288c6f1c6..0cd2e8d02 100644
+--- a/drivers/nfc/Kconfig
++++ b/drivers/nfc/Kconfig
+@@ -60,6 +60,17 @@ config NFC_VIRTUAL_NCI
+ 
+ 	  If unsure, say N.
+ 
++config NFC_ST21NFC
++	tristate "STMicroelectronics ST21NFCD and ST54 NFC driver"
++	depends on NFC_NCI && I2C
++	help
++	  NFC controllers of STMicroelectronics that speak NCI 2.0 directly
++	  over I2C, as used in phones: ST21NFCD, ST54H, ST54J.  For the older
++	  ST21NFCB and ST21NFCC see NFC_ST_NCI_I2C.
++
++	  To compile this driver as a module, choose M here: the module will
++	  be called st21nfc.
++
+ source "drivers/nfc/fdp/Kconfig"
+ source "drivers/nfc/pn544/Kconfig"
+ source "drivers/nfc/pn533/Kconfig"
+diff --git a/drivers/nfc/Makefile b/drivers/nfc/Makefile
+index 7b1bfde1d..7abfa3eb1 100644
+--- a/drivers/nfc/Makefile
++++ b/drivers/nfc/Makefile
+@@ -13,6 +13,7 @@ obj-$(CONFIG_NFC_PORT100)	+= port100.o
+ obj-$(CONFIG_NFC_MRVL)		+= nfcmrvl/
+ obj-$(CONFIG_NFC_TRF7970A)	+= trf7970a.o
+ obj-$(CONFIG_NFC_ST21NFCA)  	+= st21nfca/
++obj-$(CONFIG_NFC_ST21NFC)	+= st21nfc.o
+ obj-$(CONFIG_NFC_ST_NCI)	+= st-nci/
+ obj-$(CONFIG_NFC_NXP_NCI)	+= nxp-nci/
+ obj-$(CONFIG_NFC_S3FWRN5)	+= s3fwrn5/
+diff --git a/drivers/nfc/st21nfc.c b/drivers/nfc/st21nfc.c
+new file mode 100644
+index 000000000..8cde94889
+--- /dev/null
++++ b/drivers/nfc/st21nfc.c
+@@ -0,0 +1,403 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * NFC controllers ST21NFCD, ST54H and ST54J of STMicroelectronics over I2C
++ *
++ * These speak NCI 2.0 directly, without the NDLC layer the older chips of st-nci have around it.
++ * The interrupt line is high as long as there is something to read; where there is nothing, the
++ * chip sends 0x7e.  After a reset the NFC part is off until a command of ST turns it on, upon
++ * which the chip starts once more.
++ *
++ * The protocol follows st21nfc.c, Copyright (C) 2016 ST Microelectronics S.A. (GPL-2.0), and the
++ * open HAL of Android, hardware/st/nfc, Copyright (C) 2013 ST Microelectronics S.A. (Apache-2.0).
++ * The code is written anew.
++ */
++
++#include <linux/clk.h>
++#include <linux/completion.h>
++#include <linux/delay.h>
++#include <linux/gpio/consumer.h>
++#include <linux/i2c.h>
++#include <linux/interrupt.h>
++#include <linux/mod_devicetable.h>
++#include <linux/module.h>
++#include <linux/pm.h>
++#include <linux/skbuff.h>
++
++#include <net/nfc/nci_core.h>
++
++#define ST21NFC_IDLE		0x7e
++#define ST21NFC_TRIES		3
++
++#define ST21NFC_PROTOCOLS	(NFC_PROTO_JEWEL_MASK | NFC_PROTO_MIFARE_MASK | \
++				 NFC_PROTO_FELICA_MASK | NFC_PROTO_ISO14443_MASK | \
++				 NFC_PROTO_ISO14443_B_MASK | NFC_PROTO_ISO15693_MASK)
++
++/* commands and messages of ST */
++#define ST21NFC_PROP_MODE	0x02
++#define ST21NFC_PROP_RW_ON	0x05
++#define ST21NFC_PROP_RW_OFF	0x06
++
++struct st21nfc {
++	struct i2c_client *client;
++	struct nci_dev *ndev;
++	struct gpio_desc *reset;	/* asserted: the chip is held in reset */
++	struct clk *clk;
++	bool running;
++
++	/* A start of the chip that the driver waits for, and the NCI core must not see. */
++	bool await_start;
++	struct completion started;
++};
++
++static int st21nfc_xfer(struct st21nfc *nfc, u8 *buf, int len, bool read)
++{
++	int i, ret = -EIO;
++
++	/* The chip does not answer while it wakes up. */
++	for (i = 0; i < ST21NFC_TRIES; i++) {
++		if (i)
++			usleep_range(4000, 5000);
++		ret = read ? i2c_master_recv(nfc->client, buf, len) :
++			     i2c_master_send(nfc->client, buf, len);
++		if (ret == len)
++			return 0;
++	}
++	return ret < 0 ? ret : -EIO;
++}
++
++/* One message.  -EAGAIN: there was none. */
++static int st21nfc_read(struct st21nfc *nfc, struct sk_buff **out)
++{
++	u8 head[NCI_CTRL_HDR_SIZE];
++	struct sk_buff *skb;
++	int idle, ret;
++
++	ret = st21nfc_xfer(nfc, head, sizeof(head), true);
++	if (ret)
++		return ret;
++
++	for (idle = 0; idle < sizeof(head) && head[idle] == ST21NFC_IDLE; idle++)
++		;
++	if (idle == sizeof(head))
++		return -EAGAIN;
++	if (idle) {
++		memmove(head, head + idle, sizeof(head) - idle);
++		ret = st21nfc_xfer(nfc, head + sizeof(head) - idle, idle, true);
++		if (ret)
++			return ret;
++	}
++
++	skb = alloc_skb(sizeof(head) + head[2], GFP_KERNEL);
++	if (!skb)
++		return -ENOMEM;
++	skb_put_data(skb, head, sizeof(head));
++	if (head[2]) {
++		ret = st21nfc_xfer(nfc, skb_put(skb, head[2]), head[2], true);
++		if (ret) {
++			kfree_skb(skb);
++			return ret;
++		}
++	}
++	*out = skb;
++	return 0;
++}
++
++static irqreturn_t st21nfc_irq(int irq, void *data)
++{
++	struct st21nfc *nfc = data;
++	struct sk_buff *skb;
++	int ret;
++
++	ret = st21nfc_read(nfc, &skb);
++	if (ret) {
++		/* The line is a level: do not let it keep a core busy. */
++		dev_dbg_ratelimited(&nfc->client->dev, "read: %d\n", ret);
++		usleep_range(5000, 6000);
++		return IRQ_HANDLED;
++	}
++
++	dev_dbg(&nfc->client->dev, "rx %*ph\n", min_t(int, skb->len, 64), skb->data);
++
++	if (READ_ONCE(nfc->await_start) && nci_mt(skb->data) == NCI_MT_NTF_PKT &&
++	    nci_opcode(skb->data) == NCI_OP_CORE_RESET_NTF) {
++		WRITE_ONCE(nfc->await_start, false);
++		dev_info_once(&nfc->client->dev, "chip started: %*ph\n",
++			      min_t(int, skb->len, 64), skb->data);
++		kfree_skb(skb);
++		complete(&nfc->started);
++		return IRQ_HANDLED;
++	}
++
++	nci_recv_frame(nfc->ndev, skb);
++	return IRQ_HANDLED;
++}
++
++static void st21nfc_expect_start(struct st21nfc *nfc)
++{
++	reinit_completion(&nfc->started);
++	WRITE_ONCE(nfc->await_start, true);
++}
++
++static int st21nfc_wait_start(struct st21nfc *nfc)
++{
++	if (wait_for_completion_timeout(&nfc->started, msecs_to_jiffies(500)))
++		return 0;
++	WRITE_ONCE(nfc->await_start, false);
++	return -ETIMEDOUT;
++}
++
++static int st21nfc_power_on(struct st21nfc *nfc)
++{
++	int i, ret;
++
++	ret = clk_prepare_enable(nfc->clk);
++	if (ret)
++		return ret;
++
++	st21nfc_expect_start(nfc);
++	/* twice, like the driver of ST */
++	for (i = 0; i < 2; i++) {
++		gpiod_set_value_cansleep(nfc->reset, 1);
++		msleep(20);
++		gpiod_set_value_cansleep(nfc->reset, 0);
++		if (!i)
++			usleep_range(10000, 11000);
++	}
++	enable_irq(nfc->client->irq);
++
++	ret = st21nfc_wait_start(nfc);
++	if (ret) {
++		disable_irq(nfc->client->irq);
++		clk_disable_unprepare(nfc->clk);
++	}
++	return ret;
++}
++
++static void st21nfc_power_off(struct st21nfc *nfc)
++{
++	disable_irq(nfc->client->irq);
++	clk_disable_unprepare(nfc->clk);
++}
++
++static int st21nfc_open(struct nci_dev *ndev)
++{
++	struct st21nfc *nfc = nci_get_drvdata(ndev);
++	int ret;
++
++	ret = st21nfc_power_on(nfc);
++	if (ret)
++		dev_err(&nfc->client->dev, "no answer after reset: %d\n", ret);
++	else
++		nfc->running = true;
++	return ret;
++}
++
++static int st21nfc_close(struct nci_dev *ndev)
++{
++	struct st21nfc *nfc = nci_get_drvdata(ndev);
++	u8 init[] = { 0x20, 0x01, 2, 0x00, 0x00 };
++	u8 off[] = { 0x2f, ST21NFC_PROP_MODE, 2, 0x02, 0x00 };
++
++	if (!nfc->running)
++		return 0;
++	nfc->running = false;
++	/*
++	 * The core has just reset the chip, which takes the mode only after an init.  The answers
++	 * go to a core that no longer waits for them.
++	 */
++	st21nfc_xfer(nfc, init, sizeof(init), false);
++	msleep(20);
++	st21nfc_xfer(nfc, off, sizeof(off), false);
++	msleep(50);
++	st21nfc_power_off(nfc);
++	return 0;
++}
++
++static int st21nfc_send(struct nci_dev *ndev, struct sk_buff *skb)
++{
++	struct st21nfc *nfc = nci_get_drvdata(ndev);
++	int ret;
++
++	dev_dbg(&nfc->client->dev, "tx %*ph\n", min_t(int, skb->len, 64), skb->data);
++	ret = st21nfc_xfer(nfc, skb->data, skb->len, false);
++	if (ret) {
++		dev_err(&nfc->client->dev, "write: %d\n", ret);
++		kfree_skb(skb);
++		return ret;
++	}
++	consume_skb(skb);
++	return 0;
++}
++
++/* After the reset of the core, before its init: turn the NFC part on. */
++static int st21nfc_setup(struct nci_dev *ndev)
++{
++	static const u8 init[] = { 0x00, 0x00 }, on[] = { 0x02, 0x01 };
++	struct st21nfc *nfc = nci_get_drvdata(ndev);
++	int ret;
++
++	ret = nci_core_cmd(ndev, NCI_OP_CORE_INIT_CMD, sizeof(init), init);
++	if (ret) {
++		dev_err(&nfc->client->dev, "init before the mode: %d\n", ret);
++		return ret;
++	}
++
++	st21nfc_expect_start(nfc);
++	ret = nci_prop_cmd(ndev, ST21NFC_PROP_MODE, sizeof(on), on);
++	if (ret) {
++		WRITE_ONCE(nfc->await_start, false);
++		dev_err(&nfc->client->dev, "mode: %d\n", ret);
++		return ret;
++	}
++	/* Android goes on with the init when this start does not come, and so do we. */
++	if (st21nfc_wait_start(nfc))
++		dev_warn(&nfc->client->dev, "no start after the mode\n");
++	return 0;
++}
++
++static int st21nfc_mode_rsp(struct nci_dev *ndev, struct sk_buff *skb)
++{
++	nci_req_complete(ndev, skb->len ? skb->data[0] : NCI_STATUS_SYNTAX_ERROR);
++	return 0;
++}
++
++/* the log of the firmware, and whether the field of the reader is on */
++static int st21nfc_ignore_ntf(struct nci_dev *ndev, struct sk_buff *skb)
++{
++	return 0;
++}
++
++static const struct nci_driver_ops st21nfc_prop_ops[] = {
++	{
++		.opcode = nci_opcode_pack(NCI_GID_PROPRIETARY, ST21NFC_PROP_MODE),
++		.rsp = st21nfc_mode_rsp,
++		.ntf = st21nfc_ignore_ntf,
++	}, {
++		.opcode = nci_opcode_pack(NCI_GID_PROPRIETARY, ST21NFC_PROP_RW_ON),
++		.ntf = st21nfc_ignore_ntf,
++	}, {
++		.opcode = nci_opcode_pack(NCI_GID_PROPRIETARY, ST21NFC_PROP_RW_OFF),
++		.ntf = st21nfc_ignore_ntf,
++	},
++};
++
++static const struct nci_ops st21nfc_ops = {
++	.open = st21nfc_open,
++	.close = st21nfc_close,
++	.send = st21nfc_send,
++	.setup = st21nfc_setup,
++	.prop_ops = st21nfc_prop_ops,
++	.n_prop_ops = ARRAY_SIZE(st21nfc_prop_ops),
++};
++
++static int st21nfc_probe(struct i2c_client *client)
++{
++	struct device *dev = &client->dev;
++	struct st21nfc *nfc;
++	int ret;
++
++	if (!i2c_check_functionality(client->adapter, I2C_FUNC_I2C))
++		return -ENODEV;
++
++	nfc = devm_kzalloc(dev, sizeof(*nfc), GFP_KERNEL);
++	if (!nfc)
++		return -ENOMEM;
++	nfc->client = client;
++	init_completion(&nfc->started);
++	i2c_set_clientdata(client, nfc);
++
++	nfc->reset = devm_gpiod_get(dev, "reset", GPIOD_OUT_LOW);
++	if (IS_ERR(nfc->reset))
++		return dev_err_probe(dev, PTR_ERR(nfc->reset), "reset\n");
++	nfc->clk = devm_clk_get_optional(dev, NULL);
++	if (IS_ERR(nfc->clk))
++		return dev_err_probe(dev, PTR_ERR(nfc->clk), "clock\n");
++
++	nfc->ndev = nci_allocate_device(&st21nfc_ops, ST21NFC_PROTOCOLS, 0, 0);
++	if (!nfc->ndev)
++		return -ENOMEM;
++	nci_set_parent_dev(nfc->ndev, dev);
++	nci_set_drvdata(nfc->ndev, nfc);
++
++	ret = request_threaded_irq(client->irq, NULL, st21nfc_irq, IRQF_ONESHOT | IRQF_NO_AUTOEN,
++				   "st21nfc", nfc);
++	if (ret) {
++		dev_err_probe(dev, ret, "interrupt\n");
++		goto free;
++	}
++
++	/* Is there a chip at all? */
++	ret = st21nfc_power_on(nfc);
++	if (ret) {
++		dev_err(dev, "no answer after reset: %d\n", ret);
++		ret = -ENODEV;
++		goto free_irq;
++	}
++	st21nfc_power_off(nfc);
++
++	ret = nci_register_device(nfc->ndev);
++	if (!ret)
++		return 0;
++
++free_irq:
++	free_irq(client->irq, nfc);
++free:
++	nci_free_device(nfc->ndev);
++	return ret;
++}
++
++static void st21nfc_remove(struct i2c_client *client)
++{
++	struct st21nfc *nfc = i2c_get_clientdata(client);
++
++	nci_unregister_device(nfc->ndev);
++	free_irq(client->irq, nfc);
++	nci_free_device(nfc->ndev);
++}
++
++/* In sleep nobody reads tags.  The line is a level, so what comes meanwhile is read later. */
++static int st21nfc_suspend(struct device *dev)
++{
++	struct st21nfc *nfc = dev_get_drvdata(dev);
++
++	if (nfc->running)
++		st21nfc_power_off(nfc);
++	return 0;
++}
++
++static int st21nfc_resume(struct device *dev)
++{
++	struct st21nfc *nfc = dev_get_drvdata(dev);
++	int ret;
++
++	if (!nfc->running)
++		return 0;
++	ret = clk_prepare_enable(nfc->clk);
++	if (ret)
++		dev_err(dev, "clock: %d\n", ret);
++	enable_irq(nfc->client->irq);
++	return 0;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(st21nfc_pm_ops, st21nfc_suspend, st21nfc_resume);
++
++static const struct of_device_id st21nfc_of_match[] = {
++	{ .compatible = "st,st21nfcd" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, st21nfc_of_match);
++
++static struct i2c_driver st21nfc_driver = {
++	.driver = {
++		.name = "st21nfc",
++		.of_match_table = st21nfc_of_match,
++		.pm = pm_sleep_ptr(&st21nfc_pm_ops),
++		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
++	},
++	.probe = st21nfc_probe,
++	.remove = st21nfc_remove,
++};
++module_i2c_driver(st21nfc_driver);
++
++MODULE_DESCRIPTION("ST21NFCD and ST54 NFC controllers");
++MODULE_LICENSE("GPL");
+-- 
+2.43.0
+
