@@ -22,7 +22,7 @@
 | 🛜 WiFi                | MediaTek driver, not pure mainline              | ✅            |
 | 📦 UFS                 |                                                 | ✅            |
 | 🔵 Bluetooth           | MediaTek driver, not pure mainline              | ✅            |
-| 🎆 GPU                 | Only panfrost (not PanVK), spoofed as G57-MC9   | ✅            |
+| 🎆 GPU                 | Panfrost & custom PanVK driver (Panfrost spoofed as G57-MC9)   | ✅            |
 | 🔋 Battery             | Fuel gauge                                      | ✅            |
 | 🪵 USB                 | OTG                                             | ✅            |
 | 🔊 Audio               |                                                 | ✅            |
