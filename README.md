@@ -39,7 +39,7 @@
 | 📸 Camera Flash        |                                                 | ✅            |
 | 📸 Camera              | All cameras work (except macro), no ISP and hardware decoding  | ✅            |
 | 🏷️ NFC                 | No Google Pay, surely                           | ✅            |
-| 🧬 Fingerprint scanner |                                                 | ❌            |
+| 🧬 Fingerprint scanner | No TEE                                          | ✅            |
 
 ## Installation
 
