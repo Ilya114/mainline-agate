@@ -20,7 +20,6 @@ image says so.  agate-update brings our files into an installed system.
  tools/agate/arch/root/etc/machine-info        |   2 +
  tools/agate/arch/root/etc/phosh/phoc.ini      |   3 +
  tools/agate/arch/root/etc/profile.d/agate.sh  |  13 +
- .../root/etc/ssh/sshd_config.d/agate.conf     |   5 +
  tools/agate/arch/root/etc/sudoers.d/wheel     |   1 +
  .../arch/root/etc/sysctl.d/90-agate.conf      |   1 +
  .../root/etc/systemd/logind.conf.d/agate.conf |   5 +
@@ -49,7 +48,7 @@ image says so.  agate-update brings our files into an installed system.
  .../alsa/ucm2/conf.d/mt6893_mt6359/HiFi.conf  | 109 +++
  .../conf.d/mt6893_mt6359/mt6893_mt6359.conf   |   8 +
  tools/agate/mkarch.py                         | 712 ++++++++++++++++++
- 41 files changed, 1437 insertions(+)
+ 40 files changed, 1432 insertions(+)
  create mode 100644 tools/agate/arch/agate-firstboot
  create mode 100755 tools/agate/arch/agate-phone-setup
  create mode 100644 tools/agate/arch/agate-setup
@@ -62,7 +61,6 @@ image says so.  agate-update brings our files into an installed system.
  create mode 100644 tools/agate/arch/root/etc/machine-info
  create mode 100644 tools/agate/arch/root/etc/phosh/phoc.ini
  create mode 100644 tools/agate/arch/root/etc/profile.d/agate.sh
- create mode 100644 tools/agate/arch/root/etc/ssh/sshd_config.d/agate.conf
  create mode 100644 tools/agate/arch/root/etc/sudoers.d/wheel
  create mode 100644 tools/agate/arch/root/etc/sysctl.d/90-agate.conf
  create mode 100644 tools/agate/arch/root/etc/systemd/logind.conf.d/agate.conf
@@ -282,7 +280,7 @@ index 000000000..460e1d92b
 +echo "pacman is ready"
 diff --git a/tools/agate/arch/agate-update b/tools/agate/arch/agate-update
 new file mode 100644
-index 000000000..7a09277cc
+index 000000000..54491993b
 --- /dev/null
 +++ b/tools/agate/arch/agate-update
 @@ -0,0 +1,140 @@
@@ -347,7 +345,7 @@ index 000000000..7a09277cc
 +	usr/local/bin/agate-gpu usr/local/bin/agate-gpu-test usr/local/bin/agate-gputest usr/local/bin/agate-cpu \
 +	usr/local/bin/agate-fps usr/local/bin/agate-dispdump usr/local/bin/agate-check usr/local/bin/agate-temp \
 +	usr/local/bin/agate-paint usr/local/bin/agate-compass usr/local/bin/agate-held usr/local/bin/agate-guard \
-+	etc/tmpfiles.d/agate-camera.conf usr/local/bin/agate-camera etc/agate-camera usr/local/bin/agate-pump usr/local/bin/agate-wifi usr/local/bin/agate-bt \
++	etc/ssh/sshd_config.d/agate.conf etc/tmpfiles.d/agate-camera.conf usr/local/bin/agate-camera etc/agate-camera usr/local/bin/agate-pump usr/local/bin/agate-wifi usr/local/bin/agate-bt \
 +	etc/systemd/system/agate-guard.service etc/systemd/system/multi-user.target.wants/agate-guard.service; do
 +	[ -e "$root/$f" ] || [ -L "$root/$f" ] || continue
 +	rm -f "$root/$f" || bad=1
@@ -379,7 +377,7 @@ index 000000000..7a09277cc
 +for f in etc/systemd/system/agate-*.service etc/systemd/system/greetd.service.d/*.conf \
 +	etc/systemd/system/systemd-suspend.service.d/*.conf etc/systemd/user/agate-*.service etc/udev/rules.d/*agate*.rules \
 +	etc/systemd/user/mobi.phosh.Shell.service.d/50-agate.conf usr/local/lib/agate-phosh-touch.so etc/profile.d/agate.sh usr/lib/NetworkManager/conf.d/50-agate.conf \
-+	etc/ssh/sshd_config.d/agate.conf etc/libcamera/* etc/wireplumber/wireplumber.conf.d/*agate*.conf \
++	etc/libcamera/* etc/wireplumber/wireplumber.conf.d/*agate*.conf \
 +	usr/lib/environment.d/50-agate.conf usr/share/agate/display-panels/* usr/share/alsa/ucm2/conf.d/mt6893_mt6359/* \
 +	usr/local/share/dbus-1/services/*; do
 +	case $f in */agate-firstboot.service | */agate-setup.service | */agate-phone-setup.service) continue ;; esac
@@ -593,17 +591,6 @@ index 000000000..ca96719de
 +
 +EOF
 +[ -z "$PS1" ] || export AGATE_MOTD=1
-diff --git a/tools/agate/arch/root/etc/ssh/sshd_config.d/agate.conf b/tools/agate/arch/root/etc/ssh/sshd_config.d/agate.conf
-new file mode 100644
-index 000000000..03a360ee7
---- /dev/null
-+++ b/tools/agate/arch/root/etc/ssh/sshd_config.d/agate.conf
-@@ -0,0 +1,5 @@
-+# The password is a short PIN, not good enough for a network: only keys work, see
-+# ~/.ssh/authorized_keys.
-+PermitRootLogin no
-+PasswordAuthentication no
-+KbdInteractiveAuthentication no
 diff --git a/tools/agate/arch/root/etc/sudoers.d/wheel b/tools/agate/arch/root/etc/sudoers.d/wheel
 new file mode 100644
 index 000000000..40695bb14
